@@ -1,4 +1,4 @@
-﻿PEUSSOK 1.0.2
+﻿PEUSSOK 1.0.3
 
 PEUSSOK shows your capture card's console picture more smoothly: it makes new frames between the original ones,
 so a 30 fps game looks like 60 fps or more. No streaming or recording program is needed.

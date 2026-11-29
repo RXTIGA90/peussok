@@ -5,6 +5,7 @@
 #include <dvdmedia.h>
 #include <algorithm>
 #include <atomic>
+#include <cwctype>
 
 static const GUID sub_nv12 = {0x3231564E, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 static const GUID sub_p010 = {0x30313050, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
@@ -383,6 +384,42 @@ std::vector<Device> capture_devices()
     each_device([&](const Device &d, IMoniker *) { list.push_back(d); return false; });
     return list;
 }
+std::vector<Device> sound_devices()
+{
+    std::vector<Device> list;
+    each_device([&](const Device &d, IMoniker *) { list.push_back(d); return false; }, CLSID_AudioInputDeviceCategory);
+    return list;
+}
+// How much a sound device's name looks like the card's: words they share, leaving out words every sound device has.
+// "AVerMedia Live Gamer Ultra 2.1" and "Live Gamer Ultra 2.1 Audio" share 4; a microphone shares none.
+static int name_match(const std::wstring &card, const std::wstring &sound)
+{
+    auto words = [](std::wstring s) {
+        for (auto &ch : s) ch = iswalnum(ch) || ch == L'.' ? (wchar_t)towlower(ch) : L' ';
+        std::vector<std::wstring> w;
+        size_t i = 0;
+        while (i < s.size())
+        {
+            size_t e = s.find(L' ', i);
+            if (e == std::wstring::npos) e = s.size();
+            std::wstring t = s.substr(i, e - i);
+            static const wchar_t *plain[] = {L"audio", L"digital", L"interface", L"capture", L"usb", L"usb3.0", L"usb2.0", L"device", L"microphone", L"mic", L"line", L"in", L"input", L"high", L"definition", L"hd", L"마이크", L"라인", L"입력", L"오디오", L"장치", L"of", L"the", L"and"};
+            bool skip = t.empty();
+            for (auto p : plain) skip = skip || t == p;
+            if (!skip) w.push_back(t);
+            i = e + 1;
+        }
+        return w;
+    };
+    auto low = [](std::wstring s) { for (auto &ch : s) ch = (wchar_t)towlower(ch); return s; };
+    if (card.size() >= 4 && low(sound).find(low(card)) != std::wstring::npos) return 100; // the card's whole name inside: "... (USB3.0 Capture)"
+    auto a = words(card), b = words(sound);
+    int n = 0;
+    for (auto &x : a)
+        for (auto &y : b)
+            if (x == y) { n++; break; }
+    return n;
+}
 
 // ---- open ----
 static IPin *find_pin(IBaseFilter *f, const GUID &major, int skip)
@@ -416,13 +453,14 @@ static void set_rate(AM_MEDIA_TYPE *mt, double fps)
     else if (mt->formattype == FORMAT_VideoInfo2) reinterpret_cast<VIDEOINFOHEADER2 *>(mt->pbFormat)->AvgTimePerFrame = (REFERENCE_TIME)(1e7 / fps);
 }
 
-std::wstring Capture::open(const std::wstring &path, const VideoFormat &wanted, bool audio, CaptureSink *sink)
+std::wstring Capture::open(const std::wstring &path, const VideoFormat &wanted, bool audio, CaptureSink *sink, const std::wstring &sound_in)
 {
     VideoFormat want = wanted;
     close();
     formats.clear();
     vf = VideoFormat();
     af = AudioFormat();
+    sound_name.clear();
     IPin *pin = nullptr, *apin = nullptr;
     std::wstring vname;
     IAMStreamConfig *cfg = nullptr;
@@ -549,25 +587,38 @@ std::wstring Capture::open(const std::wstring &path, const VideoFormat &wanted, 
     if (FAILED(hr)) return fail(L"이 화면 형식으로 연결하지 못했어요", L"Could not connect with this format", hr);
     vf = vs->vf;
     logf("capture: connected %s %dx%d %.3f", pixel_name(vf.pixel), vf.w, vf.h, vf.fps);
-    if (audio && !(apin = find_pin(source, MEDIATYPE_Audio, 0)) && vname.size() >= 4)
+    auto use_sound = [&](const Device &d, IMoniker *m) {
+        if (FAILED(m->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&asource))) || !asource) return false;
+        if (SUCCEEDED(graph->AddFilter(asource, L"audio capture")) && (apin = find_pin(asource, MEDIATYPE_Audio, 0)))
+        {
+            logf("capture: sound from %ls", d.name.c_str());
+            sound_name = d.name;
+            return true;
+        }
+        graph->RemoveFilter(asource);
+        release(asource);
+        return false;
+    };
+    if (audio && !sound_in.empty()) // the sound input the user chose
     {
-        // USB cards bring their sound as an audio device of its own, named after the card ("Digital Audio Interface (USB3.0 Capture)")
-        std::wstring low = vname;
-        for (auto &ch : low) ch = (wchar_t)towlower(ch);
-        each_device([&](const Device &d, IMoniker *m) {
-            std::wstring n = d.name;
-            for (auto &ch : n) ch = (wchar_t)towlower(ch);
-            if (n.find(low) == std::wstring::npos) return false;
-            if (FAILED(m->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&asource))) || !asource) return false;
-            if (SUCCEEDED(graph->AddFilter(asource, L"audio capture")) && (apin = find_pin(asource, MEDIATYPE_Audio, 0)))
-            {
-                logf("capture: sound from %ls", d.name.c_str());
-                return true;
-            }
-            graph->RemoveFilter(asource);
-            release(asource);
+        each_device([&](const Device &d, IMoniker *m) { return d.path == sound_in && use_sound(d, m); }, CLSID_AudioInputDeviceCategory);
+        if (!apin) logf("capture: chosen sound input not found, automatic");
+    }
+    if (audio && !apin) apin = find_pin(source, MEDIATYPE_Audio, 0);
+    if (audio && !apin && vname.size() >= 4)
+    {
+        // USB cards bring their sound as an audio device of its own, named after the card:
+        // "Digital Audio Interface (USB3.0 Capture)", "Live Gamer Ultra 2.1 Audio". The one sharing the most words wins.
+        int best = 0;
+        std::wstring best_path;
+        each_device([&](const Device &d, IMoniker *) {
+            int n = name_match(vname, d.name);
+            if (n > best) { best = n; best_path = d.path; }
             return false;
         }, CLSID_AudioInputDeviceCategory);
+        if (best >= 2 || (best == 1 && vname.size() < 24)) // one shared word is enough only for a short card name
+            each_device([&](const Device &d, IMoniker *m) { return d.path == best_path && use_sound(d, m); }, CLSID_AudioInputDeviceCategory);
+        else logf("capture: no sound device named like the card");
     }
     if (audio && apin)
     {

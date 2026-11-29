@@ -15,6 +15,9 @@ struct AppState
     VideoFormat current;         // what the device delivers
     std::vector<VideoFormat> formats;
     AudioFormat audio;
+    std::wstring sound_in;       // path of the chosen sound input, empty: automatic
+    std::wstring sound_name;     // the sound device in use when it is not the card itself
+    std::vector<Device> sound_devices;
     std::wstring problem;        // why there is no picture, empty when fine
     bool fullscreen = false, signal = false, sound = true;
     int hot_mods = MOD_CONTROL | MOD_ALT, hot_vk = 'G';

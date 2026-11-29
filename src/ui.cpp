@@ -1310,10 +1310,31 @@ static void page_sound(Col &c)
         set(audio_delay, (int)std::lround(std::min(300.0, lat)));
     if (lat > 1) c.y += 44;
     heading(c, tr(L"오디오 입력", L"Sound coming in"));
+    if (app.sound && !screen_path(app.device))
+    {
+        // USB cards (Live Gamer Ultra and the like) bring their sound as a sound device of their own: automatic finds the one named like the card, or it is chosen here
+        std::vector<std::wstring> names = {tr(L"자동 (캡처보드 소리)", L"Automatic (the card's sound)")};
+        int now = 0;
+        for (size_t i = 0; i < app.sound_devices.size(); i++)
+        {
+            if (app.sound_devices[i].path == app.sound_in) now = (int)names.size();
+            names.push_back(app.sound_devices[i].name);
+        }
+        if (!app.sound_in.empty() && now == 0) { now = (int)names.size(); names.push_back(tr(L"(연결되어 있지 않음)", L"(not connected)")); }
+        int r = choice_row(c, L"\xE720", tr(L"소리 장치", L"Sound device"), names, now);
+        if (r >= 0 && r != now && r <= (int)app.sound_devices.size())
+        {
+            app.sound_in = r == 0 ? std::wstring() : app.sound_devices[(size_t)r - 1].path;
+            tuning_save();
+            app_open();
+            return;
+        }
+    }
     if (!app.sound) note(c, tr(L"캡처보드 소리가 꺼져 있어요", L"The card's sound is off"), 1, AMBER);
-    else if (!app.audio.rate) note(c, tr(L"이 캡처보드에서 소리를 찾지 못했어요. 캡처보드의 오디오 입력을 확인해 주세요", L"No sound found on this card. Check the card's audio input"), 2, AMBER);
+    else if (!app.audio.rate) note(c, tr(L"소리를 찾지 못했어요. 위 '소리 장치'에서 캡처보드 이름이 들어간 장치를 골라 보세요", L"No sound found. Pick the device named after your card under Sound device above"), 2, AMBER);
     else
     {
+        if (!app.sound_name.empty()) note(c, fmt(tr(L"소리: %ls", L"Sound: %ls"), app.sound_name.c_str()));
         note(c, fmt(tr(L"%d Hz · %d채널 · %d비트", L"%d Hz · %d channels · %d bit"), app.audio.rate, app.audio.channels, app.audio.bits));
         note(c, fmt(tr(L"오디오 버퍼 %.0f ms · 끊김 %lld번", L"Sound waiting %.0f ms · gaps %lld"), audio_buffer_ms(), (long long)audio_gaps));
     }

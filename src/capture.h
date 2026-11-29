@@ -36,18 +36,21 @@ struct CaptureSink
 };
 
 std::vector<Device> capture_devices();
+std::vector<Device> sound_devices(); // sound inputs (microphones, line in, the sound of USB cards)
 
 class Capture
 {
 public:
     ~Capture() { close(); }
     // want.w == 0: let the driver choose (its current format), then prefer NV12. Returns an empty string or the reason.
-    std::wstring open(const std::wstring &path, const VideoFormat &want, bool audio, CaptureSink *sink);
+    // sound_in: the path of a sound input to use, empty for automatic (the card's own sound, or the sound device named like the card).
+    std::wstring open(const std::wstring &path, const VideoFormat &want, bool audio, CaptureSink *sink, const std::wstring &sound_in = L"");
     void close();
     bool running() const { return control != nullptr; }
     const VideoFormat &video() const { return vf; }
     const AudioFormat &audio() const { return af; }
     std::vector<VideoFormat> formats; // what the device offers (largest rate of each size and pixel type)
+    std::wstring sound_name;          // where the sound comes from (empty: the card itself, or none)
 
 private:
     IGraphBuilder *graph = nullptr;

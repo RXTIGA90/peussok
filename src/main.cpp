@@ -56,6 +56,7 @@ void tuning_load()
         tune.nr_keep = 0;
     }
     app.device = ini_text(L"device", L"");
+    app.sound_in = ini_text(L"sound_in", L"");
     app.want.w = ini_int(L"width", 0);
     app.want.h = ini_int(L"height", 0);
     app.want.fps = ini_int(L"fps_x1000", 0) / 1000.0;
@@ -91,6 +92,7 @@ void tuning_reset()
     app.want = VideoFormat();
     app.sound = app.awake = app.see_through = app.show_panel = app.show_data = true;
     app.topmost = false;
+    app.sound_in.clear();
     app.hot_mods = MOD_CONTROL | MOD_ALT;
     app.hot_vk = 'G';
     app.start_on = 0;
@@ -128,6 +130,7 @@ void tuning_save()
     if (bench_running) return; // the benchmark borrows the settings
     for (auto &e : entries) ini_set(e.key, (int)*e.v);
     ini_set(L"device", app.device);
+    ini_set(L"sound_in", app.sound_in);
     ini_set(L"width", app.want.w);
     ini_set(L"height", app.want.h);
     ini_set(L"fps_x1000", (int)(app.want.fps * 1000 + 0.5));
@@ -150,6 +153,7 @@ void tuning_save()
 void app_refresh_devices()
 {
     app.devices = capture_devices();
+    app.sound_devices = sound_devices();
     for (auto &d : screen_devices()) app.devices.push_back(d);
     bool known = false;
     std::wstring name = ini_text(L"device_name", L"");
@@ -192,12 +196,14 @@ void app_open()
         app.formats.clear();
         app.current = screen.video();
         app.audio = screen.audio();
+        app.sound_name.clear();
         if (!app.problem.empty()) logf("app: %ls", app.problem.c_str());
         return;
     }
     if (app.device.empty()) { app.problem = tr(L"캡처보드를 찾지 못했어요", L"No capture card found"); return; }
     VideoFormat want = app.want;
-    app.problem = capture.open(app.device, want, app.sound, &sink);
+    app.problem = capture.open(app.device, want, app.sound, &sink, app.sound_in);
+    app.sound_name = capture.sound_name;
     app.formats = capture.formats;
     app.current = capture.video();
     app.audio = capture.audio();
