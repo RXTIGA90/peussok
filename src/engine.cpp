@@ -3,7 +3,7 @@
 
 const ModelInfo models[] = {
     {9, FAMILY_VFG, L"NVIDIA VFG", L"", 4, 5, true, true},
-    {12, FAMILY_DLSSG, L"NVIDIA DLSS FG", L"engines\\dlssg", 5, 4, true, false},
+    {12, FAMILY_DLSSG, L"NVIDIA DLSS FG", L"engines\\dlssg", 5, 4, true, true},
     {18, FAMILY_AMDFG, L"AMD FSR FG", L"engines\\amdfg", 5, 1, false, false},
     {5, FAMILY_FSR3, L"FSR 3", L"engines\\fsr3", 5, 3, false, false},
     {0, FAMILY_RIFE, L"RIFE 4.6", L"model", 4, 4, false, true},

@@ -55,6 +55,8 @@ void app_record(bool on);
 void app_bench(bool full);
 void app_screen_changed();            // lay the window out again
 std::wstring app_monitor_name();
+double app_compose_hz();  // rate Windows composes at (0: not known)
+bool app_compose_slow(); // composed slower than the monitor (G-SYNC for windows)
 
 // ui.cpp: the program window (picture, settings panel, data cards, benchmark page) and the settings popup over full screen
 void ui_init();

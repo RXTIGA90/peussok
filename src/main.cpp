@@ -12,6 +12,7 @@
 #include <shellapi.h>
 #include <timeapi.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 AppState app;
 static Capture capture;
@@ -121,9 +122,34 @@ void app_autostart(bool on)
     if (on) RegSetKeyValueW(HKEY_CURRENT_USER, run_key, L"Peussok", REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2));
     else RegDeleteKeyValueW(HKEY_CURRENT_USER, run_key, L"Peussok");
 }
+// full screen stays above the taskbar while another window is used on a different monitor. Below anything, Windows
+// composes the full screen (G-SYNC stops, 5-12 ms later, some 4x pictures never shown); above it stays a direct flip.
+// A window opened on the same monitor comes in front as usual.
+static bool full_above()
+{
+    if (!app.fullscreen || IsIconic(app.window)) return false;
+    HWND f = GetForegroundWindow();
+    if (!f || f == app.window || GetAncestor(f, GA_ROOTOWNER) == app.window) return true;
+    return MonitorFromWindow(f, MONITOR_DEFAULTTONULL) != MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST);
+}
+static int above = -1;
 void app_topmost()
 {
-    SetWindowPos(app.window, app.topmost && !app.fullscreen ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    bool on = app.fullscreen ? full_above() : app.topmost;
+    above = app.fullscreen ? on : -1;
+    SetWindowPos(app.window, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    HWND f = GetForegroundWindow(); // leaving the top, NOTOPMOST alone would keep the full screen over the window just opened
+    if (app.fullscreen && !on && f && f != app.window && !(GetWindowLongW(f, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        SetWindowPos(app.window, f, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+static void watch_above()
+{
+    if (app.fullscreen && (int)full_above() != above) {
+        app_topmost();
+        wchar_t c[64] = L""; GetClassNameW(GetForegroundWindow(), c, 64);
+        logf("app: full screen %s (front %ls)", above ? "above" : "below", c);
+    }
+    else if (!app.fullscreen && above >= 0) app_topmost();
 }
 void tuning_save()
 {
@@ -294,6 +320,19 @@ void app_screen_changed()
     ui_layout();
     InvalidateRect(app.window, nullptr, FALSE);
 }
+// the rate Windows composes at. With NVIDIA's G-SYNC for windows on, a 프쏙 window in front made Windows compose
+// at 60 Hz on a 160 Hz monitor (DWM timing 10000000/166666, twice): at 4x half of the pictures never reached the screen.
+// Shown with "composed" so the reason can be seen; 0 when not known.
+double app_compose_hz()
+{
+    static ULONGLONG at; static double hz;
+    if (GetTickCount64() - at < 1000) return hz;
+    at = GetTickCount64();
+    DWM_TIMING_INFO ti = {}; ti.cbSize = sizeof ti;
+    hz = SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.rateRefresh.uiDenominator ? (double)ti.rateRefresh.uiNumerator / ti.rateRefresh.uiDenominator : 0;
+    return hz;
+}
+bool app_compose_slow() { double c = app_compose_hz(); return num.composed == 1 && c > 0 && num.hz_mhz > 0 && c < num.hz_mhz / 1000.0 - 5; }
 std::wstring app_monitor_name()
 {
     MONITORINFOEXW mi{};
@@ -398,6 +437,13 @@ static void update_label()
         {
             swprintf(line, 200, tr(L"\n지연 %.1f ms (입력→출력)", L"\nlatency %.1f ms (arrival→screen)"), num.latency.get());
             text += line;
+            // how the picture reaches the screen: G-SYNC follows the pictures only when Windows does not compose them
+            // (full screen, nothing over it); composed, every picture waits for the next fixed refresh
+            if (num.composed >= 0)
+            {
+                text += num.composed ? tr(L" · 화면 합성", L" · composed") : num.vrr == 2 ? tr(L" · G-SYNC", L" · G-SYNC") : tr(L" · 직접 표시", L" · direct");
+                if (app_compose_slow()) { swprintf(line, 200, tr(L" %.0fHz (일부 프레임 안 보임)", L" %.0f Hz (some pictures not shown)"), app_compose_hz()); text += line; }
+            }
             if (tune.on && num.engine_state == 2)
             {
                 swprintf(line, 200, tr(L"\n생성 %.1f · 준비 %.1f · HUD %.1f · 표시 %.1f ms", L"\ngen %.1f · ready %.1f · HUD %.1f · shown %.1f ms"), num.generate.get(), num.ready.get(), num.hud.get(), num.share.get());
@@ -443,6 +489,7 @@ static void tick()
 {
     count_rates();
     watch();
+    watch_above();
     bool signal = ms_of(qpc() - num.last_arrival) < 1500 && num.captured > 0;
     if (signal != app.signal) { app.signal = signal; logf("app: signal %d", signal); if (!signal) video_no_signal(); }
     static ULONGLONG retry;
@@ -492,9 +539,9 @@ static void tick()
     if (stats && GetTickCount64() - said > 2000)
     {
         said = GetTickCount64();
-        logf("stats src=%.1f shown=%.1f lat=%.2f copy=%.2f ready=%.2f gen=%.2f hud=%.2f made=%.2f share=%.2f early=%.0f%% ahead=%.0f%% every=%.1f | sources=%lld made=%lld skipped=%lld dropped=%lld late=%lld cuts=%lld flow=%ld audio=%.0fms gaps=%lld gpu=%.0f%%",
+        logf("stats src=%.1f shown=%.1f lat=%.2f copy=%.2f ready=%.2f gen=%.2f hud=%.2f made=%.2f share=%.2f early=%.0f%% ahead=%.0f%% every=%.1f | sources=%lld made=%lld skipped=%lld dropped=%lld late=%lld cuts=%lld flow=%ld audio=%.0fms gaps=%lld gpu=%.0f%% vrr=%ld composed=%ld dwm=%.0f slow=%d",
              source_fps, shown_fps, num.latency.get(), num.copy.get(), num.ready.get(), num.generate.get(), num.hud.get(), num.made.get(), num.share.get(), num.early.get(), num.ahead.get(), num.interval.get(), (long long)num.sources, (long long)num.made_count,
-             (long long)num.skipped, (long long)num.dropped, (long long)num.late, (long long)num.cuts, num.flow, audio_buffer_ms(), (long long)audio_gaps, (double)sys_live().gpu);
+             (long long)num.skipped, (long long)num.dropped, (long long)num.late, (long long)num.cuts, num.flow, audio_buffer_ms(), (long long)audio_gaps, (double)sys_live().gpu, (long)num.vrr, (long)num.composed, app_compose_hz(), (int)app_compose_slow());
     }
 }
 
@@ -600,7 +647,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     log_open();
     logf("Peussok %ls", APP_VERSION);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS *e) -> LONG {
-        logf("crash 0x%08lx at +0x%llx", (unsigned long)e->ExceptionRecord->ExceptionCode, (unsigned long long)((char *)e->ExceptionRecord->ExceptionAddress - (char *)GetModuleHandleW(nullptr)));
+        HMODULE m = nullptr; wchar_t name[MAX_PATH] = L"?"; // which file, so crashes inside an engine DLL can be found
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)e->ExceptionRecord->ExceptionAddress, &m);
+        if (m) GetModuleFileNameW(m, name, MAX_PATH);
+        const wchar_t *base = wcsrchr(name, L'\\');
+        logf("crash 0x%08lx at %ls+0x%llx thread %lu", (unsigned long)e->ExceptionRecord->ExceptionCode, base ? base + 1 : name, (unsigned long long)((char *)e->ExceptionRecord->ExceptionAddress - (char *)m), GetCurrentThreadId());
         return EXCEPTION_CONTINUE_SEARCH;
     });
     guard_child_begin(cmd);

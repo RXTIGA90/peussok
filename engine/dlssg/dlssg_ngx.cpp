@@ -197,16 +197,24 @@ extern "C" __declspec(dllexport) int dg_set_f(Engine* e, const char* k, float v)
     LOG("set %s=%g", k, v); return 0;
 }
 
+template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
+// the device, NGX and its parameters are made once per process and shared (see dg_create). Each engine used to make
+// its own device and NGX init and leave them behind; after a few restarts (the application reopens an engine that fails)
+// a creation call failed and its null result was used: crash in dg_create. Now an engine releases what is its own.
 extern "C" __declspec(dllexport) void dg_destroy(Engine* e) {
     if (!e) return;
-    if (e->q && e->fence) { e->q->Signal(e->fence, ++e->fv); if (e->fence->GetCompletedValue() < e->fv) { e->fence->SetEventOnCompletion(e->fv, e->ev); WaitForSingleObject(e->ev, 5000); } }
+    if (e->q && e->fence && e->ev) { e->q->Signal(e->fence, ++e->fv); if (e->fence->GetCompletedValue() < e->fv) { e->fence->SetEventOnCompletion(e->fv, e->ev); WaitForSingleObject(e->ev, 5000); } }
     LOG("destroy: gpu idle");
     if (e->fg) { ngx.release(e->fg); e->fg = nullptr; } LOG("destroy: feature released");
-    if (getenv("DG_DESTROY_PARAMS") && e->params && ngx.destroyParams) ngx.destroyParams(e->params); LOG("destroy: params");
-    // NGX is process-wide: Shutdown1 from a second engine (two may exist) crashed on close. The
-    // feature is released above; NGX itself is left to process exit unless DG_SHUTDOWN is set.
-    if (getenv("DG_SHUTDOWN") && ngx.shutdown1 && e->dev) ngx.shutdown1(e->dev); LOG("destroy: done");
-    // D3D objects are leaked on purpose (test process exits right after)
+    if (e->up && e->upPtr) e->up->Unmap(0, nullptr);
+    if (e->rb && e->rbPtr) e->rb->Unmap(0, nullptr);
+    for (auto& r : e->color) rel(r);
+    rel(e->mv); rel(e->depth); rel(e->outI); rel(e->up); rel(e->rb); rel(e->qh); rel(e->qrb);
+    for (int i = 0; i < e->gslots; i++) rel(e->gslot[i]);
+    rel(e->cl); rel(e->ca); rel(e->fence); rel(e->q);
+    if (e->ev) CloseHandle(e->ev);
+    e->dev = nullptr; e->params = nullptr; // shared
+    delete e;
     LOG("destroyed");
 }
 
@@ -216,54 +224,64 @@ extern "C" __declspec(dllexport) Engine* dg_create(const wchar_t* rtDir, const w
     e->fmt = fmtCode == 1 ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     QueryPerformanceFrequency(&e->qf);
 
-    // 1) D3D12 device on the high-performance adapter
-    IDXGIFactory6* fac = nullptr; if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) { LOG("dxgi factory fail"); return nullptr; }
-    IDXGIAdapter1* ad = nullptr; fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad));
-    DXGI_ADAPTER_DESC1 add{}; ad->GetDesc1(&add); LOG("adapter: %ls", add.Description);
-    if (FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&e->dev)))) { LOG("device fail"); return nullptr; }
-    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    e->dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&e->q));
-    e->dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&e->ca));
-    e->dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, e->ca, nullptr, IID_PPV_ARGS(&e->cl)); e->cl->Close();
-    e->dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&e->fence)); e->ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-
-    // 2) NGX core from the driver
-    std::wstring core = _wgetenv(L"DG_CORE") ? _wgetenv(L"DG_CORE") : findCore();
-    LOG("core: %ls", core.c_str());
-    ngx.mod = LoadLibraryW(core.c_str()); if (!ngx.mod) { LOG("LoadLibrary core fail %lu", GetLastError()); return nullptr; }
-    ngx.init = (PFN_Init)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_Init");
-    ngx.initPid = (PFN_InitPID)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_Init_ProjectID");
-    ngx.shutdown1 = (PFN_Shutdown1)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_Shutdown1");
-    ngx.capParams = (PFN_Params)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_GetCapabilityParameters");
-    ngx.allocParams = (PFN_Params)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_AllocateParameters");
-    ngx.destroyParams = (PFN_DestroyParams)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_DestroyParameters");
-    ngx.create = (PFN_Create)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_CreateFeature");
-    ngx.eval = (PFN_Eval)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_EvaluateFeature");
-    ngx.release = (PFN_Release)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_ReleaseFeature");
-    if (!ngx.init || !ngx.initPid || !ngx.capParams || !ngx.create || !ngx.eval) { LOG("missing core export"); return nullptr; }
-
-    static std::wstring rt; rt = rtDir; static const wchar_t* paths[1]; paths[0] = rt.c_str();
-    static NVSDK_NGX_FeatureCommonInfo fci; memset(&fci, 0, sizeof fci);
-    fci.PathListInfo.Path = paths; fci.PathListInfo.Length = 1;
-    fci.LoggingInfo.LoggingCallback = ngxLog; fci.LoggingInfo.MinimumLoggingLevel = _wgetenv(L"DG_VERBOSE") ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
-    fci.LoggingInfo.DisableOtherLoggingSinks = false;
-    std::wstring dataPath = rt; // logs/temporary data next to the runtime copy
-    NVSDK_NGX_Result r;
-    const char* mode = getenv("DG_INIT") ? getenv("DG_INIT") : "project";
-    if (!strcmp(mode, "appid")) {
-        unsigned long long appId = getenv("DG_APPID") ? _strtoui64(getenv("DG_APPID"), nullptr, 0) : 0x24480451ull; // generic test id
-        r = ngx.init(appId, dataPath.c_str(), e->dev, NVSDK_NGX_Version_API, &fci);
-        LOG("NVSDK_NGX_D3D12_Init(appId=0x%llx) = 0x%08x", appId, (unsigned)r);
-    } else {
-        const char* pid = getenv("DG_PROJECT") ? getenv("DG_PROJECT") : "6b3f2d1e-5a4c-4e8b-9f21-0c7d1e2a3b4c";
-        r = ngx.initPid(pid, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", dataPath.c_str(), e->dev, NVSDK_NGX_Version_API, &fci);
-        LOG("NVSDK_NGX_D3D12_Init_ProjectID(%s) = 0x%08x", pid, (unsigned)r);
+    // 1) D3D12 device on the high-performance adapter, 2) NGX core from the driver: once per process (see dg_destroy)
+    static ID3D12Device* sharedDev = nullptr; static NVSDK_NGX_Parameter* sharedParams = nullptr; static std::wstring sharedRt;
+    auto fail = [&](const char* why) { LOG("create failed: %s", why); dg_destroy(e); return (Engine*)nullptr; };
+    if (sharedParams && sharedRt != rtDir) return fail("runtime folder changed");
+    if (!sharedDev) {
+        IDXGIFactory6* fac = nullptr; if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) return fail("dxgi factory");
+        IDXGIAdapter1* ad = nullptr;
+        if (FAILED(fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad))) || !ad) { fac->Release(); return fail("no adapter"); }
+        DXGI_ADAPTER_DESC1 add{}; ad->GetDesc1(&add); LOG("adapter: %ls", add.Description);
+        HRESULT hd = D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&sharedDev)); ad->Release(); fac->Release();
+        if (FAILED(hd) || !sharedDev) { sharedDev = nullptr; return fail("device"); }
     }
-    if (NVSDK_NGX_FAILED(r)) return nullptr;
-
-    r = ngx.capParams(&e->params); LOG("GetCapabilityParameters = 0x%08x", (unsigned)r);
-    if (NVSDK_NGX_FAILED(r) || !e->params) return nullptr;
-    if (!selfTestParams(e->params)) { LOG("parameter vtable layout mismatch"); return nullptr; }
+    e->dev = sharedDev;
+    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (FAILED(e->dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&e->q))) || FAILED(e->dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&e->ca)))
+        || FAILED(e->dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, e->ca, nullptr, IID_PPV_ARGS(&e->cl)))
+        || FAILED(e->dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&e->fence))) || !(e->ev = CreateEventW(nullptr, FALSE, FALSE, nullptr)))
+        return fail("command objects");
+    e->cl->Close();
+    NVSDK_NGX_Result r;
+    if (!sharedParams) {
+        std::wstring core = _wgetenv(L"DG_CORE") ? _wgetenv(L"DG_CORE") : findCore();
+        LOG("core: %ls", core.c_str());
+        if (!ngx.mod) ngx.mod = LoadLibraryW(core.c_str());
+        if (!ngx.mod) { LOG("LoadLibrary core fail %lu", GetLastError()); return fail("core"); }
+        ngx.init = (PFN_Init)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_Init");
+        ngx.initPid = (PFN_InitPID)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_Init_ProjectID");
+        ngx.shutdown1 = (PFN_Shutdown1)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_Shutdown1");
+        ngx.capParams = (PFN_Params)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_GetCapabilityParameters");
+        ngx.allocParams = (PFN_Params)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_AllocateParameters");
+        ngx.destroyParams = (PFN_DestroyParams)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_DestroyParameters");
+        ngx.create = (PFN_Create)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_CreateFeature");
+        ngx.eval = (PFN_Eval)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_EvaluateFeature");
+        ngx.release = (PFN_Release)GetProcAddress(ngx.mod, "NVSDK_NGX_D3D12_ReleaseFeature");
+        if (!ngx.init || !ngx.initPid || !ngx.capParams || !ngx.create || !ngx.eval || !ngx.release) return fail("missing core export");
+        static std::wstring rt; rt = rtDir; static const wchar_t* paths[1]; paths[0] = rt.c_str();
+        static NVSDK_NGX_FeatureCommonInfo fci; memset(&fci, 0, sizeof fci);
+        fci.PathListInfo.Path = paths; fci.PathListInfo.Length = 1;
+        fci.LoggingInfo.LoggingCallback = ngxLog; fci.LoggingInfo.MinimumLoggingLevel = _wgetenv(L"DG_VERBOSE") ? NVSDK_NGX_LOGGING_LEVEL_VERBOSE : NVSDK_NGX_LOGGING_LEVEL_ON;
+        fci.LoggingInfo.DisableOtherLoggingSinks = false;
+        std::wstring dataPath = rt; // logs/temporary data next to the runtime copy
+        const char* mode = getenv("DG_INIT") ? getenv("DG_INIT") : "project";
+        if (!strcmp(mode, "appid")) {
+            unsigned long long appId = getenv("DG_APPID") ? _strtoui64(getenv("DG_APPID"), nullptr, 0) : 0x24480451ull; // generic test id
+            r = ngx.init(appId, dataPath.c_str(), e->dev, NVSDK_NGX_Version_API, &fci);
+            LOG("NVSDK_NGX_D3D12_Init(appId=0x%llx) = 0x%08x", appId, (unsigned)r);
+        } else {
+            const char* pid = getenv("DG_PROJECT") ? getenv("DG_PROJECT") : "6b3f2d1e-5a4c-4e8b-9f21-0c7d1e2a3b4c";
+            r = ngx.initPid(pid, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", dataPath.c_str(), e->dev, NVSDK_NGX_Version_API, &fci);
+            LOG("NVSDK_NGX_D3D12_Init_ProjectID(%s) = 0x%08x", pid, (unsigned)r);
+        }
+        if (NVSDK_NGX_FAILED(r)) return fail("ngx init");
+        r = ngx.capParams(&sharedParams); LOG("GetCapabilityParameters = 0x%08x", (unsigned)r);
+        if (NVSDK_NGX_FAILED(r) || !sharedParams) { sharedParams = nullptr; return fail("capability parameters"); }
+        if (!selfTestParams(sharedParams)) { sharedParams = nullptr; return fail("parameter vtable layout mismatch"); }
+        sharedRt = rtDir;
+    }
+    e->params = sharedParams;
     { int av = -1, need = -1, ir = -1; unsigned mj = 0, mn = 0, mfc = 0;
       pget(e->params, VG_I, NVSDK_NGX_Parameter_FrameGeneration_Available, &av);
       pget(e->params, VG_I, NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver, &need);
@@ -280,11 +298,11 @@ extern "C" __declspec(dllexport) Engine* dg_create(const wchar_t* rtDir, const w
     e->outI = makeTex(e->dev, w, h, e->fmt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
     UINT64 cs = (UINT64)pitchOf(w * 4) * h, ms = (UINT64)pitchOf(mvW * 4) * mvH;
     e->offColor = 0; e->offMv = (cs + 511) & ~511ull; e->offDepth = (e->offMv + ms + 511) & ~511ull;
-    e->up = makeBuf(e->dev, e->offDepth + ms, D3D12_HEAP_TYPE_UPLOAD); e->up->Map(0, nullptr, (void**)&e->upPtr);
-    e->rb = makeBuf(e->dev, cs, D3D12_HEAP_TYPE_READBACK); D3D12_RANGE rr{ 0, (SIZE_T)cs }; e->rb->Map(0, &rr, (void**)&e->rbPtr);
+    e->up = makeBuf(e->dev, e->offDepth + ms, D3D12_HEAP_TYPE_UPLOAD); if (e->up) e->up->Map(0, nullptr, (void**)&e->upPtr);
+    e->rb = makeBuf(e->dev, cs, D3D12_HEAP_TYPE_READBACK); D3D12_RANGE rr{ 0, (SIZE_T)cs }; if (e->rb) e->rb->Map(0, &rr, (void**)&e->rbPtr);
     { D3D12_QUERY_HEAP_DESC qhd{}; qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qhd.Count = 2; e->dev->CreateQueryHeap(&qhd, IID_PPV_ARGS(&e->qh));
       e->qrb = makeBuf(e->dev, 16, D3D12_HEAP_TYPE_READBACK); e->q->GetTimestampFrequency(&e->tsFreq); }
-    if (!e->color[0] || !e->color[1] || !e->mv || !e->depth || !e->outI || !e->upPtr || !e->rbPtr) { LOG("resource alloc fail"); return nullptr; }
+    if (!e->color[0] || !e->color[1] || !e->mv || !e->depth || !e->outI || !e->upPtr || !e->rbPtr || !e->qh || !e->qrb) return fail("resource alloc");
     // initial transitions: everything readable except output
     beginCl(e);
     memset(e->upPtr + e->offMv, 0, ms);
@@ -294,7 +312,7 @@ extern "C" __declspec(dllexport) Engine* dg_create(const wchar_t* rtDir, const w
     bufToTex(e->cl, e->up, e->offDepth, e->depth, mvW, mvH, DXGI_FORMAT_R32_FLOAT, 4);
     barrier(e->cl, e->depth, D3D12_RESOURCE_STATE_COPY_DEST, SRV);
     for (int i = 0; i < 2; i++) barrier(e->cl, e->color[i], D3D12_RESOURCE_STATE_COPY_DEST, SRV);
-    if (!submit(e)) return nullptr;
+    if (!submit(e)) return fail("submit");
 
     // 4) create the DLSS-G feature
     unsigned never = NVSDK_NGX_DLSSG_ResourceFlags_HUDLess | NVSDK_NGX_DLSSG_ResourceFlags_UI | NVSDK_NGX_DLSSG_ResourceFlags_UIAlpha | NVSDK_NGX_DLSSG_ResourceFlags_BidirectionalDistortionField;
@@ -307,9 +325,9 @@ extern "C" __declspec(dllexport) Engine* dg_create(const wchar_t* rtDir, const w
     beginCl(e);
     r = NGX_D3D12_CREATE_DLSSG(e->cl, 1, 1, &e->fg, e->params, &cp);
     LOG("NGX_D3D12_CREATE_DLSSG %dx%d mv %dx%d fmt %d = 0x%08x handle=%p", w, h, mvW, mvH, (int)e->fmt, (unsigned)r, (void*)e->fg);
-    if (!submit(e)) return nullptr;
+    if (!submit(e)) return fail("submit");
     logModules();
-    if (NVSDK_NGX_FAILED(r) || !e->fg) return nullptr;
+    if (NVSDK_NGX_FAILED(r) || !e->fg) return fail("create DLSS-G");
     return e;
 }
 
@@ -429,12 +447,29 @@ extern "C" __declspec(dllexport) int dg_gpu_import(Engine* e, HANDLE h) {
     if (FAILED(hr) || !r) { LOG("gpu import 0x%08lx", (unsigned long)hr); return -2; }
     e->gslot[e->gslots] = r; return e->gslots++;
 }
+// multi-frame on the GPU path. count = generated frames per pair (1 = 2x .. 3 = 4x), index = 1..count (t = index/(count+1)).
+// The first index of a new pair copies b in; the other indices evaluate the same pair again.
+extern "C" __declspec(dllexport) int dg_gpu_generate_mf(Engine* e, int a, uint64_t idA, int b, uint64_t idB, int out, unsigned count, unsigned index, double* msOut) {
+    if (!e || a < 0 || b < 0 || out < 0 || a >= e->gslots || b >= e->gslots || out >= e->gslots) return -1;
+    if (!count || index < 1 || index > count || count > e->mfMax) return -4;
+    LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0); int rc = 0;
+    bool samePair = e->havePair && e->lastId == idB && e->lastA == idA;
+    if (!samePair) {
+        if (e->lastId != idA) { e->gsrc = e->gslot[a]; e->gout = nullptr; rc = feed(e, nullptr, nullptr, true, false, count, 1); }
+        if (!rc) { e->gsrc = e->gslot[b]; e->gout = e->gslot[out]; rc = feed(e, nullptr, nullptr, false, true, count, index); }
+    } else { e->gsrc = nullptr; e->gout = e->gslot[out]; rc = feed(e, nullptr, nullptr, false, true, count, index, false); }
+    e->gsrc = e->gout = nullptr;
+    if (rc) { e->lastId = ~0ull; e->havePair = false; return rc; }
+    e->lastId = idB; e->lastA = idA; e->havePair = true;
+    QueryPerformanceCounter(&t1); if (msOut) *msOut = double(t1.QuadPart - t0.QuadPart) * 1000.0 / e->qf.QuadPart;
+    return 0;
+}
 extern "C" __declspec(dllexport) int dg_gpu_generate(Engine* e, int a, uint64_t idA, int b, uint64_t idB, int out, double* msOut) {
     if (!e || a < 0 || b < 0 || out < 0 || a >= e->gslots || b >= e->gslots || out >= e->gslots) return -1;
     LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0); int rc = 0;
     if (e->lastId != idA) { e->gsrc = e->gslot[a]; e->gout = nullptr; rc = feed(e, nullptr, nullptr, true, false); }
     if (!rc) { e->gsrc = e->gslot[b]; e->gout = e->gslot[out]; rc = feed(e, nullptr, nullptr, false, true); }
     e->gsrc = e->gout = nullptr; if (rc) { e->lastId = ~0ull; return rc; }
-    e->lastId = idB; QueryPerformanceCounter(&t1); if (msOut) *msOut = double(t1.QuadPart - t0.QuadPart) * 1000.0 / e->qf.QuadPart;
+    e->lastId = idB; e->havePair = false; QueryPerformanceCounter(&t1); if (msOut) *msOut = double(t1.QuadPart - t0.QuadPart) * 1000.0 / e->qf.QuadPart;
     return 0;
 }

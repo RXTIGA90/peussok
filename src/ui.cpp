@@ -1727,7 +1727,7 @@ static void draw_card(int id, float x, float y, float w)
         break;
     case CARD_SCREEN:
         big(num.hz_mhz ? fmt(L"%ld", num.hz_mhz / 1000) : L"—", L"Hz");
-        facts(ix, y + 72, iw, {{tr(L"모니터", L"Monitor"), app_monitor_name()}, {tr(L"동기화", L"Sync"), tune.sync == 0 ? tr(L"수직 동기화", L"V-Sync") : tune.sync == 1 ? (num.vrr == 0 ? tr(L"가변 (모니터 꺼짐)", L"VRR (monitor off)") : num.vrr == 2 ? tr(L"가변 (작동 중)", L"VRR (active)") : tr(L"가변 (VRR)", L"VRR")) : tr(L"끔", L"Off")}, {tr(L"출력 방식", L"Output"), num.composed == 1 ? tr(L"윈도우가 합성 (+지연)", L"Composed (+latency)") : num.composed == 0 ? tr(L"바로 표시", L"Direct") : L"—"}});
+        facts(ix, y + 72, iw, {{tr(L"모니터", L"Monitor"), app_monitor_name()}, {tr(L"동기화", L"Sync"), tune.sync == 0 ? tr(L"수직 동기화", L"V-Sync") : tune.sync == 1 ? (num.vrr == 0 ? tr(L"가변 (모니터 꺼짐)", L"VRR (monitor off)") : num.vrr == 2 ? tr(L"가변 (작동 중)", L"VRR (active)") : tr(L"가변 (VRR)", L"VRR")) : tr(L"끔", L"Off")}, {tr(L"출력 방식", L"Output"), app_compose_slow() ? fmt(tr(L"윈도우가 %.0fHz로 합성 (전체 화면 권장)", L"Composed at %.0f Hz (use full screen)"), app_compose_hz()) : num.composed == 1 ? tr(L"윈도우가 합성 (+지연)", L"Composed (+latency)") : num.composed == 0 ? tr(L"바로 표시", L"Direct") : L"—"}});
         break;
     case CARD_SPEC:
         facts(ix, y + 30, iw, {{L"GPU", si.gpu}, {tr(L"드라이버", L"Driver"), si.driver}, {L"CPU", si.cpu}, {L"RAM", si.ram}, {L"OS", si.os}});

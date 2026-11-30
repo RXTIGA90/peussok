@@ -8,6 +8,7 @@
 #include "hdr.h"
 #include "rec.h"
 #include <algorithm>
+#include <dwmapi.h>
 #include <atomic>
 #include <cmath>
 #include <d3d11_4.h>
@@ -1331,7 +1332,35 @@ static double share_ms()
         double refresh = 1000000.0 / num.hz_mhz, low = std::max(src_ms * 0.19, refresh + 0.1);
         if (low < base) base = low;
     }
+    // without V-Sync a picture shown for less than a refresh may never be seen (composed) or only in part (variable refresh)
+    if (tune.sync && num.tearing && hz_ms > 0 && src_ms > 1.9 * hz_ms && base < hz_ms + 0.1) base = std::min(hz_ms + 0.1, src_ms * 0.5);
     return base;
+}
+// Where between the two originals a made picture lies. Shown at even spacing that is i / m; but the pictures are shown closer
+// together than that (the generated frame time), so a made picture shown `before` ms ahead of the original shows the moment
+// `before` ms ahead of it. The motion then keeps one speed (with variable refresh every picture is shown at its own time).
+// FSR 3, AMD FG and DLSS FG only make the middle.
+static float phase_before(double before, float even)
+{
+    int f = engine_family();
+    if ((f != FAMILY_RIFE && f != FAMILY_VFG) || src_ms <= 0 || video_tune) return even;
+    return (float)std::min(0.95, std::max(0.05, 1.0 - before / src_ms));
+}
+static double refresh_ms() { return num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0; }
+// How long before the original a made picture is really on the screen. With V-Sync every picture takes whole refreshes:
+// the made one stays at least one refresh, whatever the schedule says.
+static double shown_before(double scheduled)
+{
+    double hz = refresh_ms();
+    if ((!tune.sync || !num.tearing) && hz > 0) return std::ceil(std::max(scheduled, hz) / hz - 0.05) * hz;
+    return scheduled;
+}
+// The least time after the last original before the next picture: a fifth of the interval, and never less than a refresh
+// without V-Sync (a picture shown for less than a refresh is cut or never seen).
+static double gap_after_original()
+{
+    double hz = refresh_ms(), g = src_ms * 0.2;
+    return tune.sync && num.tearing && hz > 0 ? std::max(g, std::min(hz + 0.1, src_ms * 0.5)) : g;
 }
 // A model that cannot keep up only costs frame rate: after 30 late pictures (and no smaller RIFE motion size left) the originals are
 // shown alone until a try is fast enough.
@@ -1379,8 +1408,10 @@ static void flow_check(double took)
     if (flow_ms > 0.85 * src_ms && held > (flow_ms > 1.4 * src_ms ? 5000u : 10000u) && flow_level < (large ? 3 : 2)) { set(flow_level + 1); ini_set(key, flow_level); }
     else if (flow_level > flow_base(engine_model) && !flow_raised && held > 15000 && 3.2 * flow_ms < 0.6 * src_ms) { flow_raised = true; set(flow_level - 1); ini_set(key, flow_level); }
 }
+static float phase_now = 0.5f; // where the last made picture lies (DLSS 5 blends the originals with it)
 static int engine_call(int a, uint64_t ida, int b, uint64_t idb, int out, float t)
 {
+    phase_now = t;
     bool fail = false;
     guard_fault(engine_model, fail);
     return fail ? -1 : engine.generate(a, ida, b, idb, out, t);
@@ -1496,22 +1527,34 @@ static DWORD WINAPI worker_main(void *)
                 {
                     int base = MULTI0 + 3 * j.set, n = 0;
                     bool skip = false;
+                    double each = src_ms / j.m * tune.share / 50.0, hz_ms = num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0;
+                    // Two pictures closer than a refresh: with variable refresh part of the first stays on the screen, and when Windows
+                    // composes the window (a window, or anything over the full screen) only the newer one is shown at all.
+                    // So never closer than a refresh; if the pictures do not fit that way, evenly over the interval.
+                    // (with V-Sync the pictures would wait in line anyway, and a full line loses one)
+                    // DLSS FG makes its pictures only at 1/m, 2/m...: shown closer together than that, the motion would speed up and
+                    // slow down, so they go out evenly
+                    if (engine_family() != FAMILY_RIFE && engine_family() != FAMILY_VFG) each = src_ms / j.m;
+                    if (hz_ms > 0 && each < hz_ms + 0.1)
+                        each = j.m * (hz_ms + 0.1) < src_ms ? hz_ms + 0.1 : src_ms / j.m;
+                    // a picture is posted when it is made: spaced closer than they take to make, they bunch up again
+                    double per = num.generate.get() / (j.m - 1);
+                    if (per > each) each = std::min(per * 1.05, src_ms / j.m);
                     for (int i = 1; i < j.m; i++)
                     {
-                        if (engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, (float)i / (float)j.m)) break;
+                        if (engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, phase_before(shown_before(each) * (j.m - i), (float)i / (float)j.m))) break;
                         if (!compose(base + i - 1, OUT0 + j.out, j.a, j.b) && !copy_texture(base + i - 1, OUT0 + j.out)) break;
                         n = i;
-                        int show = nr_finish(base + i - 1, j.a, j.b, (float)i / (float)j.m);
+                        int show = nr_finish(base + i - 1, j.a, j.b, phase_now);
                         LONGLONG now = qpc();
                         if (i == 1)
                         {
                             lead(ms_of(now - j.arrival));
                             LONGLONG want = j.arrival + ticks_of(lead_ms);
                             first = std::max(want, now);
-                            if (last_due && first < last_due + ticks_of(src_ms * 0.2)) first = last_due + ticks_of(src_ms * 0.2);
-                            double each = src_ms / j.m * tune.share / 50.0, hz_ms = num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0;
-                            if (num.vrr == 2 && hz_ms > 0 && each < hz_ms + 0.1 && j.m * (hz_ms + 0.1) < src_ms) each = hz_ms + 0.1; // the monitor follows: whole pictures only
+                            if (last_due && first < last_due + ticks_of(gap_after_original())) first = last_due + ticks_of(gap_after_original());
                             step = ticks_of(each);
+                            num.share.add(each); // how long each made picture stays (shown in the overlay)
                             skip = first - want > ticks_of(src_ms * 0.5);
                         }
                         if (!skip) post(show, 1, first + step * (i - 1), j.arrival, j.idb * 2 - 1);
@@ -1520,13 +1563,13 @@ static DWORD WINAPI worker_main(void *)
                     if (n == j.m - 1)
                     {
                         made = true;
-                        LONGLONG orig = first + step * (j.m - 1);
+                        LONGLONG orig = skip ? std::max(first, j.arrival + ticks_of(lead_ms) + ticks_of(src_ms * 0.5)) : first + step * (j.m - 1);
                         post(j.b, 0, orig, j.arrival, j.idb * 2);
                         last_due = orig;
                         flow_check(ms_of(qpc() - j.arrival));
                     }
                 }
-                else if (!engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, video_tune > 100 ? video_tune / 100.f : 0.5f))
+                else if (!engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, video_tune > 100 ? video_tune / 100.f : phase_before(shown_before(share_ms()), 0.5f)))
                 {
                     made = true;
                     LONGLONG t1 = qpc();
@@ -1536,13 +1579,13 @@ static DWORD WINAPI worker_main(void *)
                     if (j.early && tune.early > 1) // the made picture does not even wait for the last lines
                     {
                         if (compose(HUD0 + j.out, show, j.a, j.b)) show = HUD0 + j.out;
-                        show = nr_finish(show, j.a, j.b, 0.5f);
+                        show = nr_finish(show, j.a, j.b, phase_now);
                         LONGLONG now = qpc();
                         num.hud.add(ms_of(now - t1));
                         num.made.add(ms_of(now - j.arrival));
                         lead(ms_of(now - j.arrival));
                         LONGLONG mid = std::max(j.arrival + ticks_of(lead_ms), now);
-                        if (last_due && mid < last_due + ticks_of(src_ms * 0.2)) mid = last_due + ticks_of(src_ms * 0.2);
+                        if (last_due && mid < last_due + ticks_of(gap_after_original())) mid = last_due + ticks_of(gap_after_original());
                         double share = share_ms();
                         num.share.add(share);
                         post(show, 1, mid, j.arrival, j.idb * 2 - 1);
@@ -1563,14 +1606,14 @@ static DWORD WINAPI worker_main(void *)
                     if (how == EARLY_COMPLETE) {
                     if (compose(HUD0 + j.out, show, j.a, j.b)) show = HUD0 + j.out;
                     if (video_hook) video_hook(show, j.a, j.b);
-                    show = nr_finish(show, j.a, j.b, 0.5f);
+                    show = nr_finish(show, j.a, j.b, phase_now);
                     LONGLONG now = qpc();
                     num.hud.add(ms_of(now - t1));
                     num.made.add(ms_of(now - j.arrival));
                     if (bench_on && bench_n < BENCH_MAX) { bench_sample[bench_n] = {(float)ready_ms, (float)ms_of(t1 - t0), (float)ms_of(now - j.arrival)}; InterlockedIncrement(&bench_n); }
                     lead(ms_of(now - j.arrival));
                     LONGLONG want = j.arrival + ticks_of(lead_ms), mid = std::max(want, now), half = ticks_of(src_ms * 0.5);
-                    if (last_due && mid < last_due + ticks_of(src_ms * 0.2)) mid = last_due + ticks_of(src_ms * 0.2);
+                    if (last_due && mid < last_due + ticks_of(gap_after_original())) mid = last_due + ticks_of(gap_after_original());
                     double share = share_ms();
                     num.share.add(share);
                     bool skip = mid - want > half;
@@ -2040,6 +2083,20 @@ static DWORD WINAPI present_main(void *)
     auto present = [&] {
         LONG queue = tune.sync && tearing ? 2 : tune.queue; // without V-Sync nothing waits
         if (queue_now != queue && dd) { queue_now = queue; dd->SetMaximumFrameLatency((UINT)std::min<LONG>(3, std::max<LONG>(1, queue_now))); }
+        // when Windows composes (a window), a picture posted just before a refresh is taken at that refresh or the next,
+        // by chance: 30 fps came out 25-44 ms apart. Posted that close, it waits until just after the refresh instead.
+        static LONGLONG posted;
+        if (num.composed == 1 && !getenv("PKAPP_NO_PHASE"))
+        {
+            DWM_TIMING_INFO ti = {}; ti.cbSize = sizeof ti;
+            LONGLONG now = qpc();
+            if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.qpcRefreshPeriod > 0 && now - posted > (LONGLONG)ti.qpcRefreshPeriod * 3 / 2)
+            {
+                LONGLONG per = (LONGLONG)ti.qpcRefreshPeriod, into = ((now - (LONGLONG)ti.qpcVBlank) % per + per) % per;
+                if (into > per - ticks_of(2.0)) wait_until(now + per - into + ticks_of(0.5));
+            }
+        }
+        posted = qpc();
         HRESULT hr = tune.sync && tearing ? chain->Present(0, DXGI_PRESENT_ALLOW_TEARING) : chain->Present(1, DXGI_PRESENT_DO_NOT_WAIT);
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) InterlockedExchange(&present_lost, 1);
         if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) { static int said; if (said++ < 5) logf("present: failed %08lx", (unsigned long)hr); }
@@ -2050,7 +2107,7 @@ static DWORD WINAPI present_main(void *)
     int again_n = 0;
     auto repeat = [&](LONGLONG due) { // shows the last picture again when it is time; true: look at the queue again
         while (again_n && qpc() - again[0] > ticks_of(2)) { memmove(again, again + 1, sizeof(LONGLONG) * 3); --again_n; } // missed
-        if (!again_n || (due && due < again[0] + ticks_of(6.6))) return false; // a scan takes a refresh: nothing may be in the way of the next picture
+        if (!again_n || (due && due < again[0] + ticks_of(std::max(6.6, refresh_ms() + 0.1)))) return false; // a scan takes a refresh: nothing may be in the way of the next picture
         LONGLONG left = again[0] - qpc();
         if (left > ticks_of(1.2) && !due) { WaitForSingleObject(item_wake, (DWORD)std::max(1.0, ms_of(left) - 1.0)); return true; }
         wait_until(again[0]);
@@ -2201,7 +2258,7 @@ static DWORD WINAPI present_main(void *)
         {
             LONGLONG next = made_at + ticks_of(src_ms);
             double span = ms_of(next - last_present);
-            int n = std::min(3, (int)(span / 10.0));
+            int n = std::min(3, std::max(0, (int)(span / std::max(10.0, refresh_ms() + 0.1)) - 1)); // never closer than a refresh
             for (int i = 1; i <= n; i++) again[again_n++] = last_present + ticks_of(span * i / (n + 1));
         }
         if (media && GetTickCount64() - media_checked > 1000)
