@@ -84,20 +84,22 @@ Measured on: RTX 5080, 4K, default settings, in ms
 | NVIDIA DLSS FG 2x | 14 |
 | NVIDIA VFG 4x | 19 |
 
-**30 fps games** (originals are twice as far apart, so longer than 60 fps games)
+**30 fps games** (fastest preset, *Instant*)
 
-| Model | Instant | Fast | Balanced | Quality |
-|---|---|---|---|---|
-| NVIDIA VFG 2x | 17 | 18 | 21 | 21 |
-| NVIDIA VFG 3x | 24 | 25 | 28 | 28 |
-| NVIDIA VFG 4x | 28 | 28 | 31 | 31 |
-| NVIDIA DLSS FG 2x | 19 | 22 | 23 | 24 |
-| NVIDIA DLSS FG 3x | 27 | 28 | 30 | 31 |
-| NVIDIA DLSS FG 4x | 35 | 35 | 35 | 36 |
-| RIFE 4.6 2x | 17 | 20 | 21 | 21 |
-| RIFE 4.15 lite 2x | 18 | 20 | 22 | 22 |
-| FSR 3 2x | 15 | 18 | 20 | 24 |
-| AMD FSR FG 2x | 16 | 18 | 20 | 25 |
+| Model | Instant |
+|---|---|
+| NVIDIA VFG 2x | 17 |
+| NVIDIA VFG 3x | 24 |
+| NVIDIA VFG 4x | 28 |
+| NVIDIA DLSS FG 2x | 19 |
+| NVIDIA DLSS FG 3x | 27 |
+| NVIDIA DLSS FG 4x | 35 |
+| RIFE 4.6 2x | 17 |
+| RIFE 4.15 lite 2x | 18 |
+| FSR 3 2x | 15 |
+| AMD FSR FG 2x | 16 |
+
+*Balanced* and *Quality* can add up to 9 ms. A 30 fps game has originals twice as far apart, so longer than a 60 fps game.
 
 - **A bigger multiplier adds more delay** (2x → 4x: about +9 ms). If response matters, use 2x.
 - A 60 fps game has originals half as far apart, so about 8-9 ms less than a 30 fps game.
