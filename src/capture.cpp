@@ -253,6 +253,11 @@ public:
             AcquireSRWLockExclusive(&gate);
             if (state != State_Stopped && out) out->on_buffer(data, (size_t)size, vf);
             ReleaseSRWLockExclusive(&gate);
+            // 3070 test build (12-01): the driver's thread waits here; a long wait on the program's side would show up as a card that
+            // stops sending pictures
+            double held = ms_of(qpc() - arrival);
+            static int said;
+            if (held > 200 && said++ < 20) logf("capture: the card's thread was held %.0f ms by the program", held);
         }
         else o->on_audio(data, (size_t)size, af);
         return S_OK;

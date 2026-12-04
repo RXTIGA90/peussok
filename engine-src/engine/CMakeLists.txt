@@ -56,8 +56,8 @@ target_compile_definitions(peussok_engine PRIVATE FFX_OF FFX_FI PK_GPU_KEEPER=1)
 target_include_directories(peussok_engine PRIVATE "${RIFE}" "${CMAKE_CURRENT_BINARY_DIR}" "${FFX}/include" "${FFX}/src/shared" "${FFX}/src/backends/shared" "${FFX}/src/components" "${FFX}/src/backends/vk" "${FFX}/shaders-generated" "${Vulkan_INCLUDE_DIR}")
 target_link_libraries(peussok_engine PRIVATE ncnn bcrypt wintrust "${VULKAN_IMPLIB}")
 add_dependencies(peussok_engine vulkan_implib)
-# NVIDIA VFG (runtime downloaded by the user), AMD FSR FG (AMD signed DLLs, binary license) and the GPU path are in
-# every build, and DLSS FG.
+# 2.3.3: NVIDIA VFG (runtime downloaded by the user), AMD FSR FG (AMD signed DLLs, binary license) and the GPU path are in
+# every build, and DLSS FG since 2.3.4.
 target_sources(peussok_engine PRIVATE vfg_engine.cpp amdfg_engine.cpp gpu_interop.cpp seq_gpu.cpp dlssg_engine.cpp) # 2.3.4: DLSS FG public
 target_link_libraries(peussok_engine PRIVATE d3d11 dxgi)
 target_compile_definitions(peussok_engine PRIVATE PK_INTERNAL_VFG=1 PK_INTERNAL_DLSSG=1)

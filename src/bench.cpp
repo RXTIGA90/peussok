@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <avrt.h>
 #include <cmath>
+#include <wincodec.h>
 
 const int bench_w[BENCH_SIZES] = {1920, 2560, 3840}, bench_h[BENCH_SIZES] = {1080, 1440, 2160};
 BenchResult bench_result;
@@ -31,14 +32,85 @@ static FILE *game_file()
         if (FILE *f = _wfopen((d + L"\\bench\\game.nv12").c_str(), L"rb")) return f;
     return nullptr;
 }
+// 1.0.4 (12-03): pictures of a game that come with the program, bench\game-01.jpg ... game-16.jpg (3840x2160, a fast camera turn in
+// GTA 6 recorded from a PS5). The drawn picture moved slowly and evenly: VFG 4K made a picture in 2.7 ms there and 3.5 ms in the game.
+static bool jpg_nv12(IWICImagingFactory *wic, const std::wstring &path, std::vector<uint8_t> &out, int gw, int gh)
+{
+    IWICBitmapDecoder *dec = nullptr;
+    IWICBitmapFrameDecode *fr = nullptr;
+    IWICBitmapScaler *sc = nullptr;
+    IWICFormatConverter *cv = nullptr;
+    UINT iw = 0, ih = 0;
+    bool ok = false;
+    std::vector<uint8_t> bgra((size_t)gw * gh * 4);
+    if (SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(fr->GetSize(&iw, &ih)) && iw && ih &&
+        SUCCEEDED(wic->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(fr, (UINT)gw, (UINT)gh, WICBitmapInterpolationModeFant)) && SUCCEEDED(wic->CreateFormatConverter(&cv)) &&
+        SUCCEEDED(cv->Initialize(sc, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(cv->CopyPixels(nullptr, (UINT)gw * 4, (UINT)bgra.size(), bgra.data())))
+    {
+        // BT.709, limited range, as a capture card sends it
+        out.resize((size_t)gw * gh * 3 / 2);
+        uint8_t *y = out.data(), *uv = y + (size_t)gw * gh;
+        for (int j = 0; j < gh; j++)
+            for (int i = 0; i < gw; i++)
+            {
+                const uint8_t *p = &bgra[((size_t)j * gw + i) * 4];
+                y[(size_t)j * gw + i] = (uint8_t)(16.5 + (0.2126 * p[2] + 0.7152 * p[1] + 0.0722 * p[0]) * 219.0 / 255.0);
+            }
+        for (int j = 0; j < gh / 2; j++)
+            for (int i = 0; i < gw / 2; i++)
+            {
+                double r = 0, g = 0, b = 0;
+                for (int dy = 0; dy < 2; dy++)
+                    for (int dx = 0; dx < 2; dx++)
+                    {
+                        const uint8_t *p = &bgra[((size_t)(2 * j + dy) * gw + 2 * i + dx) * 4];
+                        b += p[0]; g += p[1]; r += p[2];
+                    }
+                r /= 4; g /= 4; b /= 4;
+                uv[(size_t)j * gw + 2 * i] = (uint8_t)std::min(240.0, std::max(16.0, 128.5 + (-0.1146 * r - 0.3854 * g + 0.5 * b) * 224.0 / 255.0));
+                uv[(size_t)j * gw + 2 * i + 1] = (uint8_t)std::min(240.0, std::max(16.0, 128.5 + (0.5 * r - 0.4542 * g - 0.0458 * b) * 224.0 / 255.0));
+            }
+        ok = true;
+    }
+    if (cv) cv->Release();
+    if (sc) sc->Release();
+    if (fr) fr->Release();
+    if (dec) dec->Release();
+    return ok;
+}
 static bool game_pictures(int w, int h)
 {
     const int gw = 3840, gh = 2160;
-    FILE *f = game_file();
-    if (!f) return false;
+    static std::vector<uint8_t> jpg[LOOP]; // decoded once, for every size
+    static int jpg_n = -1;
+    if (jpg_n < 0)
+    {
+        jpg_n = 0;
+        IWICImagingFactory *wic = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))))
+        {
+            for (const std::wstring &d : {exe_dir(), data_dir()})
+            {
+                for (int k = 0; k < LOOP; k++)
+                {
+                    wchar_t name[40];
+                    swprintf(name, 40, L"\\bench\\game-%02d.jpg", k + 1);
+                    if (!jpg_nv12(wic, d + name, jpg[jpg_n], gw, gh)) break;
+                    jpg_n++;
+                }
+                if (jpg_n >= 4) break;
+                jpg_n = 0;
+            }
+            wic->Release();
+        }
+        logf("bench: %d game pictures", jpg_n);
+    }
+    FILE *f = jpg_n >= 4 ? nullptr : game_file();
+    if (!f && jpg_n < 4) return false;
     std::vector<uint8_t> big((size_t)gw * gh * 3 / 2);
     int n = 0;
-    for (; n < LOOP && fread(big.data(), 1, big.size(), f) == big.size(); n++)
+    for (; n < LOOP && (f ? fread(big.data(), 1, big.size(), f) == big.size() : n < jpg_n && (big = jpg[n], true)); n++)
     {
         auto &p = picture[n];
         p.resize((size_t)w * h * 3 / 2);
@@ -62,7 +134,7 @@ static bool game_pictures(int w, int h)
         shrink(big.data(), gw, gh, p.data(), w, h, 1);
         shrink(&big[(size_t)gw * gh], gw / 2, gh / 2, &p[(size_t)w * h], w / 2, h / 2, 2);
     }
-    fclose(f);
+    if (f) fclose(f);
     if (n < 4) return false;
     loop_n = n;
     return true;
@@ -164,7 +236,7 @@ static bool measure(const VideoFormat &f, int frames, BenchCell &c)
 {
     for (int i = 0; i < 24 && !cancel; i++) feed_one(f); // clocks and averages settle
     video_bench(true);
-    LONG64 made = num.made_count, sources = num.sources;
+    LONG64 made = num.made_count, sources = num.sources, skipped = num.skipped;
     for (int i = 0; i < frames && !cancel; i++) feed_one(f);
     Sleep(20);
     std::vector<float> ready, gen, total;
@@ -172,6 +244,7 @@ static bool measure(const VideoFormat &f, int frames, BenchCell &c)
     video_bench(false);
     c.frames = (int)(num.sources - sources);
     c.missed = std::max(0, c.frames - (int)(num.made_count - made));
+    c.skipped = (int)(num.skipped - skipped);
     c.ready = pick(ready, 0.5);
     c.gen = pick(gen, 0.5);
     c.gen95 = pick(gen, 0.95);
@@ -183,14 +256,18 @@ static bool measure(const VideoFormat &f, int frames, BenchCell &c)
 static void derive(const ModelInfo &m, BenchCell &c)
 {
     if (c.state != 1) return;
+    // 1.0.4 (12-03): a made picture measured at 2x (VFG 4K: 2.72 ms) takes longer when three are made one after the other at 60 fps
+    // (5.2 ms in a game): the benchmark said 4x and 4x dropped 1314 pictures. The time at the multiplier really tried is used, and at
+    // 60 fps the multiplier is the largest one that was really run without the engine falling behind.
+    const double g = c.gen_multi > c.gen95 ? c.gen_multi : c.gen95;
     auto mult = [&](double source) { // all made pictures of one original must be ready before the next original arrives
         double room = 0.85 * 1000.0 / source - (c.made95 - c.gen95);
-        int n = c.gen95 > 0 ? (int)(room / c.gen95) : 0;
+        int n = g > 0 ? (int)(room / g) : 0;
         return std::min(1 + std::max(0, n), m.multi ? 4 : 2);
     };
-    c.mult60 = mult(60);
-    c.mult30 = mult(30);
-    c.mult120 = mult(120);
+    c.mult60 = c.tried ? c.tried : mult(60);
+    c.mult30 = std::max(c.mult60, mult(30));
+    c.mult120 = std::min(c.mult60, mult(120));
     c.max_fps = c.gen > 0 ? 1000.f / c.gen : 0;
     c.latency = m.family == FAMILY_EXTRA ? c.ready + 0.3f : c.made + 0.1f + 0.25f * 16.667f;
 }
@@ -283,6 +360,7 @@ static DWORD WINAPI bench_main(void *)
             if (!r.reason[m].empty()) { c.state = 2; InterlockedIncrement(&bench_done); continue; }
             bool rife = models[m].family == FAMILY_RIFE;
             int first = models[m].id == 0 && f.h > 1300 ? 2 : 1; // what the program uses by itself
+            tune.mult = 2;
             tune.flow = rife ? first : 0;
             tune.model = models[m].id;
             ULONGLONG begin = GetTickCount64();
@@ -307,6 +385,19 @@ static DWORD WINAPI bench_main(void *)
                     if (!measure(f, frames, c)) break;
                     if (!rife || level >= (f.h > 1300 ? 3 : 2) || (c.made95 < 0.85 * 1000.0 / 60 && c.missed * 10 < c.frames)) break;
                 }
+            // 1.0.4: 3x and 4x really run at 60 fps (the largest first); kept when fewer than one original in twelve came while the
+            // engine was still busy with the made pictures of the one before
+            if (ok && models[m].multi && c.state == 1 && !cancel)
+                for (int x = 4; x >= 3 && !cancel; x--)
+                {
+                    BenchCell t = c;
+                    tune.mult = x;
+                    for (int i = 0; i < 60 && !cancel; i++) feed_one(f); // the made pictures of the larger multiplier settle
+                    if (!measure(f, std::max(frames, 120), t)) break;
+                    logf("bench: %ls %dx%d %dx: gen=%.2f/%.2f skipped=%d/%d", models[m].name, f.w, f.h, x, t.gen, t.gen95, t.skipped, t.frames);
+                    if (t.skipped * 12 <= t.frames && video_mult_now() >= x) { c.tried = x; c.gen_multi = t.gen95; break; }
+                }
+            tune.mult = 2;
             derive(models[m], c);
             logf("bench: %ls %dx%d state=%d ready=%.2f gen=%.2f/%.2f made=%.2f/%.2f missed=%d/%d flow=%d x60=%d x30=%d x120=%d", models[m].name, f.w, f.h, c.state, c.ready, c.gen, c.gen95, c.made, c.made95, c.missed, c.frames, c.flow, c.mult60, c.mult30, c.mult120);
             bench_result.cell[m][s] = c; // shown while it runs
@@ -333,7 +424,7 @@ static DWORD WINAPI bench_main(void *)
         out = _wfopen((data_dir() + L"\\benchmark.bin").c_str(), L"wb");
         if (out)
         {
-            int head[8] = {2, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
+            int head[8] = {3, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
             fwrite(head, sizeof head, 1, out);
             fwrite(r.model_id, sizeof r.model_id, 1, out);
             int mon[2] = {r.monitor_hz, r.monitor_h};
@@ -363,7 +454,7 @@ void bench_load()
     if (!in) return;
     BenchResult r;
     int head[8] = {}, mon[2] = {};
-    bool ok = fread(head, sizeof head, 1, in) == 1 && head[0] == 2 && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
+    bool ok = fread(head, sizeof head, 1, in) == 1 && head[0] == 3 && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
     auto take = [&](std::wstring &s) {
         int n = 0;
         ok = ok && fread(&n, sizeof n, 1, in) == 1 && n >= 0 && n < 500;

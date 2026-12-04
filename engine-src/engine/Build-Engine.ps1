@@ -37,15 +37,15 @@ if(-not (Test-Path (Join-Path $dsrc0 'sdk\include'))){Write-Warning "DLSS SDK no
  $env:ZIG_GLOBAL_CACHE_DIR=$saved
  if($LASTEXITCODE){throw 'pk_dlssg build failed'}
  Get-ChildItem (Join-Path $dest 'engines\dlssg') -Filter '*.pdb'|Remove-Item;Get-ChildItem (Join-Path $dest 'engines\dlssg') -Filter '*.lib'|Remove-Item
- # nvngx_dlssg.dll (NVIDIA-signed, public Streamline/DLSS SDK 310.9.16) is bundled in the installer under the NVIDIA RTX SDK
+ # 2.3.4: nvngx_dlssg.dll (NVIDIA-signed, public Streamline/DLSS SDK 310.9.16) is bundled in the installer under the NVIDIA RTX SDK
  # license (copied beside it). It is never part of the source repository (build/ and dist/ are ignored).
  $nsrc=if($env:PK_DLSSG_RUNTIME_SRC){$env:PK_DLSSG_RUNTIME_SRC}else{(Join-Path $root 'sdk\streamline-bin')}
  Copy-Item -LiteralPath (Join-Path $nsrc 'nvngx_dlssg.dll') -Destination (Join-Path $dest 'engines\dlssg')
  Copy-Item -LiteralPath (Join-Path $nsrc 'nvngx_dlss.license.txt') -Destination (Join-Path $dest 'engines\dlssg\LICENSE-NVIDIA-RTX-SDK.txt')
  foreach($f in @('NOTICE-NVIDIA-DLSSG.txt')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dlssg\$f") -Destination (Join-Path $dest 'engines\dlssg')}
 } }
-# the extra RIFE models (4.17-4.26) are no longer shipped (only the measured models are kept).
-# AMD FSR FG and the NVIDIA VFG notice are staged in public builds too.
+# 2.3.2: the extra RIFE models (4.17-4.26) are no longer shipped (11-18: only the measured models are kept).
+# 2.3.3: AMD FSR FG and the NVIDIA VFG notice are staged in public builds too (DLSS FG is staged above, 1.1.0: every build).
 $zig=Join-Path $root 'toolchain\zig-x86_64-windows-0.14.1\zig.exe';$saved=$env:ZIG_GLOBAL_CACHE_DIR
 $asrc0=if($env:PK_AMDFG_SRC){$env:PK_AMDFG_SRC}else{(Join-Path $root 'sdk\fidelityfx')}
 if(-not (Test-Path (Join-Path $asrc0 'sdk\Kits'))){Write-Warning "FidelityFX SDK 2.4 not found ($asrc0): AMD FSR FG is left out"}
@@ -64,7 +64,7 @@ if(-not (Test-Path (Join-Path $asrc0 'sdk\Kits'))){Write-Warning "FidelityFX SDK
 }
 # NVIDIA VFG notice and download script: in every build, also without the AMD SDK.
 New-Item -ItemType Directory -Path (Join-Path $dest 'engines\nvvfg') -Force|Out-Null;foreach($f in @('NOTICE-NVIDIA-VFG.txt','Get-NvidiaVfg.ps1')){Copy-Item -LiteralPath (Join-Path $PSScriptRoot "nvvfg\$f") -Destination (Join-Path $dest 'engines\nvvfg')}
-# official Vulkan loader (LunarG runtime components zip) for PCs whose graphics driver left no vulkan-1.dll. Not part of
+# 1.1.5: official Vulkan loader (LunarG runtime components zip) for PCs whose graphics driver left no vulkan-1.dll. Not part of
 # the source repository; the hash is the one the application checks (engine/vulkan_pin.h).
 $vsrc=if($env:PK_VULKANRT_SRC){$env:PK_VULKANRT_SRC}else{(Join-Path $root 'sdk\vulkan-runtime')}
 if(-not (Test-Path (Join-Path $vsrc 'x64\vulkan-1.dll'))){Write-Warning "Vulkan runtime components not found ($vsrc): engine\vulkan is left out"}else{

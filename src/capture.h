@@ -17,6 +17,7 @@ struct VideoFormat
     double fps = 0;
     bool bottom_up = false;
     bool full = false; // levels 0-255, as JPEG has them
+    float white = 0;   // 1.0.4: a screen texture in scRGB (R16G16B16A16_FLOAT) from an HDR desktop, with this SDR white (hdrcap.h); 0: BGRA8
 };
 struct AudioFormat { int rate = 0, channels = 0, bits = 0; };
 struct Device { std::wstring name, path; };

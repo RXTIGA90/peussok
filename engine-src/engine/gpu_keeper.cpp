@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// "GPU clock keep" (settings switch, aimed at AMD/Intel). Those GPUs lower their clock when work
+// 1.7.8 "GPU clock keep" (settings switch, aimed at AMD/Intel). Those GPUs lower their clock when work
 // arrives in bursts (one inference, then idle until the next source frame) and ramp up only after a
-// delay, so each inference runs at a low clock (RX 6600 generated too little at ~60% load).
+// delay, so each inference runs at a low clock (11-08: RX 6600 generated too little at ~60% load).
 // While generation runs, a small compute shader is dispatched back to back on its own Vulkan device
 // and lowest-priority queue, so the GPU never looks idle to its power management.
 // Each dispatch is tuned to about 0.25 ms on a few workgroups, leaving almost all compute units free.
@@ -88,7 +88,7 @@ struct Keeper{
   vkCmdPushConstants(cb,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,4,&iters);vkCmdDispatch(cb,kGroups,1,1);if(vkEndCommandBuffer(cb))return false;
   VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};s.commandBufferCount=1;s.pCommandBuffers=&cb;
   if(vkQueueSubmit(queue,1,&s,fence))return false;
-  // a wait that times out (GPU stalled over 1 s) left the command buffer and fence pending, and the next
+  // 1.8.0: a wait that times out (GPU stalled over 1 s) left the command buffer and fence pending, and the next
   // dispatch re-recorded and resubmitted them (invalid Vulkan use). Wait for the device before reusing either.
   VkResult r=vkWaitForFences(dev,1,&fence,VK_TRUE,1000000000ull);if(r!=VK_SUCCESS)vkDeviceWaitIdle(dev);
   return !vkResetFences(dev,1,&fence)&&r==VK_SUCCESS;}

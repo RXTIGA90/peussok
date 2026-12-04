@@ -1,0 +1,2 @@
+﻿이 파일이 있으면 설정과 기록을 이 폴더의 data 안에 저장해요 (포터블).
+With this file beside the program, settings and logs stay in its data folder.

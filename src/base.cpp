@@ -66,6 +66,13 @@ void log_open()
     MoveFileExW(p.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
     log_file = _wfopen(p.c_str(), L"wb");
 }
+std::string utf8(const std::wstring &w)
+{
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string u((size_t)std::max(0, n), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &u[0], n, nullptr, nullptr);
+    return u;
+}
 void logf(const char *format, ...)
 {
     char line[1024];

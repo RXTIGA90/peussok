@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// NVIDIA Video Frame Generation (NVIDIA Video Effects SDK) as a SeqEngine.
+// TEST ONLY (11-16): NVIDIA Video Frame Generation (NVIDIA Video Effects SDK) as a SeqEngine.
 // No NVIDIA binary is shipped: the runtime is the one the user installed (nvidia-vfx from
 // pypi.nvidia.com, folder ...\site-packages\nvvfx\libs) or a folder named by PK_VFG_DIR.
 // API declarations follow the MIT-licensed NVIDIA Broadcast VFX SDK headers and the MIT
@@ -80,7 +80,7 @@ std::wstring findRuntime() {
 }
 
 struct Vfg final : SeqEngine {
- Api api; NvVFX_Handle fx = nullptr; CUstream stream = nullptr; int w = 0, h = 0; unsigned mode = 1;  // MEDIUM (was HIGH = 2, ~4x the GPU time; 4070-class 3.6% live). The benchmark used MEDIUM.
+ Api api; NvVFX_Handle fx = nullptr; CUstream stream = nullptr; int w = 0, h = 0; unsigned mode = 1;  // 2.2.9: MEDIUM (was HIGH = 2, ~4x the GPU time; 4070-class 3.6% live). The benchmark used MEDIUM.
  NvCVImage src[2]{}, dst{}, tmp{}; uint64_t srcId[2]{}; int next = 0;
  std::vector<uint8_t> host;
  ~Vfg() { release(); if (stream && api.streamDestroy) api.streamDestroy(stream); }
@@ -90,18 +90,24 @@ struct Vfg final : SeqEngine {
   if (dst.pixels) api.imgDealloc(&dst); if (tmp.pixels) api.imgDealloc(&tmp);
   memset(src, 0, sizeof src); memset(&dst, 0, sizeof dst); memset(&tmp, 0, sizeof tmp); srcId[0] = srcId[1] = 0; w = h = 0;
  }
+ // 1.0.5 (Peussok): VFG's own shot change detection. With it, a pair whose motion it cannot follow (a map zoomed, a UI fading in)
+ // comes back as an original instead of a picture that breaks. PK_VFG_SHOT=0/1 (tests); the default is set after measuring.
+ static unsigned shot_detection() {
+  wchar_t v[4]; DWORD n = GetEnvironmentVariableW(L"PK_VFG_SHOT", v, 4);
+  return n == 1 ? (v[0] == L'1' ? 1u : 0u) : 0u;
+ }
  bool setup(int fw, int fh) {
   release(); w = fw; h = fh;
   for (auto& s : src) if (api.imgAlloc(&s, w, h, NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 32)) return false;
   if (api.imgAlloc(&dst, w, h, NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 32)) return false;
   if (api.create("VideoFrameGeneration", &fx)) { fx = nullptr; return false; }
   if (api.setStream(fx, "CudaStream", stream) || api.setU32(fx, "InputWidth", w) || api.setU32(fx, "InputHeight", h) ||
-      api.setU32(fx, "Mode", mode) || api.setU32(fx, "AutomaticShotChangeDetectionEnabled", 0) || api.load(fx) ||
+      api.setU32(fx, "Mode", mode) || api.setU32(fx, "AutomaticShotChangeDetectionEnabled", shot_detection()) || api.load(fx) ||
       api.setImage(fx, "DstImage0", &dst) || api.setU32(fx, "FrameMultiplier", 0)) return false;
   return true;
  }
  // Host frame (ch 3 BGR / 4 BGRA) -> GPU RGBA slot; the SDK converts during the transfer.
- // never write into the slot the other side of this pair uses (3x/4x reuse an older source:
+ // 11-16: never write into the slot the other side of this pair uses (3x/4x reuse an older source:
  // with A cached, the round-robin slot could be A's own slot, and B overwrote it).
  int upload(const uint8_t* f, int ch, uint64_t id, int avoidSlot, uint64_t avoidId) {
   if (id) for (int k = 0; k < 2; k++) if (srcId[k] == id) return k;
@@ -123,7 +129,7 @@ struct Vfg final : SeqEngine {
   if (t <= 0.f || t >= 1.f) { memcpy(o, t <= 0.f ? a : b, (size_t)fw * fh * ch); wait = 0; return 0; }
   if ((fw != w || fh != h) && !setup(fw, fh)) { release(); return -2; }
   auto t0 = std::chrono::steady_clock::now();
-  // 3x check: same source on both sides (repeated capture frame) -> nothing to interpolate.
+  // 11-16 3x check: same source on both sides (repeated capture frame) -> nothing to interpolate.
   if (a == b || (aid && aid == bid)) { memcpy(o, a, (size_t)fw * fh * ch); wait = 0; note("same", aid, bid, t, ka_dbg(), -1); return 0; }
   int ka = upload(a, ch, aid, -1, bid); if (ka < 0) { note("upA", aid, bid, t, -1, -1); return -2; }
   if (!aid) srcId[ka] = 0;

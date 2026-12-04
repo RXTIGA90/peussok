@@ -93,6 +93,18 @@ struct Nvml
     }
 };
 static Nvml nvml;
+// 12-03: for gpu_wake (gpuwake.cpp), from its own thread: an NVML handle of its own, opened on first use
+bool sys_gpu_clock(float &mhz, float &max_mhz)
+{
+    static Nvml n;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID p, PVOID *) -> BOOL { static_cast<Nvml *>(p)->open(info.gpu); return TRUE; }, &n, nullptr);
+    unsigned v = 0, m = 0;
+    if (!n.dev || !n.clock || !n.max_clock || n.clock(n.dev, 0, &v) || n.max_clock(n.dev, 0, &m) || !m) return false;
+    mhz = (float)v;
+    max_mhz = (float)m;
+    return true;
+}
 
 // ---- every other maker: the numbers Task Manager shows (D3DKMT) ----
 struct KmAdapter { LUID luid; UINT handle; };

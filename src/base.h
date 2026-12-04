@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#define APP_VERSION L"1.0.3"
+#define APP_VERSION L"1.1.0"
 
 template <class T> inline void release(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
@@ -30,6 +30,7 @@ void wait_until(LONGLONG target); // high resolution timer, then a short spin
 // ---- log: %LOCALAPPDATA%\Peussok\app.log (started new each run) ----
 void log_open();
 void logf(const char *format, ...);
+std::string utf8(const std::wstring &w); // for logf: %ls leaves out a path with Korean letters (C locale)
 std::wstring data_dir();
 std::wstring exe_dir();
 bool portable_setup(); // portable.txt beside the program: settings, logs and NVIDIA files in its data folder (call first)

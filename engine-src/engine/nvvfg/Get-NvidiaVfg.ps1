@@ -3,6 +3,14 @@
 # Steps: download the wheel (zip) -> check SHA-256 -> unpack only the 5 runtime DLLs -> check each is NVIDIA-signed -> delete the wheel.
 param([string]$Dest = (Join-Path $env:LOCALAPPDATA 'Peussok\nvidia-vfg'))
 $ErrorActionPreference = 'Stop'
+# 1.0.4 (12-03): some PCs have a PSModulePath (PowerShell 7, other tools) where Windows PowerShell cannot find its own
+# commands, so Get-FileHash was "not recognized". The PowerShell folders of Windows come first now, and the hash is .NET's own.
+$env:PSModulePath = (@("$env:ProgramFiles\WindowsPowerShell\Modules", "$PSHOME\Modules") + ($env:PSModulePath -split ';' | Where-Object { $_ })) -join ';'
+function Get-Sha256([string]$path) {
+    $f = [System.IO.File]::OpenRead($path)
+    try { $s = [System.Security.Cryptography.SHA256]::Create(); ([BitConverter]::ToString($s.ComputeHash($f)) -replace '-', '') } finally { $f.Dispose() }
+}
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security') -ErrorAction SilentlyContinue # Get-AuthenticodeSignature
 $wheel = 'nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl'
 $url = "https://pypi.nvidia.com/nvidia-vfx/$wheel"
 $sha = 'CEBAA12411F7E22B39293205C5C4D07B8073D14CA1E0E7727EE4375207A36445'
@@ -31,7 +39,7 @@ try {
     $out.Close(); $in.Close(); $client.Dispose()
     Write-Progress -Activity 'NVIDIA VFG 받는 중' -Completed
     Write-Host '파일 확인 중 (SHA-256)...'
-    $h = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    $h = Get-Sha256 $tmp
     if ($h -ne $sha) { throw "파일이 NVIDIA 공개 값과 달라요 (SHA-256 $h)" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($tmp)

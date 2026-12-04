@@ -2,7 +2,7 @@
 // GPU-path slot API for the D3D12 offscreen frame generators
 // (family 5 = NVIDIA DLSS Frame Generation through pk_dlssg.dll, family 6 = AMD FidelityFX FG through pk_amdfg.dll).
 // Same calls as pk_gpu_ctx_* (RIFE) and pk_vfg_gpu_ctx_* (VFG): the application shares D3D11 textures by NT handle,
-// the DLL opens them in D3D12 and copies on the GPU (no CPU upload/readback). 2x; DLSS FG 3x/4x (t = i/n).
+// the DLL opens them in D3D12 and copies on the GPU (no CPU upload/readback). 2x; DLSS FG 3x/4x (t = i/n) since 11-30.
 #include <windows.h>
 #include <string>
 #include <cstring>
@@ -22,7 +22,7 @@ bool exists(const std::wstring& p) { DWORD a = GetFileAttributesW(p.c_str()); re
 std::wstring dlssgRuntime(const std::wstring& bundled) {
  wchar_t v[MAX_PATH]; DWORD n = GetEnvironmentVariableW(L"PK_DLSSG_DIR", v, MAX_PATH);
  if (n && n < MAX_PATH && exists(std::wstring(v) + L"\\nvngx_dlssg.dll")) return v;
- if (!bundled.empty() && exists(bundled + L"\\nvngx_dlssg.dll")) return bundled; // bundled runtime
+ if (!bundled.empty() && exists(bundled + L"\\nvngx_dlssg.dll")) return bundled; // 2.3.4: bundled runtime
  n = GetEnvironmentVariableW(L"LOCALAPPDATA", v, MAX_PATH);
  if (n && n < MAX_PATH) { std::wstring c = std::wstring(v) + L"\\Peussok\\nvidia-dlssg"; if (exists(c + L"\\nvngx_dlssg.dll")) return c; }
  return L"";
@@ -30,7 +30,7 @@ std::wstring dlssgRuntime(const std::wstring& bundled) {
 }
 extern "C" __declspec(dllexport) const char* pk_seq_gpu_error() { return err.c_str(); }
 extern "C" __declspec(dllexport) void* pk_seq_gpu_ctx_create(int family, const wchar_t* modelDir, int w, int h, uint8_t* luid8) {
- static std::mutex createMu; std::lock_guard<std::mutex> lk(createMu); // two pipelines created DLSS-G at once -> 0xBAD0000B
+ static std::mutex createMu; std::lock_guard<std::mutex> lk(createMu); // 11-18: two pipelines created DLSS-G at once -> 0xBAD0000B
  err.clear(); if (family != 5 && family != 6) { err = "family"; return nullptr; }
  const wchar_t* dll = family == 5 ? L"\\pk_dlssg.dll" : L"\\pk_amdfg.dll"; const char* px = family == 5 ? "dg_" : "fg_";
  HMODULE m = LoadLibraryExW((std::wstring(modelDir) + dll).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);

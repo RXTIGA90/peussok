@@ -25,6 +25,7 @@ public:
     void close();
     bool import(HANDLE nt, int expect);
     int generate(int a, uint64_t ida, int b, uint64_t idb, int out, float t) { return fn_generate(ctx, a, ida, b, idb, out, t, ms); }
+    double stage_ms(int k) const { return ms[k]; } // copy in, model, copy out of the last generate
     bool set_flow(int level) { return fn_flow && !fn_flow(ctx, level == 1 ? 0 : level); }
     bool can_flow() const { return fn_flow != nullptr; }
     const char *error() const { return fn_error ? fn_error() : "?"; }
@@ -34,6 +35,7 @@ public:
 
 private:
     void *engine = nullptr, *ctx = nullptr;
+    int family = -1; // of the open engine
     uint8_t id[8]{};
     double ms[3]{};
     void (*fn_destroy)(void *) = nullptr;
@@ -46,3 +48,9 @@ private:
 bool vfg_installed(); // NVIDIA's VFG runtime is on this PC
 int default_model();
 int nvidia_rtx(); // 0 no, 1 unknown generation, 20, 30, 40, 50
+std::wstring dlssg_folder(); // engines\dlssg
+void vfg_ampere_prepare(); // NVIDIA VFG on RTX 30 (vfg_ampere.cpp)
+void vfg_ampere_report();
+void dlssg_ampere_prepare(const std::wstring &dir); // DLSS FG on RTX 30 (dlssg_ampere.cpp)
+void dlssg_ampere_report();
+bool dlssg_ampere_gpu(); // CUDA device 0 is RTX 30 (dlssg_ampere.cpp)

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Offscreen NVIDIA DLSS Frame Generation (nvngx_dlssg.dll) through the public NGX DLSSG API.
-// Public DLSS SDK v310.9.16 headers only (sdk\include).
-// NGX core (_nvngx.dll) is taken from the display driver (DriverStore) and its exports are called
+// - Public DLSS SDK v310.9.16 headers only (sdk\include).
+// - NGX core (_nvngx.dll) is taken from the display driver (DriverStore) and its exports are called
 //   directly (the public nvsdk_ngx_loader.h does the same LoadLibrary lookup). The MSVC static lib
 //   nvsdk_ngx_d.lib cannot be linked with zig/mingw, so the few lib-side helpers
 //   (NVSDK_NGX_Parameter_Set*, *_EvaluateFeature_C) are implemented below on top of the core exports.
-// nvngx_dlssg.dll is never linked; NGX core loads it from the feature path list (rt\).
+// - nvngx_dlssg.dll is never linked; NGX core loads it from the feature path list (rt\).
 //
 // C API (ctypes):
 //   void* dg_create(const wchar_t* rtDir, const wchar_t* logPath, int w, int h, int mvW, int mvH, int fmt)
@@ -148,13 +148,13 @@ struct Engine {
     ID3D12Resource* up = nullptr; ID3D12Resource* rb = nullptr; uint8_t* upPtr = nullptr; uint8_t* rbPtr = nullptr;
     UINT64 offColor = 0, offMv = 0, offDepth = 0;
     NVSDK_NGX_Parameter* params = nullptr; NVSDK_NGX_Handle* fg = nullptr;
-    unsigned mfMax = 1; uint64_t lastA = 0; bool havePair = false; // multi-frame
+    unsigned mfMax = 1; uint64_t lastA = 0; bool havePair = false; // 11-17 multi-frame
     int cur = 0; uint64_t lastId = ~0ull; uint64_t frameId = 1; bool zeroMvUploaded = false; bool depthDirty = true;
     float mvsx = 1.f, mvsy = 1.f, depthVal = 0.5f, nearZ = 0.1f, farZ = 1000.f, fov = 1.0f; int invDepth = 0, camMotion = 1, neverFlags = 1, menuDet = 0, setFrameId = 1;
     LARGE_INTEGER qf;
     ID3D12QueryHeap* qh = nullptr; ID3D12Resource* qrb = nullptr; UINT64 tsFreq = 1;
     double stUpload = 0, stGpuEval = 0, stWait = 0, stRead = 0;
-    ID3D12Resource* gsrc = nullptr; ID3D12Resource* gout = nullptr; ID3D12Resource* gslot[8] = {}; int gslots = 0; // GPU path (shared D3D11 textures) // last call breakdown (ms)
+    ID3D12Resource* gsrc = nullptr; ID3D12Resource* gout = nullptr; ID3D12Resource* gslot[8] = {}; int gslots = 0; // 11-18 GPU path (shared D3D11 textures) // last call breakdown (ms)
 };
 
 static bool waitGpu(Engine* e) {
@@ -198,7 +198,7 @@ extern "C" __declspec(dllexport) int dg_set_f(Engine* e, const char* k, float v)
 }
 
 template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
-// the device, NGX and its parameters are made once per process and shared (see dg_create). Each engine used to make
+// 11-30: the device, NGX and its parameters are made once per process and shared (see dg_create). Each engine used to make
 // its own device and NGX init and leave them behind; after a few restarts (the application reopens an engine that fails)
 // a creation call failed and its null result was used: crash in dg_create. Now an engine releases what is its own.
 extern "C" __declspec(dllexport) void dg_destroy(Engine* e) {
@@ -348,7 +348,7 @@ static void fillOpt(Engine* e, NVSDK_NGX_DLSSG_Opt_Eval_Params& o, bool reset, u
 }
 
 // Feed one rendered frame (color + mv); DLSS-G writes the frame between the previous feed and this one into outI.
-// multi-frame: upload=false re-evaluates the same rendered frame for another multiFrameIndex (inputs unchanged).
+// 11-17 multi-frame: upload=false re-evaluates the same rendered frame for another multiFrameIndex (inputs unchanged).
 static int feed(Engine* e, const uint8_t* bgra, const void* mvHalf2, bool reset, bool readback, unsigned mfCount = 1, unsigned mfIndex = 1, bool upload = true) {
     LARGE_INTEGER t0, t1, t2; QueryPerformanceCounter(&t0);
     beginCl(e);
@@ -416,7 +416,7 @@ extern "C" __declspec(dllexport) int dg_interpolate(Engine* e, const uint8_t* a,
     return 0;
 }
 
-// multi-frame generation. count = generated frames per pair (1 = 2x, 2 = 3x, 3 = 4x; RTX 50 up to MultiFrameCountMax),
+// 11-17: multi-frame generation. count = generated frames per pair (1 = 2x, 2 = 3x, 3 = 4x; RTX 50 up to MultiFrameCountMax),
 // index = 1..count (frame at t = index/(count+1)). The first call for a new pair uploads b; later indices reuse it.
 extern "C" __declspec(dllexport) int dg_interpolate_mf(Engine* e, const uint8_t* a, const uint8_t* b, const void* mvHalf2, uint64_t idA, uint64_t idB,
                                                        unsigned count, unsigned index, uint8_t* out, double* msOut) {
@@ -438,7 +438,7 @@ extern "C" __declspec(dllexport) unsigned dg_mf_max(Engine* e) { return e ? e->m
 // last call breakdown: [0]=upload/record ms (CPU), [1]=DLSS-G evaluate GPU ms (timestamps), [2]=submit+wait ms, [3]=readback copy ms
 extern "C" __declspec(dllexport) void dg_stats(Engine* e, double* o) { o[0] = e->stUpload; o[1] = e->stGpuEval; o[2] = e->stWait; o[3] = e->stRead; }
 
-// ---------------------------------------------------------------- GPU path
+// ---------------------------------------------------------------- 11-18 GPU path
 // The application shares its D3D11 textures (NT handles); they are opened here as D3D12 resources and copied on the GPU,
 // so no CPU upload or readback. Same evaluation as dg_interpolate (midpoint, zero motion vectors).
 extern "C" __declspec(dllexport) int dg_gpu_luid(Engine* e, uint8_t* luid8) { if (!e || !e->dev) return -1; LUID l = e->dev->GetAdapterLuid(); memcpy(luid8, &l, 8); return 0; }
@@ -447,7 +447,7 @@ extern "C" __declspec(dllexport) int dg_gpu_import(Engine* e, HANDLE h) {
     if (FAILED(hr) || !r) { LOG("gpu import 0x%08lx", (unsigned long)hr); return -2; }
     e->gslot[e->gslots] = r; return e->gslots++;
 }
-// multi-frame on the GPU path. count = generated frames per pair (1 = 2x .. 3 = 4x), index = 1..count (t = index/(count+1)).
+// 11-30: multi-frame on the GPU path. count = generated frames per pair (1 = 2x .. 3 = 4x), index = 1..count (t = index/(count+1)).
 // The first index of a new pair copies b in; the other indices evaluate the same pair again.
 extern "C" __declspec(dllexport) int dg_gpu_generate_mf(Engine* e, int a, uint64_t idA, int b, uint64_t idB, int out, unsigned count, unsigned index, double* msOut) {
     if (!e || a < 0 || b < 0 || out < 0 || a >= e->gslots || b >= e->gslots || out >= e->gslots) return -1;

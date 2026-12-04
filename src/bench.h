@@ -13,6 +13,9 @@ struct BenchCell
     float made = 0, made95 = 0; // ms, arrival to finished made picture
     int flow = 0;        // RIFE motion size used: 1 half, 2 quarter, 3 eighth
     int missed = 0, frames = 0;
+    int skipped = 0;     // originals that came while the engine was busy
+    float gen_multi = 0; // 1.0.4: ms, one made picture at the largest multiplier the card kept up with at 60 fps (0: 2x only)
+    int tried = 0;       // that multiplier
     // derived
     int mult60 = 0, mult30 = 0, mult120 = 0; // largest multiplier for 60, 30 and 120 fps games; 1 = cannot
     float max_fps = 0;   // made pictures a second

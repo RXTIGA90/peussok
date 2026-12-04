@@ -6,20 +6,72 @@
 #include "guard.h"
 #include "sys.h"
 #include "rec.h"
+#include "nr.h"
 #include "screen.h"
 #include <algorithm>
 #include <thread>
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <timeapi.h>
 #include <windowsx.h>
-#include <dwmapi.h>
 
 AppState app;
 static Capture capture;
 static ScreenCapture screen; // a monitor or a window instead of a card
+// tests: PKAPP_DUMP = file. The card's distinct pictures (NV12, as they came) go to the file and the scan each one came at to file.txt:
+// a game's real rhythm (its 33 / 50 ms pairs, its drops) for PKAPP_REPLAY with PKAPP_REPLAY_TIMES. PKAPP_DUMP_MAX: how many (2400).
+static struct Dump { FILE *f = nullptr, *t = nullptr; bool tried = false; SRWLOCK l = SRWLOCK_INIT; CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT; std::vector<std::vector<uint8_t>> q; std::vector<long long> qs; long long scan = 0; uint64_t last = 0; int saved = 0, maxn = 2400, lost = 0; } dump;
+static DWORD WINAPI dump_writer(void *)
+{
+    for (;;)
+    {
+        AcquireSRWLockExclusive(&dump.l);
+        while (dump.q.empty()) SleepConditionVariableSRW(&dump.cv, &dump.l, INFINITE, 0);
+        std::vector<uint8_t> p = std::move(dump.q.front());
+        long long at = dump.qs.front();
+        dump.q.erase(dump.q.begin());
+        dump.qs.erase(dump.qs.begin());
+        ReleaseSRWLockExclusive(&dump.l);
+        fwrite(p.data(), 1, p.size(), dump.f);
+        fflush(dump.f);
+        fprintf(dump.t, "%lld\n", at);
+        fflush(dump.t);
+    }
+}
+static void dump_picture(const uint8_t *d, size_t n, const VideoFormat &f)
+{
+    if (!dump.tried)
+    {
+        dump.tried = true;
+        wchar_t p[MAX_PATH], m[16];
+        if (GetEnvironmentVariableW(L"PKAPP_DUMP", p, MAX_PATH))
+        {
+            if (GetEnvironmentVariableW(L"PKAPP_DUMP_MAX", m, 16)) dump.maxn = _wtoi(m);
+            dump.f = _wfopen(p, L"wb");
+            dump.t = _wfopen((std::wstring(p) + L".txt").c_str(), L"w");
+            if (dump.f && dump.t) CreateThread(nullptr, 0, dump_writer, nullptr, 0, nullptr);
+            else dump.f = nullptr;
+            logf("dump: %ls %s", p, dump.f ? "open" : "failed");
+        }
+    }
+    if (!dump.f) return;
+    dump.scan++;
+    const size_t need = (size_t)f.w * f.h * 3 / 2;
+    if (f.pixel != Pixel::nv12 || n < need || dump.saved >= dump.maxn) return;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < 4096; i++) { h ^= d[(i * 2654435761u) % need]; h *= 1099511628211ull; }
+    if (h == dump.last) return; // the same picture again (a 30 fps game on a 60 Hz card)
+    dump.last = h;
+    AcquireSRWLockExclusive(&dump.l);
+    if (dump.q.size() < 90) { dump.q.emplace_back(d, d + need); dump.qs.push_back(dump.scan); dump.saved++; }
+    else dump.lost++;
+    ReleaseSRWLockExclusive(&dump.l);
+    WakeConditionVariable(&dump.cv);
+    if (dump.saved == dump.maxn || (dump.lost && dump.lost % 30 == 1)) logf("dump: %d saved, %d lost", dump.saved, dump.lost);
+}
 static struct Sink : CaptureSink
 {
-    void on_video(const uint8_t *d, size_t n, const VideoFormat &f, LONGLONG arrival, double) override { video_on_picture(d, n, f, arrival); }
+    void on_video(const uint8_t *d, size_t n, const VideoFormat &f, LONGLONG arrival, double) override { video_on_picture(d, n, f, arrival); dump_picture(d, n, f); }
     void on_buffer(uint8_t *d, size_t n, const VideoFormat &f) override { video_buffer(d, n, f); }
     void on_stop() override { video_buffers_gone(); }
     void on_texture(ID3D11Texture2D *t, const D3D11_BOX &b, const VideoFormat &f, LONGLONG arrival) override { video_on_texture(t, b, f, arrival); }
@@ -33,7 +85,7 @@ void replay_stop();
 struct Entry { const wchar_t *key; volatile LONG *v; int min, max; };
 static const Entry entries[] = {
     {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3},
-    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 2}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1},
+    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1},
     {L"range", &tune.range, 0, 2}, {L"fit", &tune.fit, 0, 1}, {L"osd", &tune.osd, 0, 3}, {L"corner", &tune.corner, 0, 3}, {L"volume", &audio_volume, 0, 100}, {L"mute", &audio_mute, 0, 1}, {L"audio_delay", &audio_delay, 0, 300}, {L"rec_codec", &rec_codec_pref, 0, 2}, {L"rec_quality", &rec_quality, 0, 2}, {L"rec_sound", &rec_sound, 0, 1}, {L"rec_made", &rec_made, 0, 1}, {L"on", &tune.on, 0, 1}, {L"cards", &app.cards, 0, 0x7ff},
     {L"mine_hue", &mine_hue, 0, 359}, {L"mine_sat", &mine_sat, 0, 100}, {L"mine_base", &mine_base, 0, 359}, {L"mine_dark", &mine_dark, 0, 40}, {L"mine_glow", &mine_glow, 0, 120}};
 static LONG first[sizeof entries / sizeof entries[0]];
@@ -46,6 +98,7 @@ void tuning_load()
         int v = ini_int(e.key, *e.v);
         if (v >= e.min && v <= e.max) InterlockedExchange(e.v, v);
     }
+    if (tune.pace >= 2) tune.pace = 1; // "balanced" / "auto" of 12-02 test builds: even
     tune.model = model_by_id(tune.model)->id;
     if (tune.model == 100) tune.model = default_model(); // no longer offered
     themes_load();
@@ -70,7 +123,7 @@ void tuning_load()
     app.show_panel = ini_int(L"panel", 1) != 0;
     app.show_data = ini_int(L"data", 1) != 0;
     app.start_on = ini_int(L"start_on", 0);
-    app.start_full = ini_int(L"start_full", 2); // 0 as last time, 1 full screen, 2 window
+    app.start_full = ini_int(L"start_full", 2); // 0 as last time, 1 full screen, 2 window (the default since 1.0.1: no full screen by itself)
     if (ini_int(L"start_window_v101", 0) == 0) { ini_set(L"start_window_v101", 1); if (app.start_full == 0) app.start_full = 2; } // once, for settings from before
     app.awake = ini_int(L"awake", 1) != 0;
     app.topmost = ini_int(L"topmost", 0) != 0;
@@ -122,7 +175,7 @@ void app_autostart(bool on)
     if (on) RegSetKeyValueW(HKEY_CURRENT_USER, run_key, L"Peussok", REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2));
     else RegDeleteKeyValueW(HKEY_CURRENT_USER, run_key, L"Peussok");
 }
-// full screen stays above the taskbar while another window is used on a different monitor. Below anything, Windows
+// 11-30: full screen stays above the taskbar while another window is used on a different monitor. Below anything, Windows
 // composes the full screen (G-SYNC stops, 5-12 ms later, some 4x pictures never shown); above it stays a direct flip.
 // A window opened on the same monitor comes in front as usual.
 static bool full_above()
@@ -273,6 +326,7 @@ void app_generation(bool on)
     InterlockedExchange(&tune.on, on);
     ini_set(L"on", on);
     logf("app: generation %s", on ? "on" : "off");
+    if (on) gpu_wake("generation on"); // 12-03: a card left at a low clock while only originals were shown (gpuwake.cpp)
 }
 void app_hotkey()
 {
@@ -322,7 +376,7 @@ void app_screen_changed()
 }
 // the rate Windows composes at. With NVIDIA's G-SYNC for windows on, a 프쏙 window in front made Windows compose
 // at 60 Hz on a 160 Hz monitor (DWM timing 10000000/166666, twice): at 4x half of the pictures never reached the screen.
-// Shown with "composed" so the reason can be seen; 0 when not known.
+// Shown with "composed" so the reason can be seen; 0 when not known. (1.0.3; 1.0.4 was made from an older copy and lost it, 1.0.5 again)
 double app_compose_hz()
 {
     static ULONGLONG at; static double hz;
@@ -435,7 +489,8 @@ static void update_label()
         text = line;
         if (tune.osd >= 2)
         {
-            swprintf(line, 200, tr(L"\n지연 %.1f ms (입력→출력)", L"\nlatency %.1f ms (arrival→screen)"), num.latency.get());
+            if (latency_is_gen()) swprintf(line, 200, tr(L"\n지연 %.1f ms · 입력→화면 %.1f ms", L"\nlatency %.1f ms · arrival→screen %.1f ms"), num.picture.get(), num.latency.get());
+            else swprintf(line, 200, tr(L"\n지연 %.1f ms (입력→출력)", L"\nlatency %.1f ms (arrival→screen)"), num.latency.get());
             text += line;
             // how the picture reaches the screen: G-SYNC follows the pictures only when Windows does not compose them
             // (full screen, nothing over it); composed, every picture waits for the next fixed refresh
@@ -508,9 +563,22 @@ static void tick()
         bool over = app.fullscreen && IntersectRect(&x, &a, &w); // only full screen: a window stays reachable (it then shows itself, as an OBS preview does)
         screen_exclude_own(over);
     }
+    // 3070 test build (12-01): the card sometimes stops sending pictures while it stays open (no driver error; opening it again
+    // brings them back at once). The picture stays 3 s, then goes black: the first try is after 2.5 s (it used to wait 8 s, the
+    // whole time black), later ones keep the 8 s between them for a console that is really off.
+    // Only a card that had already been sending pictures since it was opened: a card still starting up, or a source changing its mode
+    // (HDMI sync takes 2-4 s), keeps the old 8 s. Measured on the 3070 PC (12-01): entering full screen once stopped the card; opened
+    // again after 2.5 s it was back at once.
+    static int tries; // since the last picture
+    static bool had; // pictures since the card was opened
+    if (signal) { tries = 0; had = true; }
+    if (!open) had = false;
     if (signal || !open) silent = GetTickCount64();
-    if (!bench_running && !app.testing && GetTickCount64() - retry > 3000 && (!open || GetTickCount64() - silent > 8000)) // unplugged, or in use by another program
+    if (!bench_running && !app.testing && GetTickCount64() - retry > 3000 && (!open || GetTickCount64() - silent > (had && !tries ? 2500u : 8000u))) // unplugged, or in use by another program
     {
+        if (open) logf("capture: no picture for %.1f s, opening the card again", (GetTickCount64() - silent) / 1000.0);
+        tries++;
+        had = false;
         retry = silent = GetTickCount64();
         app_refresh_devices();
         app_open();
@@ -539,6 +607,7 @@ static void tick()
     if (stats && GetTickCount64() - said > 2000)
     {
         said = GetTickCount64();
+        logf("stats screen=%.2f %s", num.on_screen.get(), nr_stats().c_str());
         logf("stats src=%.1f shown=%.1f lat=%.2f copy=%.2f ready=%.2f gen=%.2f hud=%.2f made=%.2f share=%.2f early=%.0f%% ahead=%.0f%% every=%.1f | sources=%lld made=%lld skipped=%lld dropped=%lld late=%lld cuts=%lld flow=%ld audio=%.0fms gaps=%lld gpu=%.0f%% vrr=%ld composed=%ld dwm=%.0f slow=%d",
              source_fps, shown_fps, num.latency.get(), num.copy.get(), num.ready.get(), num.generate.get(), num.hud.get(), num.made.get(), num.share.get(), num.early.get(), num.ahead.get(), num.interval.get(), (long long)num.sources, (long long)num.made_count,
              (long long)num.skipped, (long long)num.dropped, (long long)num.late, (long long)num.cuts, num.flow, audio_buffer_ms(), (long long)audio_gaps, (double)sys_live().gpu, (long)num.vrr, (long)num.composed, app_compose_hz(), (int)app_compose_slow());
@@ -647,7 +716,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     log_open();
     logf("Peussok %ls", APP_VERSION);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS *e) -> LONG {
-        HMODULE m = nullptr; wchar_t name[MAX_PATH] = L"?"; // which file, so crashes inside an engine DLL can be found
+        HMODULE m = nullptr; wchar_t name[MAX_PATH] = L"?"; // 11-30: which file, so crashes inside an engine DLL can be found
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)e->ExceptionRecord->ExceptionAddress, &m);
         if (m) GetModuleFileNameW(m, name, MAX_PATH);
         const wchar_t *base = wcsrchr(name, L'\\');

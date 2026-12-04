@@ -11,6 +11,7 @@ static std::vector<std::vector<uint8_t>> pictures;
 static CaptureSink *sink;
 static VideoFormat form;
 static double fps = 30;
+static std::vector<long long> times; // PKAPP_REPLAY_TIMES: the scan each picture came at (a dump's file.txt): the game's own rhythm
 static volatile LONG stop;
 static Pixel kind = Pixel::nv12; // PKAPP_REPLAY_PIXEL: the recording made into another kind first (yuy2 uyvy rgb32 i420 yv12), as other cards send
 static std::vector<uint8_t> made_as(const std::vector<uint8_t> &p, int w, int h)
@@ -59,6 +60,7 @@ static DWORD WINAPI feed(void *)
     for (auto &b : buffer) b.resize(line * rows);
     LONGLONG step = ticks_of(1001.0 / 60), begin = qpc();
     int repeat = std::max(1, (int)lround(60.0 / std::max(1.0, fps))), forward = 1; // 60: every scan, 30: twice, 15: four times
+    LONGLONG t0 = 0; // with times: the scan the pictures started again at
     for (LONGLONG n = 0; !stop; n++)
     {
         auto &to = buffer[n & 3];
@@ -107,7 +109,13 @@ static DWORD WINAPI feed(void *)
             sink->on_video(to.data(), to.size(), form, qpc(), 0);
             sink->on_buffer(to.data(), to.size(), form);
         }
-        if (n % repeat == repeat - 1) // forwards, then backwards: no jump
+        // 1.0.5: fps that does not divide 60 (25: pictures 2 and 3 scans long, as a game that misses 30) advance by the exact count
+        if (!times.empty())
+        {
+            if (at + 1 < pictures.size()) { if (n + 1 - t0 >= times[at + 1] - times[0]) at++; }
+            else if (n + 1 - t0 >= times[at] - times[0] + 2) { at = 0; t0 = n + 1; }
+        }
+        else if (std::fabs(60.0 / std::max(1.0, fps) - repeat) > 0.01 ? (long long)((n + 1) * fps / 60.0) > (long long)(n * fps / 60.0) : n % repeat == repeat - 1) // forwards, then backwards: no jump
         {
             if (pictures.size() > 1 && ((forward > 0 && at + 1 == pictures.size()) || (forward < 0 && at == 0))) forward = -forward;
             at = (size_t)((long long)at + (pictures.size() > 1 ? forward : 0));
@@ -148,6 +156,17 @@ bool replay_start(CaptureSink *s)
         pictures.push_back(std::move(p));
     }
     fclose(f);
+    wchar_t tf[MAX_PATH];
+    if (GetEnvironmentVariableW(L"PKAPP_REPLAY_TIMES", tf, MAX_PATH))
+        if (FILE *t = _wfopen(tf, L"r"))
+        {
+            long long v;
+            for (int i = 0; fscanf(t, "%lld", &v) == 1 && times.size() < pictures.size(); i++)
+                if (i >= first) times.push_back(v);
+            fclose(t);
+            if (times.size() < pictures.size()) pictures.resize(times.size());
+            logf("replay: the game's own rhythm, %d pictures over %lld scans", (int)times.size(), times.empty() ? 0LL : times.back() - times.front());
+        }
     wchar_t px[16] = L"";
     if (GetEnvironmentVariableW(L"PKAPP_REPLAY_PIXEL", px, 16) && form.pixel == Pixel::nv12)
     {

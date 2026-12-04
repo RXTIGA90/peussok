@@ -76,13 +76,17 @@ std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
     }
     else if (m.family == FAMILY_VFG)
     {
+        vfg_ampere_prepare(); // RTX 30 (vfg_ampere.cpp); nothing on other cards
         void *(*c)(int, int, uint8_t *) = nullptr;
         if (get(c, prefix + "_ctx_create")) ctx = c(w, h, id);
+        vfg_ampere_report();
     }
     else
     {
+        if (m.family == FAMILY_DLSSG) { dir = dlssg_folder(); dlssg_ampere_prepare(dir); } // RTX 30 (dlssg_ampere.cpp)
         void *(*c)(int, const wchar_t *, int, int, uint8_t *) = nullptr;
         if (get(c, prefix + "_ctx_create")) ctx = c(m.family, dir.c_str(), w, h, id);
+        if (m.family == FAMILY_DLSSG) dlssg_ampere_report(); // the kernels are loaded with the context; again on close
     }
     if (!ctx)
     {
@@ -90,11 +94,14 @@ std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
         close();
         return reason.empty() ? "context" : reason;
     }
+    family = m.family;
     logf("engine: %ls %dx%d ready in %.0f ms", m.name, w, h, ms_of(qpc() - t0));
     return "";
 }
 void Engine::close()
 {
+    if (ctx && family == FAMILY_DLSSG) dlssg_ampere_report(); // nothing unless RTX 30 DLSS FG is prepared
+    family = -1;
     if (ctx && fn_ctx_destroy) fn_ctx_destroy(ctx);
     ctx = nullptr;
     if (engine && fn_destroy) fn_destroy(engine);
@@ -123,8 +130,15 @@ bool vfg_installed()
     FindClose(h);
     return ok;
 }
-// The best picture that runs without more being installed: VFG on RTX 40 and 50 when it is there, RIFE on other RTX cards, the light FSR 3 everywhere else.
-int default_model() { return nvidia_rtx() >= 40 && vfg_installed() ? 9 : nvidia_rtx() ? 0 : 5; }
+// The best picture that runs without more being installed: VFG on RTX 30, 40 and 50 when it is there, RIFE on other RTX cards, the light FSR 3 everywhere else.
+// RTX 30 too (vfg_ampere.cpp); on a 3070 VFG took 9.0 ms on screen against RIFE 4.6's 13.5 ms.
+int default_model() { return nvidia_rtx() >= 30 && vfg_installed() ? 9 : nvidia_rtx() ? 0 : 5; }
+// DLSS FG: NVIDIA's signed runtime in engines\dlssg on every card (on RTX 30 with dlssg_ampere.cpp).
+std::wstring dlssg_folder()
+{
+    static const std::wstring dir = Engine::folder() + L"\\engines\\dlssg";
+    return dir;
+}
 int nvidia_rtx()
 {
     static int cached = [] {

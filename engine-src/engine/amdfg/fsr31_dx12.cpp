@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Offscreen AMD FSR frame generation (FidelityFX SDK 2.x "ffx-api", D3D12) without a swapchain.
-// Official AMD release v2.4.0 headers (include\) and signed DLLs (rt\): amd_fidelityfx_loader_dx12.dll
+// - Official AMD release v2.4.0 headers (include\) and signed DLLs (rt\): amd_fidelityfx_loader_dx12.dll
 //   (ffx-api entry points) + amd_fidelityfx_framegeneration_dx12.dll (providers FSR FG 4.0.2 ML / FSR FG 3.1.x).
-// The loader is loaded with LoadLibrary/GetProcAddress (plain C API, works with zig/mingw).
-// No swapchain context, no frame generation callback: ffxConfigure -> PrepareV2 -> manual FG dispatch into our UAV.
+// - The loader is loaded with LoadLibrary/GetProcAddress (plain C API, works with zig/mingw).
+// - No swapchain context, no frame generation callback: ffxConfigure -> PrepareV2 -> manual FG dispatch into our UAV.
 //
 // C API (ctypes) - same shape as dlssg_ngx (dg_*):
 //   void* fg_create(const wchar_t* rtDir, const wchar_t* logPath, int w, int h, int mvW, int mvH, int fmt)
@@ -11,7 +11,7 @@
 //   int   fg_set_f(void* e, const char* key, float v)   // mvscale_x/y, depth, near, far, fov, frame_ms, transfer
 //   void  fg_stats(void* e, double* o4)
 //   void  fg_destroy(void* e)
-// Env: FG_ADAPTER=<dxgi index> picks the adapter (default: high-performance GPU), FG_D3D_DEBUG=1 debug layer,
+// Env (test only): FG_ADAPTER=<dxgi index> picks the adapter (default: high-performance GPU), FG_D3D_DEBUG=1 debug layer,
 //                  FG_VERSION=<index into GetVersions list> overrides the provider, FG_DEBUG_CHECK=1 runtime API checks.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -122,7 +122,7 @@ struct Engine {
     LARGE_INTEGER qf;
     ID3D12QueryHeap* qh = nullptr; ID3D12Resource* qrb = nullptr; UINT64 tsFreq = 1;
     double stUpload = 0, stGpuEval = 0, stWait = 0, stRead = 0;
-    ID3D12Resource* gsrc = nullptr; ID3D12Resource* gout = nullptr; ID3D12Resource* gslot[8] = {}; int gslots = 0; // GPU path (shared D3D11 textures)
+    ID3D12Resource* gsrc = nullptr; ID3D12Resource* gout = nullptr; ID3D12Resource* gslot[8] = {}; int gslots = 0; // 11-18 GPU path (shared D3D11 textures)
 };
 
 static bool waitGpu(Engine* e) {
@@ -369,7 +369,7 @@ extern "C" __declspec(dllexport) int fg_interpolate(Engine* e, const uint8_t* a,
 // last call breakdown: [0]=upload/record ms (CPU), [1]=prepare+FG GPU ms (timestamps), [2]=submit+wait ms, [3]=readback copy ms
 extern "C" __declspec(dllexport) void fg_stats(Engine* e, double* o) { o[0] = e->stUpload; o[1] = e->stGpuEval; o[2] = e->stWait; o[3] = e->stRead; }
 
-// ---------------------------------------------------------------- GPU path
+// ---------------------------------------------------------------- 11-18 GPU path
 // The application shares its D3D11 textures (NT handles); they are opened here as D3D12 resources and copied on the GPU,
 // so no CPU upload or readback. Same evaluation as fg_interpolate (midpoint, zero motion vectors).
 extern "C" __declspec(dllexport) int fg_gpu_luid(Engine* e, uint8_t* luid8) { if (!e || !e->dev) return -1; LUID l = e->dev->GetAdapterLuid(); memcpy(luid8, &l, 8); return 0; }

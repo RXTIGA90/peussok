@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "nr.h"
+#include "engine.h"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -12,7 +13,7 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 
-// ---- the runtime of a game ----
+// ---- the DLSS 5 file ----
 static std::wstring found;
 static bool looked;
 static std::mutex look; // the signature of 250 MB takes half a second
@@ -46,80 +47,6 @@ static bool nvidia_signed(const std::wstring &file)
     return ok;
 }
 static bool there(const std::wstring &f) { return GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES; }
-// Looks for nvngx_dlssnr.dll in a folder and the folders under it (up to `depth` levels).
-static void dig(const std::wstring &dir, int depth, std::vector<std::wstring> &out)
-{
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do
-    {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-        {
-            if (depth > 0 && wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) dig(dir + L"\\" + fd.cFileName, depth - 1, out);
-        }
-        else if (!_wcsicmp(fd.cFileName, L"nvngx_dlssnr.dll")) out.push_back(dir + L"\\" + fd.cFileName);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-}
-// The games on this PC that bring the file (Steam libraries, Epic, Xbox app), newest file first. Only files signed by NVIDIA are used.
-static std::wstring in_games()
-{
-    std::vector<std::wstring> roots;
-    wchar_t p[MAX_PATH] = L"";
-    DWORD n = sizeof p;
-    if (!RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, p, &n))
-    {
-        std::vector<std::wstring> libs = {p};
-        if (FILE *f = _wfopen((std::wstring(p) + L"\\steamapps\\libraryfolders.vdf").c_str(), L"rb"))
-        {
-            char line[1024];
-            while (fgets(line, sizeof line, f))
-            {
-                char *a = strstr(line, "\"path\""), *b = a ? strchr(a + 6, '"') : nullptr, *e = b ? strchr(b + 1, '"') : nullptr;
-                if (!e) continue;
-                *e = 0;
-                wchar_t w[512];
-                if (!MultiByteToWideChar(CP_UTF8, 0, b + 1, -1, w, 512)) continue;
-                std::wstring s;
-                for (const wchar_t *c = w; *c; c++)
-                {
-                    s += *c;
-                    if (*c == L'\\' && c[1] == L'\\') c++;
-                }
-                libs.push_back(s);
-            }
-            fclose(f);
-        }
-        for (auto &l : libs) roots.push_back(l + L"\\steamapps\\common");
-    }
-    wchar_t pf[MAX_PATH] = L"";
-    if (GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH)) roots.push_back(std::wstring(pf) + L"\\Epic Games");
-    for (wchar_t d = L'C'; d <= L'Z'; d++)
-    {
-        wchar_t r[4] = {d, L':', L'\\', 0};
-        if (GetDriveTypeW(r) != DRIVE_FIXED) continue;
-        roots.push_back(std::wstring(1, d) + L":\\XboxGames");
-        roots.push_back(std::wstring(1, d) + L":\\Epic Games");
-    }
-    std::vector<std::wstring> all;
-    // first where NVIDIA itself puts its files: the display driver and the NVIDIA app's NGX folder (no game needed when it is there)
-    wchar_t win[MAX_PATH] = L"", pd[MAX_PATH] = L"";
-    if (GetEnvironmentVariableW(L"SystemRoot", win, MAX_PATH)) dig(std::wstring(win) + L"\\System32\\DriverStore\\FileRepository", 3, all);
-    if (GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH)) dig(std::wstring(pd) + L"\\NVIDIA\\NGX", 4, all);
-    for (auto &r : roots) dig(r, 5, all); // root, game, ..., streamline, nvngx_dlssnr.dll
-    auto when = [](const std::wstring &f) {
-        WIN32_FILE_ATTRIBUTE_DATA a{};
-        GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &a);
-        return ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
-    };
-    std::sort(all.begin(), all.end(), [&](const std::wstring &a, const std::wstring &b) { return when(a) > when(b); });
-    for (auto &f : all)
-        if (nvidia_signed(f)) { logf("nr: found in a game: %ls", f.c_str()); return f; }
-    if (!all.empty()) logf("nr: %d files in games, none signed by NVIDIA", (int)all.size());
-    return L"";
-}
 int nr_there()
 {
     static std::once_flag once;
@@ -132,11 +59,13 @@ std::wstring nr_file()
     std::lock_guard<std::mutex> g(look);
     if (looked) return found;
     looked = true;
-    found = ini_text(L"nr_file", L"");
-    if (found.empty() || !there(found)) found = exe_dir() + L"\\nvngx_dlssnr.dll"; // put there by the person who uses the program
+    // 1.0.4 (12-03): the file that comes with Peussok, on every card. Files of games or of the driver are not looked for, and a file
+    // picked in an older version (nr_file in the settings) is not used any more: Peussok works the same for everyone, and NGX then
+    // keeps to the engine's DLSS FG folder.
+    found = exe_dir() + L"\\nvngx_dlssnr.dll";
     if (!there(found)) found = data_dir() + L"\\dlss5\\nvngx_dlssnr.dll";
-    if (there(found) && !nvidia_signed(found)) { logf("nr: the file is not signed by NVIDIA"); found.clear(); }
-    if (found.empty() || !there(found)) found = in_games(); // checks the signature itself
+    if (!there(found)) found.clear();
+    else logf("nr: file %s (%s)", utf8(found).c_str(), nvidia_signed(found) ? "signed by NVIDIA" : "the one that comes with Peussok");
     known = !found.empty();
     return found;
 }
@@ -144,21 +73,6 @@ static volatile LONG choice;
 int nr_choice() { return (int)choice; }
 static std::wstring folder; // of the runtime NGX was started with
 static void *params;
-std::wstring nr_choose(const std::wstring &file)
-{
-    size_t k = file.find_last_of(L"\\/");
-    if (k == file.npos || _wcsicmp(file.c_str() + k + 1, L"nvngx_dlssnr.dll")) return tr(L"nvngx_dlssnr.dll 파일을 골라 주세요", L"Please choose nvngx_dlssnr.dll");
-    if (!nvidia_signed(file)) return tr(L"NVIDIA가 서명한 파일이 아니에요. 고친 파일은 쓰지 않아요", L"This file is not signed by NVIDIA. Modified files are not used");
-    ini_set(L"nr_file", file);
-    if (params && _wcsicmp(file.substr(0, k).c_str(), folder.c_str())) return tr(L"다시 켜면 이 파일을 써요", L"This file is used after a restart");
-    {
-        std::lock_guard<std::mutex> g(look);
-        looked = false;
-    }
-    nr_file();
-    InterlockedIncrement(&choice);
-    return L"";
-}
 // ---- the driver's interface (NGX), as its loader finds it ----
 struct Log { void (*call)(const char *, int, int); int level; bool only; };
 struct Info { const wchar_t *const *path; unsigned paths; void *internal; Log log; };
@@ -359,6 +273,93 @@ static void log_line(const char *m, int, int)
 {
     if (strstr(m, "rror") || strstr(m, "dlssnr")) logf("nr: ngx %.*s", (int)std::min<size_t>(strcspn(m, "\r\n"), 220), m);
 }
+// ---- a runtime without NVIDIA's signature (the one that comes with Peussok) ----
+// The driver's NGX only opens signed feature files, so such a file is opened here by Peussok itself: the file's own
+// NVSDK_NGX_D3D12_* entries are called directly, and NGX itself only lends its parameter objects. The file asks which module
+// called it (GetModuleFileNameW) and expects "nvngx.dll"; only that one import of that one file is answered differently.
+typedef DWORD(WINAPI *ModuleName)(HMODULE, LPWSTR, DWORD);
+static ModuleName real_name;
+static HMODULE caller;
+static bool direct;
+static DWORD WINAPI snippet_name(HMODULE m, LPWSTR f, DWORD n)
+{
+    if (m && m == caller)
+    {
+        static const wchar_t name[] = L"nvngx.dll";
+        const DWORD len = 9;
+        if (!n) return 0;
+        if (n <= len) { for (DWORD i = 0; i + 1 < n; i++) f[i] = name[i]; f[n - 1] = 0; SetLastError(ERROR_INSUFFICIENT_BUFFER); return n; }
+        for (DWORD i = 0; i <= len; i++) f[i] = name[i];
+        return len;
+    }
+    return real_name ? real_name(m, f, n) : 0;
+}
+// The place in m's import address table where the loader keeps fn (an import by name from KERNEL32 or an API set).
+// PE layout: the import directory lists one descriptor per DLL; each has a lookup list (names) and, at the same index, the
+// address list the loader filled in.
+static void **import_slot(HMODULE m, const char *fn)
+{
+    BYTE *const base = reinterpret_cast<BYTE *>(m);
+    auto at = [base](size_t rva) { return base + rva; };
+    const auto *mz = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    if (mz->e_magic != 0x5A4D) return nullptr; // "MZ"
+    const auto *pe = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(at((size_t)mz->e_lfanew));
+    if (pe->Signature != 0x00004550 || pe->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) return nullptr; // "PE\0\0"
+    const DWORD rva = pe->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    const DWORD size = pe->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+    if (rva == 0 || size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return nullptr;
+    const auto *list = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(at(rva));
+    const size_t count = size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    for (size_t k = 0; k < count && list[k].Name != 0; k++)
+    {
+        const IMAGE_IMPORT_DESCRIPTOR &one = list[k];
+        const char *lib = reinterpret_cast<const char *>(at(one.Name));
+        const bool system = _stricmp(lib, "kernel32.dll") == 0 || _strnicmp(lib, "api-ms-", 7) == 0 || _strnicmp(lib, "ext-ms-", 7) == 0;
+        if (!system || one.OriginalFirstThunk == 0 || one.FirstThunk == 0) continue;
+        const ULONGLONG *lookup = reinterpret_cast<const ULONGLONG *>(at(one.OriginalFirstThunk));
+        ULONGLONG *filled = reinterpret_cast<ULONGLONG *>(at(one.FirstThunk));
+        for (size_t e = 0; lookup[e] != 0; e++)
+        {
+            if (lookup[e] >> 63) continue; // imported by number
+            const char *name = reinterpret_cast<const char *>(at((size_t)(lookup[e] & 0x7fffffffu)) + sizeof(WORD)); // after the hint
+            if (strcmp(name, fn) == 0) return reinterpret_cast<void **>(&filled[e]);
+        }
+    }
+    return nullptr;
+}
+static std::string snippet_start(const std::wstring &file, const std::wstring &dir)
+{
+    static HMODULE nvapi = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); // kept: the file's own FreeLibrary must not unload it
+    if (!nvapi) return "NVAPI";
+    HMODULE m = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!m) { logf("nr: direct: LoadLibrary failed %lu", GetLastError()); return "the file could not be loaded"; }
+    Result (*init)(unsigned long long, const wchar_t *, ID3D12Device *, int, const void *) = nullptr;
+    auto get = [&](auto &f, const char *n) { f = reinterpret_cast<std::decay_t<decltype(f)>>(reinterpret_cast<void *>(GetProcAddress(m, n))); return f != nullptr; };
+    decltype(ngx.create) create;
+    decltype(ngx.eval) eval;
+    decltype(ngx.drop) drop_f;
+    if (!get(init, "NVSDK_NGX_D3D12_Init_Ext") || !get(create, "NVSDK_NGX_D3D12_CreateFeature") || !get(eval, "NVSDK_NGX_D3D12_EvaluateFeature") || !get(drop_f, "NVSDK_NGX_D3D12_ReleaseFeature"))
+    {
+        FreeLibrary(m);
+        return "the file lacks NGX entries";
+    }
+    void **slot = import_slot(m, "GetModuleFileNameW");
+    if (!slot) { FreeLibrary(m); return "the file has no GetModuleFileNameW import"; }
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&snippet_name), &caller);
+    real_name = reinterpret_cast<ModuleName>(*slot);
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) { FreeLibrary(m); return "import table"; }
+    InterlockedExchangePointer(slot, reinterpret_cast<void *>(&snippet_name));
+    VirtualProtect(slot, sizeof(void *), old, &old);
+    Result r = init(0x0876232Cull, dir.c_str(), dev12, 0x15, nullptr);
+    logf("nr: direct: Init_Ext %08x (unsigned file, loaded by Peussok)", r);
+    if (failed(r)) { char t[40]; snprintf(t, 40, "NGX Init_Ext %08x", r); return t; } // the module stays: the import slot points into Peussok
+    ngx.create = create;
+    ngx.eval = eval;
+    ngx.drop = drop_f;
+    direct = true;
+    return "";
+}
 static bool ngx_up;
 static std::string start_once(ID3D11Device *d, IDXGIAdapter1 *adapter, const std::wstring &data)
 {
@@ -392,17 +393,31 @@ static std::string start_once(ID3D11Device *d, IDXGIAdapter1 *adapter, const std
     if (!get(ngx.init, "NVSDK_NGX_D3D12_Init_ProjectID") || !get(ngx.alloc, "NVSDK_NGX_D3D12_AllocateParameters") || !get(ngx.caps, "NVSDK_NGX_D3D12_GetCapabilityParameters") || !get(ngx.create, "NVSDK_NGX_D3D12_CreateFeature") || !get(ngx.eval, "NVSDK_NGX_D3D12_EvaluateFeature") ||
         !get(ngx.drop, "NVSDK_NGX_D3D12_ReleaseFeature"))
         return "the driver has no NGX";
-    static const wchar_t *paths[1];
+    // 1.0.4: the NGX core of this process looks up its features once, when it is first started, and keeps what it found. Started here
+    // with only the DLSS 5 folder it settled on the driver's own DLSS FG (refused on RTX 30), and DLSS FG could not be made afterwards.
+    // So the DLSS FG folder of the engine is on the list as well, prepared for RTX 30 before (dlssg_ampere.cpp).
+    static std::wstring dlssg_dir = dlssg_folder();
+    dlssg_ampere_prepare(dlssg_dir);
+    static const wchar_t *paths[2];
     paths[0] = folder.c_str();
+    paths[1] = dlssg_dir.c_str();
     static Info info;
-    info = {paths, 1, nullptr, {log_line, 1, false}};
+    info = {paths, GetFileAttributesW((dlssg_dir + L"\\nvngx_dlssg.dll").c_str()) != INVALID_FILE_ATTRIBUTES ? 2u : 1u, nullptr, {log_line, 1, false}};
     ngx_up = true; // it keeps what it was given
     Result r = ngx.init("5d0c7a3e-93f4-4b1e-a6f5-2f8f1f0e7b31", 0, "1.0", data.c_str(), dev12, 0x15, &info);
     if (failed(r)) { char t[40]; snprintf(t, 40, "NGX %08x", r); return t; }
-    void *cap = nullptr;
-    int can = 0;
-    if (!failed(ngx.caps(&cap)) && cap) (*(Result(***)(void *, const char *, int *))cap)[GET_I](cap, "DLSSNR.Available", &can);
-    if (!can) return "needs RTX 50 and a newer driver";
+    if (!nvidia_signed(nr_file())) // NGX would refuse it, and on RTX 20/30/40 it says DLSSNR is not available
+    {
+        std::string e = snippet_start(nr_file(), folder);
+        if (!e.empty()) return e;
+    }
+    else
+    {
+        void *cap = nullptr;
+        int can = 0;
+        if (!failed(ngx.caps(&cap)) && cap) (*(Result(***)(void *, const char *, int *))cap)[GET_I](cap, "DLSSNR.Available", &can);
+        if (!can) return "needs RTX 50 and a newer driver";
+    }
     if (failed(ngx.alloc(&params)) || !params) return "NGX parameters";
     return "";
 }
@@ -467,6 +482,13 @@ void nr_close()
     ReleaseSRWLockExclusive(&lock);
 }
 bool nr_ready(int w, int h) { return ready && w == W && h == H; }
+static volatile LONG st_runs, st_inline, st_busy, st_late, st_btw_lock, st_btw_acc, st_wait_run, st_wait_btw; // 1.0.5: late: an original without DLSS 5 (card behind); btw_*: a made picture without it // pictures; the network looked at in nr_run itself (waited for); still at work when its result was taken
+std::string nr_stats()
+{
+    char t[200];
+    snprintf(t, 200, "nr: net=%.2f runs=%ld inline=%ld busy=%ld late=%ld made-lock=%ld made-acc=%ld waited=%ld/%ld", nr_ms(), InterlockedExchange(&st_runs, 0), InterlockedExchange(&st_inline, 0), InterlockedExchange(&st_busy, 0), InterlockedExchange(&st_late, 0), InterlockedExchange(&st_btw_lock, 0), InterlockedExchange(&st_btw_acc, 0), InterlockedExchange(&st_wait_run, 0), InterlockedExchange(&st_wait_btw, 0));
+    return t;
+}
 double nr_ms() { return ready ? took.get() : 0; }
 std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers)
 {
@@ -581,9 +603,70 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
     ReleaseSRWLockExclusive(&lock);
     return why;
 }
+// 1.0.5 tests (PKAPP_NRPROF): graphics card time of each pass, every 30th picture (waited for, so only for measuring)
+static struct
+{
+    bool on, now;
+    int calls[2];
+    ID3D11Query *dis, *ts[24];
+    ID3D11PixelShader *ps[12];
+    int n;
+    double sum[10];
+    int cnt[10];
+} prof;
+static int prof_index(ID3D11PixelShader *p)
+{
+    ID3D11PixelShader *all[] = {ps_down, ps_motion, ps_move, ps_hold, ps_low, ps_mix, ps_acc, ps_btw};
+    for (int i = 0; i < 8; i++) if (all[i] == p) return i;
+    return 8;
+}
+static void prof_begin(ID3D11DeviceContext *c, int site) // 0 an original, 1 a made picture
+{
+    static int env = GetEnvironmentVariableW(L"PKAPP_NRPROF", nullptr, 0) ? 1 : 0;
+    prof.now = false;
+    if (!env || !made_on || ++prof.calls[site] % 30) return;
+    if (!prof.dis)
+    {
+        D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        made_on->CreateQuery(&d, &prof.dis);
+        d.Query = D3D11_QUERY_TIMESTAMP;
+        for (auto &q : prof.ts) made_on->CreateQuery(&d, &q);
+    }
+    prof.n = 0;
+    prof.now = true;
+    c->Begin(prof.dis);
+}
+static void prof_end(ID3D11DeviceContext *c, const char *what)
+{
+    if (!prof.now) return;
+    prof.now = false;
+    c->End(prof.dis);
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+    for (ULONGLONG t = GetTickCount64(); c->GetData(prof.dis, &dj, sizeof dj, 0) != S_OK;) if (GetTickCount64() - t > 500) return;
+    if (dj.Disjoint || !dj.Frequency) return;
+    for (int i = 0; i < prof.n; i++)
+    {
+        UINT64 a = 0, b = 0;
+        while (c->GetData(prof.ts[2 * i], &a, sizeof a, 0) != S_OK) {}
+        while (c->GetData(prof.ts[2 * i + 1], &b, sizeof b, 0) != S_OK) {}
+        int k = prof_index(prof.ps[i]);
+        prof.sum[k] += 1000.0 * (double)(b - a) / (double)dj.Frequency;
+        prof.cnt[k]++;
+    }
+    static int said[2];
+    if (++said[what[0] == 'm'] % 5 == 0)
+    {
+        static const char *names[] = {"down", "motion", "move", "hold", "low", "mix", "acc", "btw", "?"};
+        std::string s = std::string("nrprof ") + what + ":";
+        for (int k = 0; k < 9; k++) if (prof.cnt[k]) { char t[40]; snprintf(t, 40, " %s=%.3f", names[k], prof.sum[k] / prof.cnt[k]); s += t; prof.sum[k] = 0; prof.cnt[k] = 0; }
+        logf("%s", s.c_str());
+    }
+}
 // One full-screen pass.
 static void draw_pass(ID3D11DeviceContext *c, ID3D11PixelShader *p, ID3D11RenderTargetView *to, int w, int h, std::initializer_list<ID3D11ShaderResourceView *> s)
 {
+    const bool timed = prof.now && prof.n < 12 && prof.ts[2 * prof.n + 1];
+    if (timed) { prof.ps[prof.n] = p; c->End(prof.ts[2 * prof.n]); }
     ID3D11ShaderResourceView *none[8] = {};
     ID3D11RenderTargetView *nort = nullptr;
     D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
@@ -597,20 +680,29 @@ static void draw_pass(ID3D11DeviceContext *c, ID3D11PixelShader *p, ID3D11Render
     c->RSSetState(nullptr);
     c->RSSetViewports(1, &vp);
     c->Draw(3, 0);
+    if (timed) c->End(prof.ts[2 * prof.n++ + 1]);
     c->OMSetRenderTargets(1, &nort, nullptr);
     c->PSSetShaderResources(0, 8, none);
 }
 bool nr_between(ID3D11DeviceContext *c, ID3D11ShaderResourceView *made, ID3D11RenderTargetView *target, int a, int b, float f, bool hud, const NrLook &look)
 {
-    if (!TryAcquireSRWLockExclusive(&lock)) return false;
+    // 1.0.5 (12-02): the lock is also taken by an original's DLSS 5 (the capture side) for a few ms; a made picture that found it
+    // taken went out without DLSS 5 (a colour jump at that picture). It waits for it now (not while DLSS 5 is set up: that is long).
+    bool got = TryAcquireSRWLockExclusive(&lock);
+    if (!got && ready) InterlockedIncrement(&st_wait_btw);
+    for (LONGLONG until = qpc() + ticks_of(15.0); !got && ready && qpc() < until;) { Sleep(0); got = TryAcquireSRWLockExclusive(&lock); }
+    if (!got) { InterlockedIncrement(&st_btw_lock); return false; }
     bool ok = ready && acc_ok[a] && acc_ok[b];
+    if (ready && !ok) InterlockedIncrement(&st_btw_acc);
     if (ok)
     {
         struct { float w, h, pw, ph, power, hud, sx, sy, detail, tone, keep, f, smooth, pad[3]; } k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, 0, 0, look.detail, look.tone, look.keep, f, look.smooth, {}};
         c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
+        prof_begin(c, 1);
         draw_pass(c, ps_btw, acc_r[KEYS], nw, nh, {acc_s[a], nullptr, acc_s[b], nullptr, mvk_s[b]});
         draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, made, acc_s[KEYS]});
         draw_pass(c, ps_mix, target, W, H, {made, made, acc_s[KEYS], nullptr, nullptr, hold_s[hold_turn], low_s});
+        prof_end(c, "made");
     }
     ReleaseSRWLockExclusive(&lock);
     return ok;
@@ -635,13 +727,17 @@ static Result think(ID3D11DeviceContext4 *c)
     ui("DLSSNR.Enabled", 1);
     ui("DLSSNR.Reset", think_reset);
     ui("DLSSNR.DepthInverted", 0);
-    for (const char *n : {"DLSSNR.ColorSubrect", "DLSSNR.OutputSubrect", "DLSSNR.DepthSubrect", "DLSSNR.MVecSubrect"})
+    // 1.0.5: the names as constants (they were built with 16 allocations per picture)
+    static const char *const rects[4][4] = {{"DLSSNR.ColorSubrectBaseX", "DLSSNR.ColorSubrectBaseY", "DLSSNR.ColorSubrectWidth", "DLSSNR.ColorSubrectHeight"},
+                                            {"DLSSNR.OutputSubrectBaseX", "DLSSNR.OutputSubrectBaseY", "DLSSNR.OutputSubrectWidth", "DLSSNR.OutputSubrectHeight"},
+                                            {"DLSSNR.DepthSubrectBaseX", "DLSSNR.DepthSubrectBaseY", "DLSSNR.DepthSubrectWidth", "DLSSNR.DepthSubrectHeight"},
+                                            {"DLSSNR.MVecSubrectBaseX", "DLSSNR.MVecSubrectBaseY", "DLSSNR.MVecSubrectWidth", "DLSSNR.MVecSubrectHeight"}};
+    for (const auto &n : rects)
     {
-        std::string t = n;
-        ui((t + "BaseX").c_str(), 0);
-        ui((t + "BaseY").c_str(), 0);
-        ui((t + "Width").c_str(), (unsigned)nw);
-        ui((t + "Height").c_str(), (unsigned)nh);
+        ui(n[0], 0);
+        ui(n[1], 0);
+        ui(n[2], (unsigned)nw);
+        ui(n[3], (unsigned)nh);
     }
     ui("DLSSNR.UseAutoMask", 1);
     put(params, SET_F, "DLSSNR.SkinStructureStrength", think_skin);
@@ -712,9 +808,18 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
 {
     if (!TryAcquireSRWLockExclusive(&lock)) return false; // being set up
     acc_ok[key] = false;
-    bool ok = ready && fence12->GetCompletedValue() >= value_of[turn]; // three under way: the card cannot keep up
-    if (ok && think_due) think(c); // the picture before was never looked at: now, or the motion would skip one
+    prof_begin(c, 0);
+    // 1.0.5 (12-02): three under way (the card cannot keep up): it waits a little instead of leaving this original without DLSS 5.
+    // Skipped, the original and the made pictures on both sides of it went out without DLSS 5 while the rest had it: the colours
+    // jumped and came back, now and then, with the same settings (whenever the game made the card busier).
+    if (ready && fence12->GetCompletedValue() < value_of[turn] && InterlockedIncrement(&st_wait_run))
+        for (LONGLONG until = qpc() + ticks_of(12.0); fence12->GetCompletedValue() < value_of[turn] && qpc() < until;) Sleep(0);
+    bool ok = ready && fence12->GetCompletedValue() >= value_of[turn];
+    if (ready && !ok) InterlockedIncrement(&st_late);
+    if (ok && think_due) { think(c); InterlockedIncrement(&st_inline); } // the picture before was never looked at: now, or the motion would skip one
+    if (ok && pending && fence12->GetCompletedValue() < pending_value) InterlockedIncrement(&st_busy);
     if (ok && pending) collect(c);
+    if (ok) InterlockedIncrement(&st_runs);
     ok = ok && ready;
     if (ok)
     {
@@ -755,6 +860,7 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
             draw_pass(c, ps_mix, target, W, H, {full, in.s, acc_s[key], nullptr, nullptr, hold_s[hold_turn], low_s});
         }
     }
+    prof_end(c, "original");
     ReleaseSRWLockExclusive(&lock);
     return ok;
 }

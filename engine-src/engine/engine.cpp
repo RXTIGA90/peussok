@@ -19,8 +19,8 @@
 #include <atomic>
 #include "gpu_keeper.h"
 static std::mutex lifecycle;
-// settings switches, set by the application before it creates a stream: bit 0 GPU clock keep, bit 1 fp16 arithmetic,
-// bit 2 FSR 3 acceleration.
+// 1.7.8 settings switches, set by the application before it creates a stream: bit 0 GPU clock keep, bit 1 fp16 arithmetic,
+// bit 2 (1.8.1) FSR 3 acceleration.
 static std::atomic<int> gpu_options{0};
 void pk_set_gpu_options(int flags){gpu_options=flags&7;}
 int pk_gpu_options_value(){return gpu_options.load();}
@@ -31,27 +31,27 @@ struct Engine { std::unique_ptr<RIFE> rife,aux; float auxScale=0; std::unique_pt
 // RIFE estimates motion at a reduced size and warps the full-size image (reference inference scale).
 // FHD floor (stable, default): FHD and below full size, QHD 0.75 and UHD 0.5 (both 1920x1080 flow);
 // real footage FHD 28.88 vs 28.31 dB at half, QHD 29.63 vs 29.36 dB. Low latency: half size from FHD
-// up. Test override: PK_RIFE_FLOW=full|half|0.75.
+// up (1.6.4 policy, ~4.6 ms vs ~9.5 ms at FHD in-app). Test override: PK_RIFE_FLOW=full|half|0.75.
 static float want_scale(int w,int h,int floor){
  wchar_t v[8];DWORD n=GetEnvironmentVariableW(L"PK_RIFE_FLOW",v,8);
  if(n==4&&!wcscmp(v,L"full"))return 1.f;if(n==4&&!wcscmp(v,L"half"))return .5f;if(n==4&&!wcscmp(v,L"0.75"))return .75f;
- if(n==5&&!wcscmp(v,L"0.125"))return .125f;if(n==4&&!wcscmp(v,L"0.25"))return .25f;if(n==5&&!wcscmp(v,L"0.375"))return .375f; // slow GPUs (RX 6600)
+ if(n==5&&!wcscmp(v,L"0.125"))return .125f;if(n==4&&!wcscmp(v,L"0.25"))return .25f;if(n==5&&!wcscmp(v,L"0.375"))return .375f; // 1.9.5 test: slow GPUs (RX 6600)
  int64_t px=(int64_t)w*h;
- // slow GPU (live.cpp picks it when half-size flow does not fit the 2x budget): RX 6600, Mario Kart real
+ // 1.9.5 slow GPU (live.cpp picks it when half-size flow does not fit the 2x budget): RX 6600, Mario Kart real
  // frames, flow half 17.0 ms 24.01 dB, quarter 10.2 ms 23.10 dB (FSR 3 20.25 dB, repeat 17.95 dB).
- if(floor==3)return px>=2560LL*1440?.125f:px>=1920LL*1080?.25f:.5f; // one step lower, QHD and up (GPU path)
+ if(floor==3)return px>=2560LL*1440?.125f:px>=1920LL*1080?.25f:.5f; // 2.4.0: one step lower, QHD and up (GPU path)
  if(floor==2)return px>=1920LL*1080?.25f:.5f;
  if(!floor)return px>=1920LL*1080?.5f:1.f;
  return px<=1920LL*1200?1.f:px<=2560LL*1600?.75f:.5f;
 }
 static int load_rife(Engine* e,float scale){
  // Padding keeps the scaled flow input a multiple of 32: 64 for 0.5, 128 for 0.75.
- // PK_RIFE_TTA=t (temporal), s (spatial flips) for quality checks only.
+ // 1.0.1 test (11-12 night): PK_RIFE_TTA=t (temporal), s (spatial flips) for quality checks only.
  wchar_t tv[4]={0};GetEnvironmentVariableW(L"PK_RIFE_TTA",tv,4);const bool ttaS=tv[0]==L's',ttaT=tv[0]==L't';
  std::unique_ptr<RIFE> r(new RIFE(e->gpu,ttaS,ttaT,false,1,false,true,scale<.2f?256:scale<.3f?128:scale<.4f?256:scale<.6f?64:scale<1.f?128:pk_models[e->model].padding));
  r->flow_half=scale<1.f;r->flow_scale=scale;r->fp16_arith=(gpu_options.load()&2)!=0;int rc=r->load(e->path);if(rc)return rc;e->rife=std::move(r);e->scale=scale;return 0;
 }
-// diagnostics: driver name/version and the queue ncnn computes on (AMD exposes separate
+// 1.7.8 diagnostics: driver name/version and the queue ncnn computes on (AMD exposes separate
 // compute-only families). A short-lived Vulkan 1.2 instance reads the driver properties.
 static std::string describe_gpu(int gpu){
  const ncnn::GpuInfo& g=ncnn::get_gpu_info(gpu);char line[512];
@@ -166,8 +166,8 @@ static int interpolate_impl(void* handle,const uint8_t* a,const uint8_t* b,int w
 int pk_interpolate(void* p,const uint8_t* a,const uint8_t* b,int w,int h,float t,uint8_t* out){return interpolate_impl(p,a,b,w,h,3,t,out,0,0);}
 int pk_interpolate_tagged(void* p,const uint8_t* a,const uint8_t* b,int w,int h,float t,uint8_t* out,uint64_t aid,uint64_t bid){return interpolate_impl(p,a,b,w,h,3,t,out,aid,bid);}
 int pk_interpolate_bgra(void* p,const uint8_t* a,const uint8_t* b,int w,int h,float t,uint8_t* out,uint64_t aid,uint64_t bid){return interpolate_impl(p,a,b,w,h,4,t,out,aid,bid);}
-// a second RIFE network for a different flow scale, so a 30 fps frame can mix half-size flow (large
-// motion) with full-size flow (thin objects). Ground truth a test game: half fwd+rev 24.01 dB, plus one full pass at 1/5 weight 24.22.
+// 1.0.1 (11-12 night): a second RIFE network for a different flow scale, so a 30 fps frame can mix half-size flow (large
+// motion) with full-size flow (thin objects). Ground truth GTA5: half fwd+rev 24.01 dB, plus one full pass at 1/5 weight 24.22.
 int pk_interpolate_bgra_aux(void* p,const uint8_t* a,const uint8_t* b,int w,int h,float t,uint8_t* output,uint64_t aid,uint64_t bid,float scale){
  error.clear();auto* e=static_cast<Engine*>(p);
  if(!e||!e->rife||!a||!b||!output||w<32||h<32||w>4096||h>2160||!std::isfinite(t)||t<=0||t>=1||!(scale>0&&scale<=1)){error="Invalid aux request";return -4;}
@@ -190,22 +190,22 @@ double pk_last_ms(void* p){return p?static_cast<Engine*>(p)->ms:-1;}
 // Diagnostic: GPU fence wait inside the last pk_interpolate; RIFE does not measure it (-1).
 double pk_last_gpu_wait_ms(void* p){return p?static_cast<Engine*>(p)->wait:-1;}
 // Takes effect on the next interpolation (the RIFE network is reloaded when the scale changes).
-// diagnostics: stage times of the last interpolation in ms (in, gpu, out); -1 when not measured.
+// 1.7.8 diagnostics: stage times of the last interpolation in ms (in, gpu, out); -1 when not measured.
 int pk_last_stages(void* p,double* out3){if(!p||!out3)return -1;auto* e=static_cast<Engine*>(p);for(int i=0;i<3;i++)out3[i]=e->stage[i];return e->stage[0]<0?1:0;}
 const char* pk_gpu_info(void* p){return p?static_cast<Engine*>(p)->info.c_str():"";}
 int pk_engine_ids(void* p,uint32_t* vendor,uint32_t* device){if(!p)return -1;const ncnn::GpuInfo& g=ncnn::get_gpu_info(static_cast<Engine*>(p)->gpu);*vendor=g.vendor_id();*device=g.device_id();return 0;}
-// 2 = slow GPU, low latency: quarter-size flow from FHD up (see want_scale).
+// 1.9.5: 2 = slow GPU, low latency: quarter-size flow from FHD up (see want_scale).
 void pk_set_flow_floor(void* p,int fhd_floor){if(p)static_cast<Engine*>(p)->floor=fhd_floor==2||fhd_floor==3?fhd_floor:fhd_floor?1:0;}
 void pk_destroy(void* p){
  if(!p)return;std::lock_guard<std::mutex> guard(lifecycle);delete static_cast<Engine*>(p);
  if(users&&!--users)ncnn::destroy_gpu_instance();
 }
 #ifdef PK_INTERNAL_VFG
-// GPU-path prototype: the bench in gpu_interop.cpp drives this engine's RIFE directly.
+// 11-16 GPU-path prototype: the bench in gpu_interop.cpp drives this engine's RIFE directly.
 RIFE* pk_engine_rife(void* p){return p?static_cast<Engine*>(p)->rife.get():nullptr;}
-SeqEngine* pk_engine_seq(void* p){return p?static_cast<Engine*>(p)->seq.get():nullptr;} // FSR 3 GPU path
+SeqEngine* pk_engine_seq(void* p){return p?static_cast<Engine*>(p)->seq.get():nullptr;} // 11-18 FSR 3 GPU path
 int pk_engine_family(void* p){return p?pk_models[static_cast<Engine*>(p)->model].family:-1;}
-// GPU-path step 2c: load the RIFE flow scale for a frame size without a CPU interpolation call.
+// 11-16 GPU-path step 2c: load the RIFE flow scale for a frame size without a CPU interpolation call.
 int pk_engine_prepare(void* p,int w,int h){auto* e=static_cast<Engine*>(p);if(!e||!e->rife)return -1;
  if(want_scale(w,h,e->floor)!=e->scale){try{std::lock_guard<std::mutex> guard(lifecycle);if(load_rife(e,want_scale(w,h,e->floor)))return -2;}catch(...){return -3;}}return 0;}
 #endif

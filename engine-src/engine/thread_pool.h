@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// persistent helper threads for per-frame pixel passes. HUD keep and the FSR 3 colour conversions used to
+// 1.8.0: persistent helper threads for per-frame pixel passes. HUD keep and the FSR 3 colour conversions used to
 // create three std::threads for every generated frame (several hundred thread creations a second at 120 fps).
 // run(n, grain, f) splits [0,n) into four ranges aligned to grain; the caller does the last range itself.
 // One caller at a time per pool.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // AMD FidelityFX SDK 1.1.4 (MIT) FSR 3 frame interpolation on captured video. Video has no depth
 // or game motion vectors, so depth is a constant far plane and motion comes from FidelityFX optical flow.
-// that optical flow (8x8 blocks) is also fed as the game motion vectors; before, they were zero. FSR 3 produces the
+// 2.2.7: that optical flow (8x8 blocks) is also fed as the game motion vectors; before, they were zero. FSR 3 produces the
 // midpoint only (2x).
 // Runs on its own Vulkan device, separate from the ncnn instance used by RIFE.
 #define WIN32_LEAN_AND_MEAN
@@ -46,38 +46,38 @@ struct Fsr3 final:SeqEngine{
  int w=0,h=0,ch=3;bool contexts=false; // ch: bytes per pixel of the caller's frames
 FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowSharedResourceDescriptions ofr{};FfxResourceInternal ofVec{},ofScd{},dilD{},dilMV{},recD{};
  Image color,out,depth,mv,mvSmall;Buffer up,down;uint64_t frameId=0,last=0;
- // BGRA frames (the live path) are swapped to RGBA on the GPU: copied into a B8G8R8A8 image and blitted into the
+ // 1.8.0: BGRA frames (the live path) are swapped to RGBA on the GPU: copied into a B8G8R8A8 image and blitted into the
  // R8G8B8A8 image FSR 3 reads (and back for the output). The CPU only copies, on persistent threads. Before, the CPU
  // swapped every pixel both ways (0.9 + 0.7 ms per FHD frame on a 9800X3D). PK_TEST_FSR_CPU_SWAP=1 keeps the old path.
  Image inBgra,outBgra;bool gpuSwap=false;PkPool copier;
- // Test only: PK_TEST_FSR_NO_GAME_MV=1 skips Prepare (and the game vector passes in FFX) after a
+ // Test only (11-08 AMD iGPU study): PK_TEST_FSR_NO_GAME_MV=1 skips Prepare (and the game vector passes in FFX) after a
  // reset; PK_TEST_FSR_OF_HALF=1 runs optical flow on a half-size copy (flow vectors then cover 16 px blocks).
- // when FSR 3 returns the newer frame unchanged (its scene-change path: after a cut, or a large motion it takes for
- // one, for a few frames), the output is replaced by a 50/50 blend of the pair. full 60.mp4 (280 pairs): 8 of the 9
+ // 1.8.3: when FSR 3 returns the newer frame unchanged (its scene-change path: after a cut, or a large motion it takes for
+ // one, for a few frames), the output is replaced by a 50/50 blend of the pair. 11-09 full 60.mp4 (280 pairs): 8 of the 9
  // pairs more than 3 dB below a blend were exact copies of the newer frame; the whole video scored 30.98 dB vs 34.09 for a
  // blend. PK_TEST_FSR_NO_BLEND_FALLBACK=1 keeps the copy (A/B). sceneFallbacks counts replaced frames.
  bool blendFallback=true;uint64_t sceneFallbacks=0;
- // (FSR 3 looks steadier, wanted at 4x): FSR 3 only makes the midpoint, so 4x halves twice. The midpoint M of
+ // 2.2.2 (11-13: FSR 3 looks steadier, wanted at 4x): FSR 3 only makes the midpoint, so 4x halves twice. The midpoint M of
  // (A,B) comes from this context (the normal A,B,C stream) and is kept for the .5 job; a second FSR 3 context is fed the
  // half-step stream A,M,B,M2,C... so its midpoints are the .25 (A,M) and .75 (M,B) pictures without a reset in between.
  // 3x has no midpoint form and stays refused. PK_TEST_FSR_NO_QUARTER=1 keeps 2x only.
  uint32_t vid=0,did=0;std::unique_ptr<SeqEngine> quarter;std::vector<uint8_t> mid;uint64_t midA=0,midB=0;bool quarterOff=false;
  bool noGame=false,ofHalf=false,renderHalf=false;Image colorHalf; // renderHalf (PK_TEST_FSR_RENDER_HALF=1): depth/game-vector passes at half size
- // zero motion vectors scored 36.21 dB (moving areas 25.72); the optical flow
+ // 2.2.7 (11-17 test, same 30->60 video, 698 pairs): zero motion vectors scored 36.21 dB (moving areas 25.72); the optical flow
  // fed as motion vectors 38.03 (27.83). A dense CPU flow reached 39.12, so the
  // gain is the motion itself, not its resolution (flow cut to 8x8 blocks: 39.01). The flow runs first, its block vectors
  // (ow x oh, integer pixels) are read back, converted to half floats and uploaded, and the game-vector passes run at that
  // block size (renderSize = ow x oh), so nothing is expanded per pixel. Vectors point from the current frame to the previous
  // one (prev = cur + mv); the opposite sign scored 35.0. PK_TEST_FSR_ZERO_MV=1 restores the zero vectors (A/B).
  bool flowMv=true;Buffer ofDown,mvUp;uint32_t ow=0,oh=0,ru=0,rh=0;int mvUpK=1;bool mvMed=false;std::vector<float> mvTmp;
- // block vectors are expanded 4x bilinearly by default; 37.91 -> 38.05 dB,
+ // 2.2.8: block vectors are expanded 4x bilinearly by default (PK_TEST_FSR_MV_UP=1 restores 2.2.7 blocks); 11-17: 37.91 -> 38.05 dB,
  // visible 8x8 block edges on fast arms/shields gone, +2.8 ms on RTX 5080. Original note: PK_TEST_FSR_MV_UP=2|4 expands the 8x8 block vectors bilinearly (ru x rh = ow*k x oh*k) so block edges do not
  // show as steps; PK_TEST_FSR_MV_MED=1 first applies a 3x3 median on the block grid.
  static uint16_t toHalf(float f){uint32_t x;memcpy(&x,&f,4);const uint32_t sg=(x>>16)&0x8000u;const int e=(int)((x>>23)&0xff)-112;const uint32_t m=x&0x7fffffu;
   if(e<=0)return (uint16_t)sg;if(e>=31)return (uint16_t)(sg|0x7c00u);return (uint16_t)(sg|((uint32_t)e<<10)|(m>>13));}
  static bool flag(const wchar_t* n){wchar_t v[4];return GetEnvironmentVariableW(n,v,4)==1&&v[0]==L'1';}
  // Test only (PK_TEST_FSR_PROFILE=<file>): GPU timestamps per fed frame, appended as
- // up,prepare,optical_flow,interpolation,readback (ms). speed check.
+ // up,prepare,optical_flow,interpolation,readback (ms). 11-08 AMD iGPU optimization study.
  VkQueryPool qp=VK_NULL_HANDLE;double tsPeriod=0;FILE* profile=nullptr;
  void mark(uint32_t i){if(qp)vkCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,qp,i);}
  void profileStart(){if(!profile){wchar_t f[260];if(GetEnvironmentVariableW(L"PK_TEST_FSR_PROFILE",f,260)-1u<259u)profile=_wfopen(f,L"a");}
@@ -107,7 +107,7 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
  void blit(VkImage from,VkImage to){VkImageBlit b{};b.srcSubresource=b.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
   b.srcOffsets[1]=b.dstOffsets[1]={w,h,1};vkCmdBlitImage(cb,from,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,to,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&b,VK_FILTER_NEAREST);}
  void copy(uint8_t* d,const uint8_t* s,size_t n){copier.run(n,4096,[=](size_t a,size_t b){memcpy(d+a,s+a,b-a);});}
- // FSR 3 leaves its own alpha in the output; the old CPU swap wrote 255, so the readback copy sets it (every pixel differed).
+ // FSR 3 leaves its own alpha in the output; the old CPU swap wrote 255, so the readback copy sets it (11-08: every pixel differed).
  void copyOpaque(uint8_t* d,const uint8_t* s,size_t n){copier.run(n/4,1024,[=](size_t a,size_t b){const uint32_t* x=(const uint32_t*)s;uint32_t* y=(uint32_t*)d;for(size_t i=a;i<b;i++)y[i]=x[i]|0xFF000000u;});}
 
  ~Fsr3(){if(dev){vkDeviceWaitIdle(dev);gfree();release();if(backend)shared.fpDestroyBackendContext(&shared,sharedId);if(fence)vkDestroyFence(dev,fence,nullptr);if(pool)vkDestroyCommandPool(dev,pool,nullptr);vkDestroyDevice(dev,nullptr);}if(inst)vkDestroyInstance(inst,nullptr);}
@@ -136,8 +136,8 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
   return !vkQueueSubmit(queue,1,&si,fence)&&!vkWaitForFences(dev,1,&fence,VK_TRUE,UINT64_MAX)&&!vkResetFences(dev,1,&fence);}
  bool begin(){VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;return !vkBeginCommandBuffer(cb,&bi);}
  bool resize(int fw,int fh){
-  // "FSR 3 가속" (settings, default on): renderHalf + noGame (no Prepare after a reset). Video has constant far depth
-  // and zero game vectors, so these passes give the same output at half size and need no repeat (same hash).
+  // 1.8.1 "FSR 3 가속" (settings, default on): renderHalf + noGame (no Prepare after a reset). Video has constant far depth
+  // and zero game vectors, so these passes give the same output at half size and need no repeat (same hash, 11-08).
   // The PK_TEST_FSR_* variables still force each part on for A/B tests; OF_HALF stays test only (output changes).
   {bool fast=(pk_gpu_options_value()&4)!=0;release();w=fw;h=fh;noGame=fast||flag(L"PK_TEST_FSR_NO_PREPARE");ofHalf=flag(L"PK_TEST_FSR_OF_HALF");renderHalf=fast||flag(L"PK_TEST_FSR_RENDER_HALF");blendFallback=!flag(L"PK_TEST_FSR_NO_BLEND_FALLBACK");
    flowMv=!flag(L"PK_TEST_FSR_ZERO_MV");if(flowMv){noGame=false;renderHalf=false;}}
@@ -154,7 +154,7 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
      !makeImage(depth,VK_FORMAT_R32_SFLOAT,L"pk_depth",FFX_RESOURCE_USAGE_READ_ONLY)||!makeImage(mv,VK_FORMAT_R16G16_SFLOAT,L"pk_motion",FFX_RESOURCE_USAGE_READ_ONLY)||
      !makeBuffer(up,bytes)||!makeBuffer(down,bytes,true))return false;
   if(flowMv){ow=ofr.opticalFlowVector.resourceDescription.width;oh=ofr.opticalFlowVector.resourceDescription.height;
-   {wchar_t v[4];mvUpK=GetEnvironmentVariableW(L"PK_TEST_FSR_MV_UP",v,4)==1&&v[0]>=L'1'&&v[0]<=L'8'?v[0]-L'0':4;}mvMed=flag(L"PK_TEST_FSR_MV_MED"); // expanded 4x again, on the GPU (a linear blit): had left it out, the numbers were the same but block edges showed as square pieces beside arms and heads
+   {wchar_t v[4];mvUpK=GetEnvironmentVariableW(L"PK_TEST_FSR_MV_UP",v,4)==1&&v[0]>=L'1'&&v[0]<=L'8'?v[0]-L'0':4;}mvMed=flag(L"PK_TEST_FSR_MV_MED"); // 2.4.4: expanded 4x again, on the GPU (a linear blit): 2.4.3 had left it out, the numbers were the same but block edges showed as square pieces beside arms and heads
    ru=std::min<uint32_t>(ow*mvUpK,w);rh=std::min<uint32_t>(oh*mvUpK,h);
    if(mvUpK>1&&!makeImage(mvSmall,VK_FORMAT_R16G16_SFLOAT,L"pk_motion_blocks",FFX_RESOURCE_USAGE_READ_ONLY,(int)ow,(int)oh))return false;
    if(!ow||!oh||ow>(uint32_t)w||oh>(uint32_t)h||!makeBuffer(ofDown,(size_t)ow*oh*4,true)||!makeBuffer(mvUp,(size_t)ru*rh*4))return false;}
@@ -210,7 +210,7 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
   FfxCommandList cl=ffxGetCommandListVK(cb);++frameId;
   FfxFrameInterpolationPrepareDescription pd{};pd.commandList=cl;pd.renderSize=flowMv?FfxDimensions2D{ru,rh}:FfxDimensions2D{(uint32_t)(renderHalf?w/2:w),(uint32_t)(renderHalf?h/2:h)};
   pd.motionVectorScale=useMv?FfxFloatCoords2D{(float)ru/w,(float)rh/h}:FfxFloatCoords2D{0,0}; // scale/renderSize = 1/displaySize
-  if(!flag(L"PK_TEST_FSR_OLD_PREPARE")){pd.frameTimeDelta=1000.f/60;pd.cameraNear=0.1f;pd.cameraFar=1000.f;} // these three were swallowed by the comment above (zeros)
+  if(!flag(L"PK_TEST_FSR_OLD_PREPARE")){pd.frameTimeDelta=1000.f/60;pd.cameraNear=0.1f;pd.cameraFar=1000.f;} // 2.4.0: these three were swallowed by the comment above (zeros)
   pd.viewSpaceToMetersFactor=1;pd.cameraFovAngleVertical=1.0f;pd.depth=depth.res;pd.motionVectors=mv.res;pd.frameID=frameId;
   pd.dilatedDepth=shared.fpGetResource(&shared,dilD);pd.dilatedMotionVectors=shared.fpGetResource(&shared,dilMV);pd.reconstructedPrevDepth=shared.fpGetResource(&shared,recD);
   if((!noGame||reset)&&ffxFrameInterpolationPrepare(&fi,&pd))return false;mark(2);
@@ -285,7 +285,7 @@ SeqEngine* pk_create_fsr3(uint32_t vendorId,uint32_t deviceId,std::string& error
  std::vector<const char*> ext;for(const char* want:{VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME,VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
   VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME
 #ifdef PK_INTERNAL_VFG
-  ,"VK_KHR_external_memory_win32" /* GPU path */
+  ,"VK_KHR_external_memory_win32" /* 11-18 GPU path */
 #endif
   })for(auto& e:ep)if(!strcmp(e.extensionName,want))ext.push_back(want);
  float prio=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qi.queueFamilyIndex=f->family;qi.queueCount=1;qi.pQueuePriorities=&prio;
@@ -348,8 +348,8 @@ extern "C" __declspec(dllexport) int pk_fsr3_gpu_ctx_generate(void* p,int a,uint
 extern "C" __declspec(dllexport) void pk_fsr3_gpu_ctx_destroy(void* p){auto* f=static_cast<Fsr3*>(p);if(!f)return;vkDeviceWaitIdle(f->dev);f->gfree();}
 #endif
 
-// Pixel conversions.
-// conversions run on one persistent pool (three threads were created per call). Never freed: no thread
+// Pixel conversions (moved from the removed NVIDIA FRUC engine in 1.6.5).
+// 1.8.0: conversions run on one persistent pool (three threads were created per call). Never freed: no thread
 // joins during DLL unload.
 static void pk_par(size_t n,const std::function<void(size_t,size_t)>& f){static std::mutex m;static PkPool* p=new PkPool;std::lock_guard<std::mutex> l(m);p->run(n,64,f);}
 void pk_bgr_to_4(const uint8_t* s,uint8_t* d,size_t n,bool swap){

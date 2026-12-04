@@ -1,4 +1,4 @@
-﻿PEUSSOK 1.0.3
+PEUSSOK 1.1.0
 
 PEUSSOK shows your capture card's console picture more smoothly: it makes new frames between the original ones,
 so a 30 fps game looks like 60 fps or more. No streaming or recording program is needed.
@@ -23,7 +23,6 @@ Keys: F11 / Alt+Enter / double click full screen, Esc close or leave full screen
 Ctrl+Alt+G generation on/off (any window), G the same in this window, Ctrl+Alt+R record, Ctrl+Alt+P pause/resume recording, M mute, Up/Down volume.
 For the lowest latency: full screen, variable refresh (G-SYNC/FreeSync) on, the Instant preset.
 G-SYNC follows the pictures only in full screen with nothing over PEUSSOK; the latency overlay shows "G-SYNC", "direct" or "composed".
-Use full screen for 3x/4x: with G-SYNC for windows on, Windows composes a PEUSSOK window at 60 Hz and some pictures are not shown (the overlay then says "composed 60 Hz").
 Console HDR on: switch on Console HDR input in the Display tab (10-bit capture, smoother gradients).
 No picture: choose the card again, close other programs using it, switch HDCP off on the console.
 Needs: Windows 10/11 64 bit, a capture card, a graphics card with DirectX 11 and Vulkan.

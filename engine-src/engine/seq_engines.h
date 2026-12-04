@@ -11,7 +11,7 @@ struct SeqEngine{
  // Returns 0 on success, <0 on error (e.g. unsupported phase); out is w*h pixels of ch bytes (3 = bgr24, 4 = BGRA).
  virtual int process(const uint8_t* a,const uint8_t* b,int w,int h,int ch,float t,uint8_t* out,uint64_t aid,uint64_t bid)=0;
  double wait=-1;
- // last process stage times in ms: in (CPU convert + record), gpu (submit until fence), out (CPU convert).
+ // 1.7.8: last process stage times in ms: in (CPU convert + record), gpu (submit until fence), out (CPU convert).
  double stage[3]={-1,-1,-1};
 };
 // The Vulkan device is matched by PCI vendor/device id to the GPU ncnn selected, because raw

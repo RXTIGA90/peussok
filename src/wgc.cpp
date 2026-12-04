@@ -3,6 +3,7 @@
 // full screen) cover it. The toolchain has no headers for it, so the few interfaces used are declared here (Windows SDK layout).
 #include "screen.h"
 #include "video.h"
+#include "hdrcap.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dwmapi.h>
@@ -177,7 +178,10 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
         wgc::SizeInt32 size{};
         if (SUCCEEDED(hr)) hr = item->get_Size(&size);
         if (SUCCEEDED(hr)) hr = api.get(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", wgc::IID_PoolStatics2, &statics);
-        if (SUCCEEDED(hr)) hr = statics->CreateFreeThreaded(rdev, 87 /* B8G8R8A8 */, 3, size, &pool);
+        // 1.0.4: a window on an HDR desktop as scRGB (R16G16B16A16Float = 10), brought back to SDR on the frame device (hdrcap.h)
+        HMONITOR on = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+        const int32_t format = monitor_hdr(on) ? 10 : 87 /* B8G8R8A8 */;
+        if (SUCCEEDED(hr)) hr = statics->CreateFreeThreaded(rdev, format, 3, size, &pool);
         if (SUCCEEDED(hr)) hr = pool->CreateCaptureSession(item, &session);
         if (SUCCEEDED(hr))
         {
@@ -195,7 +199,7 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
         }
         else
         {
-            logf("wgc: window %dx%d%s", size.Width, size.Height, added ? "" : " (polled)");
+            logf("wgc: window %dx%d%s%s", size.Width, size.Height, added ? "" : " (polled)", format == 10 ? " HDR" : "");
             int sw = 0, sh = 0;
             bool have = false;
             LONGLONG sent = 0;
@@ -224,7 +228,7 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
                 if (cs.Width != size.Width || cs.Height != size.Height) // the window changed its size: the pool follows
                 {
                     size = cs;
-                    pool->Recreate(rdev, 87, 3, size);
+                    pool->Recreate(rdev, format, 3, size);
                 }
                 // the inside of the window: the picture starts at the window's frame as DWM draws it
                 RECT frame{}, client{};
@@ -253,6 +257,10 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
                 }
                 VideoFormat v;
                 v.pixel = Pixel::bgra; v.w = w; v.h = h; v.fps = fps; v.full = true;
+                v.white = format == 10 ? monitor_sdr_white(on) : 0;
+                HMONITOR now_on = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+                if (monitor_hdr(now_on) != (format == 10)) { out_(tex); out_(f); break; } // now on a monitor of the other kind (HDR / SDR): start again
+                if (now_on != on) { on = now_on; v.white = format == 10 ? monitor_sdr_white(on) : 0; }
                 set_format(self, v);
                 D3D11_BOX box = {(UINT)x0, (UINT)y0, 0, (UINT)(x0 + w), (UINT)(y0 + h), 1};
                 LONGLONG t0 = qpc();

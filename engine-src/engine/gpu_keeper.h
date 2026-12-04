@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// GPU clock keep (see gpu_keeper.cpp). Internal to the engine DLL.
+// 1.7.8 GPU clock keep (see gpu_keeper.cpp). Internal to the engine DLL.
 #pragma once
 #include <cstdint>
 void* pk_keeper_start(uint32_t vendor,uint32_t device);

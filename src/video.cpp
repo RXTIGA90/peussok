@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "video.h"
+#include "hdrcap.h"
 #include "guard.h"
 #include "extra.h"
 #include "vrr.h"
@@ -21,7 +22,7 @@ Numbers num;
 
 // tex: 0-2 originals, 3-4 engine outputs, 5-6 outputs with HUD protection, 7-8 originals while the engine is too slow, 9-14 pictures
 // of 3x/4x (two sets of three)
-enum { INPUTS = 3, OUT0 = 3, HUD0 = 5, SPARE0 = 7, MULTI0 = 9, NRO0 = 15, NRM0 = 20, TEXTURES = 26 }; // NRO0, NRM0: originals and made pictures with DLSS 5
+enum { INPUTS = 3, OUT0 = 3, HUD0 = 5, SPARE0 = 7, MULTI0 = 9, MSET = 5, NRO0 = MULTI0 + 2 * MSET, NRM0 = NRO0 + 5, TEXTURES = NRM0 + 10 }; // 1.0.4: MSET made pictures per set (game time: up to 5 for a 50 ms pair) // NRO0, NRM0: originals and made pictures with DLSS 5
 
 // ---- shaders ----
 static const char vs_src[] = "struct V{float4 p:SV_Position;float2 uv:TEXCOORD0;};V main(uint i:SV_VertexID){V o;o.uv=float2((i<<1)&2,i&2);o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1);return o;}";
@@ -243,6 +244,9 @@ static ID3D11Query *query[INPUTS], *hud_query, *spare_query;
 static ID3D11Fence *fence;              // converted originals: can be waited for without the context
 static ID3D11DeviceContext4 *ctx4;
 static UINT64 fence_next, fence_of[INPUTS];
+// 1.0.5: fence_of: the original is converted (what the engines read). fence_shown: its DLSS 5 picture is done as well (what is shown).
+// With DLSS 5 "default" order the two differ, so VFG / DLSS FG no longer wait behind DLSS 5 (and behind its network of the picture before).
+static UINT64 fence_shown[INPUTS];
 static ID3D11VertexShader *vs_full, *vs_hud;
 static ID3D11PixelShader *ps_convert, *ps_compose;
 static ID3D11ComputeShader *cs_count, *cs_map, *cs_luma, *cs_bits, *cs_cell, *cs_act, *cs_block;
@@ -272,7 +276,7 @@ static double src_ms = 1000.0 / 60;
 static LONGLONG last_source;
 
 // worker
-static struct Job { int a, b, out, set, m; uint64_t ida, idb; LONGLONG arrival; bool gen, late, fresh; double rate, past; bool early; UINT64 fence; uint64_t seen; } job; // rate, past: the motion found belongs to a longer or shorter time than usual
+static struct Job { int a, b, out, set, m; uint64_t ida, idb; LONGLONG arrival; bool gen, late, fresh; double rate, past; bool early; UINT64 fence; uint64_t seen; bool hard; double diff, local; } job; // rate, past: the motion found belongs to a longer or shorter time than usual
 static volatile LONG busy, stop_all, gen_fail, engine_broken, made_with_engine; // the first pictures of an engine may take seconds (shaders are built)
 static volatile LONG64 busy_since;
 static HANDLE shown_event; // an original was presented
@@ -282,6 +286,15 @@ static LONGLONG last_due;
 
 // engine
 static Engine engine;
+// 1.0.4 (12-03): DLSS FG with NVIDIA VFG beside it for fast motion. DLSS FG follows the motion with its own optical flow and the
+// vectors given to it change nothing (same PSNR with none, block-matched or reversed ones; Veyra's notes find the same), so it
+// smears fast camera turns (17% of the made pictures of a GTA6 turn at 2x). On the same recording (pictures made between two
+// originals against the real one between them) VFG was better on 93-100% of the pairs; where the two originals differ by more
+// than 8 (mean of 255) VFG +1.3 dB (a turn) / +3.9 dB (fast all along), the worst DLSS FG pair 23.8 -> 28.5 dB. Those pairs,
+// and half a second after one, are made by VFG. PKAPP_NO_ALT: DLSS FG alone (tests).
+static Engine alt;
+static bool alt_ok, use_alt;
+static LONGLONG alt_until;
 static Lock engine_lock; // exclusive: setup or worker
 static std::string engine_reason;
 static Lock reason_lock;
@@ -293,7 +306,7 @@ static ULONGLONG flow_since;
 static bool flow_raised;
 
 // RIFE 4.6 looks nearly the same with a quarter motion size at 1440p and more, and is several ms faster there.
-// a 4K 30 fps game: 4.15 lite with the full motion size was both slower and worse on fast camera turns (15->30 test,
+// 11-26 GTA6 (4K, 30 fps game): 4.15 lite with the full motion size was both slower and worse on fast camera turns (15->30 test,
 // same pairs: full 20.87 / half 25.26 dB turning, 38.19 / 38.33 calm; 58 / 25 ms), so it now uses half at 30 fps too.
 static int flow_base(int model) { (void)model; return (int64_t)W * H >= 2560LL * 1440 ? 2 : 1; }
 static int engine_family() { return engine_model >= 0 ? model_by_id(engine_model)->family : -1; }
@@ -302,6 +315,59 @@ static bool nr_wanted();
 static ID3D11ShaderResourceView *original_view(int slot);
 static bool repair_on() { return tune.repair || (!bench_running && !tune.early && tune.share >= 50 && tune.mult == 2 && (engine_family() == FAMILY_FSR3 || engine_family() == FAMILY_AMDFG)); }
 static void fill_mult(int &m, const ModelInfo *info) { m = tune.mult; if (m < 2 || m > 4 || (m > 2 && !info->multi)) m = 2; }
+// 12-03 (Switch): 3x / 4x of a 45-60 fps game is more pictures than the monitor shows (4 x 60 = 240 on 160 Hz): they were dropped
+// unevenly. The pictures per original are lowered to what the monitor shows; up again only with room (no flipping back and forth).
+// 2x only for VFG / RIFE (their 3x / 4x engine also makes single pictures), otherwise 3x at the least. PKAPP_CAP=0: tests.
+static volatile int mult_now = 2; // the pictures per original of the last pair (for the recording)
+int video_mult_now() { return mult_now; } // the multiplier really used (lowered to the monitor)
+// 12-03 (3070, 144 Hz): src_ms starts at the signal's 60 fps and comes down slowly (and a 45 fps game on a 60 Hz signal swings
+// between 16.7 and 33.3 ms), so right after the start 45 fps read as 47: 3 x 47 > 137 -> 2x, and up again only below 42 fps, so it
+// stayed at 2x (45 fps 3x and 4x: 89 fps instead of about 130). The rate is now the new pictures counted over two seconds (a count
+// of one second swings by one: 44-46), lowered above 97% of the monitor, and one more per original once it fits under 95% for two
+// seconds on end. 35 fps 4x stays 3x on 144 Hz (4x without this: 92 fps shown, 493 dropped; 3x: 104 fps, 4 dropped).
+// 12-03 (5080, 4K 50 fps, VFG 3x after the fix above): two made pictures per original took 24 ms of 19.4 (150 fps of 4K made and
+// shown), so it went to originals only, a try on the now idle card was fast (6.6 ms), back to 3x, too slow again: every 2-3 s,
+// 77 fps shown instead of 99 at 2x, 560 dropped. Too slow with more than the fewest pictures now means one picture fewer per
+// original, not originals only; it is tried again when the game gets slower (15%) or another multiplier or model is chosen.
+static volatile int slow_cap = 4;
+static double slow_rate;
+static int mult_cap(int m, int family)
+{
+    static int asked_m, asked_family = -1;
+    if (m != asked_m || family != asked_family) { asked_m = m; asked_family = family; slow_cap = 4; }
+    if (slow_cap < 4 && src_ms > 0 && 1000.0 / src_ms < 0.85 * slow_rate) { slow_cap = 4; logf("video: the game is slower, more pictures per original tried again"); }
+    // 1.0.4 (12-03): the multiplier chosen is made even above the monitor (60 fps 3x and 4x on 160 Hz: 180 and 240 fps), as the
+    // user asked; only a card too slow (slow_cap) lowers it. PKAPP_CAP=1 (tests) still fits it under the monitor as below.
+    static const bool off = [] { wchar_t e[4]; return !(GetEnvironmentVariableW(L"PKAPP_CAP", e, 4) && e[0] == L'1'); }();
+    static int cap = 4;
+    static ULONGLONG win_at, fits_since;
+    static LONG64 win_n;
+    static double counted;
+    const int low = (family == FAMILY_VFG || family == FAMILY_RIFE) ? 2 : 3;
+    if (m <= 2) return m;
+    if (off || num.hz_mhz <= 0 || src_ms <= 0) return std::max(low, std::min(m, (int)slow_cap));
+    const ULONGLONG t = GetTickCount64();
+    const LONG64 n = num.sources;
+    if (!win_at || t - win_at > 5000 || n < win_n) { win_at = t; win_n = n; counted = 0; } // a gap: counted anew
+    else if (t - win_at >= 2000) { counted = (double)(n - win_n) * 1000.0 / (double)(t - win_at); win_at = t; win_n = n; }
+    const double hz = num.hz_mhz / 1000.0, rate = counted > 5 ? counted : 1000.0 / src_ms;
+    int want = cap;
+    while (want > 2 && want * rate > (counted > 5 ? 0.97 : 0.95) * hz) want--;
+    while (want < 4 && (want + 1) * rate <= 0.88 * hz) want++; // plenty of room: at once, as before (30 fps: 4x from the start)
+    if (want == cap && want < 4 && counted > 5 && (want + 1) * rate <= 0.95 * hz)
+    {
+        if (!fits_since) fits_since = t;
+        else if (t - fits_since >= 2000) want++;
+    }
+    else fits_since = 0;
+    if (want != cap)
+    {
+        logf("video: %d pictures per original at most (%.0f fps on %.0f Hz)", want, rate, hz);
+        cap = want;
+        fits_since = 0;
+    }
+    return std::max(low, std::min(m, std::min(cap, (int)slow_cap)));
+}
 
 // streaming of a picture while it comes in (below)
 static Lock pic_lock; // the capture thread's picture, or the streaming thread
@@ -325,21 +391,61 @@ static double engine_ms = 4;     // how long an engine takes
 static double usual_change = 8;
 
 // ---- present queue ----
-struct Item { int tex, made; LONGLONG due, arrival; uint64_t order; }; // order: never goes back on the screen
+struct Item { int tex, made; LONGLONG due, arrival; uint64_t order; LONGLONG ct; }; // ct (1.0.4 tests): the game's moment it shows // order: never goes back on the screen
 static Item items[12];
 static int item_count;
 static Lock item_lock;
 static HANDLE item_wake;
 static volatile LONG redraw;
 static int shown_of(int slot);
-static void post(int t, int made, LONGLONG due, LONGLONG arrival, uint64_t order)
+static bool wait_converted(int slot, UINT64 value = 0);
+// 1.0.5 (12-02): GPU work (VFG on CUDA) that runs when a picture is due delays its flip (PresentMon: 0.4-2.4 ms after the present,
+// so refreshes of 6.8-9.7 ms with G-SYNC). Before such work: if a picture is due sooner than the work takes, the work waits until
+// just after that flip.
+static bool gap_off = GetEnvironmentVariableW(L"PKAPP_NO_GAP", nullptr, 0) != 0;
+static double gap_waited; // ms, for the pair statistics (PKAPP_STATS)
+static void flip_gap(double need_ms)
 {
-    if (!made) t = shown_of(t);
+    if (gap_off) return;
+    // 1.0.4 (12-03, 5080, 4K 60 fps VFG 4x): a picture was due every 4.2 ms and a made one took 3.5: there was never a gap, so every
+    // made picture first waited for one or two flips (5.2 ms each, 16.6 of 16.7 for three, GPU 49% busy, 148 fps and 1314 dropped).
+    // When the pictures come closer than the work takes, waiting cannot find a gap: the work starts at once.
+    if (mult_now > 2 && src_ms > 0 && src_ms / mult_now < need_ms + 1.0) return;
+    // 1.0.4 (12-03): pictures closer than a refresh of the monitor (4K 60 fps 4x: 4.2 ms on 160 Hz): the monitor cannot follow each
+    // one anyway, so there is no even refresh to keep. With VFG making the next picture ahead (2.4 ms a picture) the waits were all
+    // that was left (4.9 of a 15.9 ms pair), and 4x fell back to 3x.
+    if (mult_now > 2 && src_ms > 0 && num.hz_mhz > 0 && src_ms / mult_now < 1000000.0 / num.hz_mhz) return;
+    for (int k = 0; k < 2; k++)
+    {
+        LONGLONG now = qpc(), next = 0;
+        AcquireSRWLockExclusive(&item_lock.l);
+        for (int i = 0; i < item_count; i++) if (items[i].due > now - ticks_of(0.3) && (!next || items[i].due < next)) next = items[i].due;
+        ReleaseSRWLockExclusive(&item_lock.l);
+        if (!next || next - now > ticks_of(need_ms + 0.5)) return;
+        wait_until(next + ticks_of(0.7));
+        gap_waited += ms_of(qpc() - now);
+    }
+}
+// phase: where between the two originals a made picture lies (for the motion statistics: the game's moment it shows, taken as
+// the arrival of the original before + phase x the time between the two arrivals)
+static void post(int t, int made, LONGLONG due, LONGLONG arrival, uint64_t order, float phase = -1)
+{
+    static LONGLONG last_original;
+    if (!made)
+    {
+        int s = shown_of(t);
+        // 1.0.5: an original with its DLSS 5 picture goes out only once that picture is done (the engines did not wait for it)
+        if (s != t && t < INPUTS && fence_shown[t] > fence_of[t] && !wait_converted(t, fence_shown[t])) s = t;
+        t = s;
+    }
     AcquireSRWLockExclusive(&item_lock.l);
     if (item_count == 12) { memmove(items, items + 1, sizeof(Item) * 11); item_count = 11; num.dropped = num.dropped + 1; }
     int i = item_count++;
     while (i > 0 && items[i - 1].due > due) { items[i] = items[i - 1]; --i; }
-    items[i] = {t, made, due, arrival, order};
+    LONGLONG ct = arrival;
+    if (made && phase > 0 && last_original && arrival > last_original) ct = last_original + (LONGLONG)(phase * (double)(arrival - last_original));
+    if (!made) last_original = arrival;
+    items[i] = {t, made, due, arrival, order, ct};
     ReleaseSRWLockExclusive(&item_lock.l);
     SetEvent(item_wake);
 }
@@ -360,7 +466,39 @@ static bool wait_query(ID3D11Query *q)
     }
 }
 
-static bool wait_converted(int slot, UINT64 value = 0)
+// 1.0.5: a point in the frame device's work (inside gl, sent at once), waited for with an event: no lock, no spinning.
+// The query it replaces was looked at under gl again and again (each look holds back the converting thread), and its answer came
+// 0.5-0.7 ms after the work on a 5080. Without a fence (Direct3D 11.4) the query as before.
+static UINT64 gpu_mark()
+{
+    if (!fence || !ctx4) { ctx->End(hud_query); ctx->Flush(); return 0; }
+    UINT64 v = ++fence_next;
+    ctx4->Signal(fence, v);
+    ctx->Flush();
+    return v;
+}
+static bool gpu_wait(UINT64 v) // outside gl
+{
+    if (!v) return wait_query(hud_query);
+    UINT64 now = fence->GetCompletedValue();
+    if (now == UINT64_MAX) return false; // the device is gone
+    if (now >= v) return true;
+    static thread_local HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!ev || FAILED(fence->SetEventOnCompletion(v, ev))) return wait_converted(0, v);
+    if (WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0) return false;
+    return fence->GetCompletedValue() != UINT64_MAX;
+}
+// 1.0.5 tests (PKAPP_STATS): how long the worker waits for the card after the engine: 0 compose, 1 DLSS 5 on a made picture
+static void debug_wait(int k, double ms)
+{
+    static int on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) ? 1 : 0;
+    static double sum[2];
+    static int n[2];
+    if (!on) return;
+    sum[k] += ms;
+    if (++n[k] == 120) { logf("wait: %s %.2f ms", k ? "dlss5-made" : "compose", sum[k] / 120); sum[k] = 0; n[k] = 0; }
+}
+static bool wait_converted(int slot, UINT64 value)
 {
     if (!fence) return wait_query(query[slot]);
     if (!value) value = fence_of[slot];
@@ -589,6 +727,35 @@ static double sample_difference(const std::vector<uint8_t> &a, const std::vector
     for (size_t i = fmt.pixel == Pixel::p010 ? 1 : 0; i < a.size(); i += 32, n++) sum += (unsigned)abs((int)a[i] - (int)b[i]);
     return (double)sum / (double)n;
 }
+// 1.0.4 (12-03): the second largest of 8 x 8 parts. A person running over a still background changes little of the whole
+// picture (sample_difference stays low) but much of one part; DLSS FG lays such a person over itself twice (user report)
+static double local_difference(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
+{
+    int rows = H / 8;
+    if (a.size() != b.size() || a.empty() || rows < 8) return 255;
+    size_t line = a.size() / (size_t)rows;
+    if (line < 32) return 255;
+    double sum[64] = {}, n[64] = {};
+    for (int r = 0; r < rows; r++)
+    {
+        int by = r * 8 / rows;
+        const uint8_t *pa = &a[line * (size_t)r], *pb = &b[line * (size_t)r];
+        for (size_t x = fmt.pixel == Pixel::p010 ? 1 : 0; x < line; x += 4)
+        {
+            int k = by * 8 + (int)(x * 8 / line);
+            sum[k] += abs((int)pa[x] - (int)pb[x]);
+            n[k]++;
+        }
+    }
+    double top = 0, second = 0;
+    for (int k = 0; k < 64; k++)
+    {
+        double v = n[k] ? sum[k] / n[k] : 0;
+        if (v > top) { second = top; top = v; }
+        else if (v > second) second = v;
+    }
+    return second;
+}
 static void wait_worker(unsigned ms = 3000) { ULONGLONG t = GetTickCount64(); while (busy && GetTickCount64() - t < ms) SwitchToThread(); }
 
 static bool change_format(const VideoFormat &f)
@@ -597,6 +764,7 @@ static bool change_format(const VideoFormat &f)
     wait_worker();
     AcquireSRWLockExclusive(&engine_lock.l); // no engine call while its textures go away
     engine.close();
+    alt.close(); alt_ok = false;
     engine_model = -1;
     num.engine_state = 0;
     ReleaseSRWLockExclusive(&engine_lock.l);
@@ -734,32 +902,59 @@ static void stream_upload(int i)
 }
 static double share_ms();
 // Enough of the picture is there: the engine starts. rows: how many lines are converted.
-static bool early_wanted()
+// 1.0.5: how many pictures per original the engine makes now (2: one made picture)
+static int engine_mult()
 {
     const ModelInfo *info = model_by_id(engine_model);
     int m = 2;
     fill_mult(m, info);
-    return tune.early && tune.on && !nr_wanted() && !repair_on() && m == 2 && fence && pred && num.engine_state == 2 && info->family != FAMILY_EXTRA && engine_w == W && engine_h == H && !num.too_slow;
+    if (m > 2 && (!engine_multi || !have_multi)) m = 2;
+    return mult_cap(m, info->family);
 }
+static bool early_wanted()
+{
+    const ModelInfo *info = model_by_id(engine_model);
+    int m = engine_mult();
+    // 1.0.4 (12-01): also with DLSS 5. It used to switch the early start off, which cost 10 ms on a 3070 (made 1.5 -> 10.8 ms, on screen
+    // 9.4 -> 22 ms). With DLSS 5 the made picture still waits for the last lines (as "Low"): the original's DLSS 5 change is applied before
+    // the picture counts as complete (nr_apply before early_end), so the made picture gets it as before.
+    // Not with DLSS 5 "before generation" (nr_order 1): it writes its result into the very texture the engine would already be reading.
+    return tune.early && tune.on && !repair_on() && !(nr_wanted() && tune.nr_order == 1) && m >= 2 && fence && pred && num.engine_state == 2 && info->family != FAMILY_EXTRA && engine_w == W && engine_h == H && !num.too_slow;
+}
+static bool hard_pair(double d);
 static void early_start(int slot, int rows, const uint8_t *data)
 {
-    double scan = 960.0 / (fmt.fps > 10 ? fmt.fps : 60), part = tune.early > 1 ? std::min((engine_ms + share_ms() + 0.3) / scan, 0.34) : std::min((engine_ms + 0.3) / scan, 0.2);
+    bool early_hard = false;
+    double early_diff = 0, early_local = 0;
+    // 1.0.5: 3x / 4x as well: the first made picture is made while the rest comes in (engine_ms is one picture's time)
+    const int m = engine_mult();
+    double scan = 960.0 / (fmt.fps > 10 ? fmt.fps : 60), part = m > 2 ? std::min((engine_ms + 0.3) / scan, tune.early > 1 ? 0.34 : 0.2) : tune.early > 1 && !nr_wanted() ? std::min((engine_ms + share_ms() + 0.3) / scan, 0.34) : std::min((engine_ms + 0.3) / scan, 0.2);
     if (rows < H * (1 - part) - H / 40 || rows >= H || busy || ahead.state || cur < 0 || slot == cur || slot == prev || cut_next || pred_of != ids[cur]) return;
     // the picture before once more, a cut, or the camera jumping somewhere else
     if (sample_last.empty()) return;
     {
         size_t line = fmt.pixel == Pixel::nv12 ? (size_t)fmt.w : fmt.pixel == Pixel::bgr24 ? (size_t)((fmt.w * 3 + 3) & ~3) : fmt.pixel == Pixel::bgra ? (size_t)fmt.w * 4 : (size_t)fmt.w * 2;
         unsigned long long sum = 0, n = 0, apart = 0;
+        double bs[64] = {}, bn[64] = {};
+        const int srows = std::max(1, H / 8);
         for (int i = 0; i * 8 + 3 < rows; i += 2)
             for (size_t x = fmt.pixel == Pixel::p010 ? 1 : 0; x < line; x += 8, n++)
             {
                 unsigned a = (unsigned)abs((int)data[line * (size_t)(i * 8 + 3) + x] - (int)sample_last[line * (size_t)i + x]);
                 sum += a;
                 apart += a > 2;
+                int k = std::min(7, i * 8 / srows) * 8 + (int)(x * 8 / line);
+                bs[k] += a; bn[k]++;
             }
+        double top = 0, second = 0;
+        for (int k = 0; k < 64; k++) { double v = bn[k] ? bs[k] / bn[k] : 0; if (v > top) { second = top; top = v; } else if (v > second) second = v; }
+        early_local = second;
         double d = n ? (double)sum / (double)n : 0;
         if (apart < 6) return; // the picture before once more, as far as it is here
         if (tune.cut && (d > tune.cut || d > 2.0 * std::max(usual_change, 8.0))) return;
+        early_hard = hard_pair(d);
+        early_diff = d;
+        if (early_hard && m > 2) return; // 1.0.5: a fast pan: the guessed lines would be wrong, and 3x / 4x would show them
     }
     D3D11_BOX rest = {0, (UINT)rows, 0, (UINT)W, (UINT)H, 1};
     AcquireSRWLockExclusive(&gl.l);
@@ -771,7 +966,10 @@ static void early_start(int slot, int rows, const uint8_t *data)
     ahead.slot = slot;
     ResetEvent(ahead.full);
     InterlockedExchange(&ahead.state, EARLY_WAITING);
-    job = {cur, slot, next_out, next_set, 2, ids[cur], ++next_id, qpc() + ticks_of(scan * (H - rows) / H), true, false, false, 1.0, 1.0, true, value};
+    job = {cur, slot, next_out, next_set, m, ids[cur], ++next_id, qpc() + ticks_of(scan * (H - rows) / H), true, false, false, 1.0, 1.0, true, value};
+    job.hard = early_hard;
+    job.diff = early_diff;
+    job.local = early_local;
     next_out ^= 1;
     next_set ^= 1;
     InterlockedExchange64(&busy_since, qpc());
@@ -917,35 +1115,49 @@ static float nr_skin_of() { return std::max(0.f, 1.f - (float)tune.nr_skin / 50.
 static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0}; }
 // A made picture between the originals a and b, with what the network changed in both: the model never sees that, so made pictures and
 // originals differ no more than without it. Worker.
-static int nr_finish(int t, int a, int b, float f)
+static bool nr_will(int a, int b) { return have_nr && raw_used[raw_of(a)] && raw_used[raw_of(b)]; }
+// owe: a compose that was not waited for (compose(..., &owe)); waited for here in every case
+static bool even_mode();
+static int nr_finish(int t, int a, int b, float f, UINT64 owe = 0)
 {
-    if (!have_nr || !raw_used[raw_of(a)] || !raw_used[raw_of(b)]) return t;
+    if (!nr_will(a, b)) { if (owe) gpu_wait(owe); return t; }
+    if (even_mode()) flip_gap(nr_ms() + 0.3); // 1.0.5: DLSS 5 of a made picture, like VFG, not right before a flip
     static int turn;
     turn = (turn + 1) % (TEXTURES - NRM0);
     AcquireSRWLockExclusive(&gl.l);
     bool ok = have_nr && rtv[NRM0 + turn] && nr_between(ctx, srvTex[t], rtv[NRM0 + turn], raw_of(a), raw_of(b), f, tune.hud && hud_sources >= 31, nr_look());
-    if (ok) { ctx->End(hud_query); ctx->Flush(); }
+    UINT64 mark = ok ? gpu_mark() : 0;
     ReleaseSRWLockExclusive(&gl.l);
-    return ok && wait_query(hud_query) ? NRM0 + turn : t;
+    LONGLONG w0 = qpc();
+    bool done = ok && gpu_wait(mark); // includes the compose before it (the same queue)
+    if (!ok && owe) gpu_wait(owe);
+    debug_wait(1, ms_of(qpc() - w0));
+    return done ? NRM0 + turn : t;
 }
-static void nr_apply(int slot, bool reset) // on the frame device, inside gl
+static int nr_fed_slot = -1; // 1.0.4: the original whose motion DLSS 5 fed last (the prediction of the early start uses it as it is)
+static void nr_apply(int slot, bool reset, bool before) // on the frame device, inside gl; before: DLSS 5 "before generation" (nr_order 1)
 {
     int k = raw_of(slot);
     raw_used[k] = nr_fed = false;
+    nr_fed_slot = -1;
     if (!nr_wanted() || !have_nr || !nr_ready(W, H) || !ctx4 || !fence) return;
     int mw = 0, mh = 0;
     ID3D11ShaderResourceView *motion = nullptr;
-    bool alone = !repair_on() && engine_family() != FAMILY_EXTRA; // nobody else needs the motion: a smaller search is enough (2.1 -> 0.6 ms at 4K)
+    // 1.0.4: with the early start the guess of the next picture needs the full motion search (predict()); it is fed here once, for both
+    static int small_test = GetEnvironmentVariableW(L"PKAPP_NR_SMALL", nullptr, 0) ? 1 : 0; // tests: the small motion search for DLSS 5
+    const bool predicting = !small_test && tune.early && tune.on && pred && !repair_on() && engine_family() != FAMILY_EXTRA;
+    bool alone = !repair_on() && engine_family() != FAMILY_EXTRA && !predicting; // nobody else needs the motion: a smaller search is enough (2.1 -> 0.6 ms at 4K)
     if (extra_init(dev) && extra_size(dev, ctx, W, H, alone ? 180 : extra_lines))
     {
         if (reset) extra_forget();
         nr_fed = true;
-        extra_feed(ctx, srvTex[slot], !alone && engine_family() != FAMILY_EXTRA, alone);
+        extra_feed(ctx, srvTex[slot], !alone && !predicting && engine_family() != FAMILY_EXTRA, alone);
+        nr_fed_slot = slot;
         if (extra_ready()) motion = extra_motion(&mw, &mh);
     }
     raw_used[k] = nr_run(ctx4, srvTex[slot], motion, mw, mh, tune.hud && hud_sources >= 31 ? s_map : nullptr, rtv[NRO0 + k], reset || !motion, nr_look(), k);
     if (raw_used[k]) InterlockedIncrement(&nr_good);
-    if (raw_used[k] && tune.nr_order == 1)
+    if (raw_used[k] && before)
     {
         // before generation: the original itself becomes the changed picture, so the model makes its pictures from
         // those. The network keeps its own small copy of the original, so nothing reads the changed one back into it.
@@ -1042,6 +1254,86 @@ static void gpu_samples() // inside gl
     for (int y = 0; y < h; y++) memcpy(&sample_now[(size_t)y * w * 4], (const uint8_t *)m.pData + (size_t)m.RowPitch * y, (size_t)w * 4);
     ctx->Unmap(small_read, 0);
 }
+// ---- 1.0.5: are the made pictures pictures? ----
+// An engine that gives black or broken pictures (a driver problem, kernels made for another card) makes every
+// made picture flash between the originals. Every 20th made picture is looked at in 64x36 points beside its two originals (a tiny
+// draw, read back two checks later, never waited for). Black while the originals are not, or far from both of them three times in a
+// row: the engine is opened again; once more within two minutes: the next model (not saved, the setting stays).
+static ID3D11PixelShader *ps_check;
+static ID3D11Texture2D *check_rt, *check_read[3];
+static ID3D11RenderTargetView *check_rtv;
+static int check_n, check_turn, check_bad;
+static bool check_full[3];
+static volatile LONG made_broken;
+static const char ps_check_src[] =
+    "Texture2D a:register(t0);Texture2D b:register(t1);Texture2D m:register(t2);SamplerState s:register(s0);"
+    "float4 main(float4 p:SV_Position):SV_Target{float2 u=p.xy/float2(64,36);float3 Y=float3(0.299,0.587,0.114);"
+    "return float4(dot(a.SampleLevel(s,u,0).rgb,Y),dot(b.SampleLevel(s,u,0).rgb,Y),dot(m.SampleLevel(s,u,0).rgb,Y),1);}";
+static LONGLONG blend_until; // 1.0.5: made pictures of hard pairs were found to be the two originals laid over each other, until then
+static void made_check(int a, int b, int made, bool hard = false) // inside gl; hard: looked at more often (every 4th)
+{
+    if (++check_n % (hard ? 4 : 20) || !srvTex[a] || !srvTex[b] || !srvTex[made]) return;
+    if (!check_rt)
+    {
+        if (!ps_check) ps_check = make_ps(dev, ps_check_src);
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 64; d.Height = 36; d.MipLevels = d.ArraySize = 1; d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &check_rt)) || FAILED(dev->CreateRenderTargetView(check_rt, nullptr, &check_rtv))) return;
+        d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (auto &r : check_read) if (FAILED(dev->CreateTexture2D(&d, nullptr, &r))) return;
+    }
+    if (!ps_check || !check_rtv || !check_read[2]) return;
+    // the oldest one first: two checks ago, long done
+    int old = (check_turn + 1) % 3;
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (check_full[old] && SUCCEEDED(ctx->Map(check_read[old], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)))
+    {
+        double ya = 0, yb = 0, ym = 0, diff = 0, ab = 0;
+        for (int y = 0; y < 36; y++)
+            for (int x = 0; x < 64; x++)
+            {
+                const uint8_t *p = (const uint8_t *)m.pData + (size_t)m.RowPitch * y + x * 4;
+                ya += p[0]; yb += p[1]; ym += p[2];
+                diff += fabs(p[2] - (p[0] + p[1]) * 0.5);
+                ab += abs((int)p[0] - (int)p[1]);
+            }
+        ctx->Unmap(check_read[old], 0);
+        check_full[old] = false;
+        const double n = 64.0 * 36.0 * 255.0;
+        ya /= n; yb /= n; ym /= n; diff /= n; ab /= n;
+        bool black = (ya + yb) * 0.5 > 0.1 && ym < 0.012, apart = diff > std::max(0.16, 1.5 * ab + 0.06);
+        // the motion not found: the made picture is just the mean of its originals (a good one differs from it: live 0.55-0.6 of the
+        // originals' own difference). For 2 s the hard pairs then show moments nearer the newer original (steady_phase).
+        if (ab > 0.05 && diff < 0.3 * ab) { if (qpc() > blend_until) logf("check: made pictures are blends (apart %.3f of %.3f), hard pairs nearer the newer original", diff, ab); blend_until = qpc() + ticks_of(2000); }
+        check_bad = black || apart ? check_bad + 1 : 0;
+        static int said;
+        if (check_bad || said < 3 || (said < 200 && check_n % 600 == 0)) { said++; logf("check: made %.3f between %.3f and %.3f, apart %.3f (originals %.3f)%s", ym, ya, yb, diff, ab, black ? " BLACK" : apart ? " BROKEN" : ""); }
+        if (check_bad >= 3) { check_bad = 0; InterlockedExchange(&made_broken, 1); SetEvent(setup_wake); }
+    }
+    D3D11_VIEWPORT vp = {0, 0, 64, 36, 0, 1};
+    ID3D11ShaderResourceView *s[3] = {srvTex[a], srvTex[b], srvTex[made]}, *none[3] = {};
+    ID3D11RenderTargetView *nort = nullptr;
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vs_full, nullptr, 0);
+    ctx->PSSetShader(ps_check, nullptr, 0);
+    ctx->PSSetShaderResources(0, 3, s);
+    ctx->PSSetSamplers(0, 1, &linear);
+    ctx->RSSetState(nullptr);
+    ctx->RSSetViewports(1, &vp);
+    ctx->OMSetRenderTargets(1, &check_rtv, nullptr);
+    ctx->Draw(3, 0);
+    ctx->OMSetRenderTargets(1, &nort, nullptr);
+    ctx->PSSetShaderResources(0, 3, none);
+    ctx->CopyResource(check_read[check_turn], check_rt);
+    check_full[check_turn] = true;
+    check_turn = (check_turn + 1) % 3;
+}
+static void made_check_reset()
+{
+    check_bad = 0;
+    for (auto &f : check_full) f = false;
+}
 static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival);
 void video_on_texture(ID3D11Texture2D *src, const D3D11_BOX &box, const VideoFormat &f, LONGLONG arrival)
 {
@@ -1079,13 +1371,31 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         // into the input texture first (the samples are read from it); the conversion below takes it as if it had been uploaded
         AcquireSRWLockExclusive(&gl.l);
         LONGLONG c0 = qpc();
-        ctx->CopySubresourceRegion(packed, 0, 0, 0, 0, gsrc, 0, gbox);
+        if (f.white > 0) // 1.0.4: an HDR desktop, taken as scRGB: brought back to SDR first (hdrcap.cpp)
+        {
+            static HdrToSdr hdr;
+            ID3D11Texture2D *sdr = hdr.convert(ctx, gsrc, *gbox, f.white);
+            if (!sdr) { ReleaseSRWLockExclusive(&gl.l); return; } // not converted: this picture is left out rather than an old one counted as new
+            D3D11_BOX all = {0, 0, 0, gbox->right - gbox->left, gbox->bottom - gbox->top, 1};
+            ctx->CopySubresourceRegion(packed, 0, 0, 0, 0, sdr, 0, &all);
+        }
+        else ctx->CopySubresourceRegion(packed, 0, 0, 0, 0, gsrc, 0, gbox);
         gpu_samples();
+        static int hdr_log = GetEnvironmentVariableW(L"PKAPP_HDRLOG", nullptr, 0) ? 1 : 0; // tests: the brightness that comes in
+        static int hdr_n;
+        if (hdr_log && (++hdr_n % 60 == 0 || hdr_n <= 3) && sample_now.size() >= 16)
+        {
+            double s = 0;
+            size_t n = 0;
+            for (size_t i = 0; i + 3 < sample_now.size(); i += 4, n++) s += (sample_now[i] + sample_now[i + 1] + sample_now[i + 2]) / 3.0;
+            logf("hdr: input mean %.1f (scRGB %d, SDR white %.2f)", s / std::max<size_t>(1, n), f.white > 0, f.white);
+        }
         num.copy.add(ms_of(qpc() - c0));
         ReleaseSRWLockExclusive(&gl.l);
     }
     else take_samples(data, f);
-    if (same_picture()) { early_end(EARLY_NOTHING); stream.buffer = -1; return; } // the game has not drawn a new picture
+    static const bool keep_repeats = GetEnvironmentVariableW(L"PKAPP_KEEP_REPEATS", nullptr, 0) != 0; // tests: every picture the card sends counts (a 30 fps game on 60 Hz as 60)
+    if (!keep_repeats && same_picture()) { early_end(EARLY_NOTHING); stream.buffer = -1; return; } // the game has not drawn a new picture
     std::swap(sample_now, sample_last);
     num.sources = num.sources + 1;
     double gap = 0; // since the picture before
@@ -1169,9 +1479,18 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         logf("check rows different %d first %d (early rows %d)", bad, first, stream.rows);
     }
     static bool aside_cut; // cut_next only because a picture was shown aside: the scene is the same
-    nr_apply(slot, cur < 0 || (cut_next && !aside_cut) || (tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut));
+    // 1.0.5: with DLSS 5 in the default order the engines read the original as converted, so it counts as converted before DLSS 5
+    // works on it (its network of the picture before included); what is shown waits for fence_shown (post()).
+    const bool before = tune.nr_order == 1;
+    const bool raw_first = fence && !aside && !before && nr_wanted() && have_nr;
+    if (raw_first) { ctx4->Signal(fence, fence_of[slot] = ++fence_next); ctx->Flush(); }
+    nr_apply(slot, cur < 0 || (cut_next && !aside_cut) || (tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut), before);
     ctx->End(aside ? spare_query : query[slot]);
-    if (fence && !aside) ctx4->Signal(fence, fence_of[slot] = ++fence_next);
+    if (fence && !aside)
+    {
+        ctx4->Signal(fence, fence_shown[slot] = ++fence_next);
+        if (!raw_first) fence_of[slot] = fence_shown[slot];
+    }
     ctx->Flush();
     if (aside)
     {
@@ -1195,7 +1514,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         cut = d > level || d > 2.2 * std::max(usual, 8.0);
         usual = 0.9 * usual + 0.1 * std::min(d, 2 * usual + 1);
     }
-    if (cut) num.cuts = num.cuts + 1;
+    if (cut) { num.cuts = num.cuts + 1; static int every = GetEnvironmentVariableW(L"PKAPP_GTLOG", nullptr, 0) ? 1 : 0; if (every) logf("cut"); }
     if (cut_next) { cut = 1; cut_next = aside_cut = false; }
     prev = cur;
     cur = slot;
@@ -1231,10 +1550,15 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     int m = 2;
     fill_mult(m, info);
     if (m > 2 && !engine_multi) m = 2;
+    m = mult_cap(m, info->family);
+    mult_now = m;
     static int probe;
     if (num.too_slow && engine_family() != FAMILY_EXTRA) { if (++probe % 120) gen = false; }   // the originals at their own rate; a try every two seconds
     bool late = !gen || engine_family() == FAMILY_EXTRA; // the original goes straight to the screen: nothing may be in its way
     job = {prev, cur, next_out, next_set, m, prev >= 0 ? ids[prev] : 0, ids[cur], arrival, gen, late, fresh, gap > 3 * src_ms ? 0.0 /* something moved after a rest (a menu): no guess */ : gap > 0 ? std::min(1.5, src_ms / gap) : 1.0, gap > 0 && gap_before > 0 ? std::min(3.0, std::max(0.33, gap / gap_before)) : 1.0, false, 0};
+    job.diff = prev >= 0 ? sample_difference(sample_of[cur], sample_of[prev]) : 0;
+    job.local = prev >= 0 && alt_ok ? local_difference(sample_of[cur], sample_of[prev]) : 0;
+    job.hard = prev >= 0 && hard_pair(job.diff); // 1.0.5: see steady_phase()
     gap_before = gap;
     next_out ^= 1;
     next_set ^= 1;
@@ -1273,7 +1597,8 @@ void video_engine_restart()
 }
 
 // ---- worker ----
-static bool compose(int target, int made, int older, int original)
+// later: not waited for here; the mark to wait for (DLSS 5 follows on the same queue and waits once for both, nr_finish)
+static bool compose(int target, int made, int older, int original, UINT64 *later = nullptr)
 {
     bool hud = tune.hud && hud_sources >= 31, text = tune.text && text_pairs >= 1;
     bool fix = repair_on() && extra_both_ready();
@@ -1299,47 +1624,274 @@ static bool compose(int target, int made, int older, int original)
     ID3D11RenderTargetView *nort = nullptr;
     ctx->OMSetRenderTargets(1, &nort, nullptr);
     ctx->PSSetShaderResources(2, 10, none);
-    ctx->End(hud_query);
-    ctx->Flush();
+    UINT64 mark = gpu_mark();
     ReleaseSRWLockExclusive(&gl.l);
-    return wait_query(hud_query);
+    if (later && mark) { *later = mark; return true; }
+    LONGLONG w0 = qpc();
+    bool done = gpu_wait(mark);
+    debug_wait(0, ms_of(qpc() - w0));
+    return done;
 }
 static bool copy_texture(int target, int from)
 {
     AcquireSRWLockExclusive(&gl.l);
     ctx->CopyResource(tex[target], tex[from]);
-    ctx->End(hud_query);
-    ctx->Flush();
+    UINT64 mark = gpu_mark();
     ReleaseSRWLockExclusive(&gl.l);
-    return wait_query(hud_query);
+    return gpu_wait(mark);
 }
 static void lead(double made)
 {
     lead_ms = 0.9 * lead_ms + 0.1 * (made + tune.margin_x10 / 10.0);
     lead_ms = std::min(std::max(lead_ms, tune.early > 1 ? -6.0 : tune.early ? 0.3 : 1.0), std::max(10.0, 0.8 * src_ms));
 }
+// 3070 test build (12-01): pictures go out without waiting for a refresh only with sync "Off", or with "VRR" while the monitor
+// really follows this program (vrr_state 2; -1: not an NVIDIA card, unknown, as before). "VRR" with the monitor's VRR off or
+// following the desktop (0, 1) only tore the picture and lost 5-8 of 60 pictures a second on a 60 Hz monitor: V-Sync then.
+// 12-02: "auto" is always without waiting, tearing allowed (when the system can). It switched with the variable refresh state of the
+// window (NVIDIA: 2 working, 1 the monitor can but follows the desktop), which changes with focus and windows over it: on the 5080
+// PC 5 switches in 50 s. Each switch turned G-SYNC on or off (a step in brightness: the flicker the user still saw with even
+// spacing), and the "newest at each refresh" half showed 120 pictures on a fixed 160 Hz as 6.25 / 12.5 ms (less smooth).
+// 12-02: "VRR" (1) too: it switched to V-Sync whenever the state read 1 (Windows composing the picture for a while: 6.98-20.19 s in
+// a live test), a second change of the picture's timing on top of G-SYNC stopping.
+static bool free_run() { return num.tearing && (tune.sync == 1 || tune.sync == 2 || tune.sync == 3); }
+// 1.0.5: with variable refresh the monitor follows every picture, and its brightness follows how long each refresh lasts: pictures
+// spaced unevenly (a made one for 20-25% of the interval, the original for the rest) make the whole screen pulse (5080 PC, 4x,
+// 20%: refreshes 6.2-14.7 ms). "auto" with even rhythm keeps every refresh the same. Without the tearing flag (an old system)
+// "auto" shows the newest picture at each refresh of the monitor's own rate.
+static bool newest_only() { return tune.sync == 3 && !free_run(); }
+// 1.0.5 (12-02 night sweep): DLSS FG, AMD FG and FSR 3 make only the middle moment (0.5). "Latency first" showed it just before the
+// original (20% of the interval) as if it were a later moment: the motion went forward and back every pair (replay of a PS5 recording,
+// 2x: 1788 of 1800 steps off by over 4 ms, p95 18 ms; VFG, which makes any moment: 19). These show every picture evenly.
+static bool middle_only() { const int f = engine_family(); return f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3; }
+static bool even_mode() { return tune.pace == 1 || middle_only(); }
+static volatile bool multi2_off; // 12-03: no memory for the 2x pictures of a long pair
+static bool multi2_family(int f) { return f == FAMILY_VFG || f == FAMILY_RIFE; }
+static bool multi2_wanted() { static const bool off = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_TWO", e, 4) && e[0] == L'0'; }(); return !off && !multi2_off && multi2_family(engine_family()); } // PKAPP_TWO=0: tests
+// 1.0.4 (12-02 evening): game time. A game below 30 fps reaches the card 33 and 50 ms apart (2 and 3 scans of 60 Hz). Spread over
+// the average interval, the pictures of a 50 ms pair showed 37 ms of the game in 50 ms and the next pairs caught up: the motion
+// jumped by up to 4.5 ms (judder, measured against the game's moments) and felt laggy. Here every pair is shown over its own time:
+// the made picture i of a pair at (arrival of the original before + i / m of the pair's time) + D, the same D for all, so each
+// picture appears exactly as long after the game's moment as every other. D is what the latest pair needed (its first made picture
+// ready), and comes down only slowly (0.25 ms a pair) so the motion never speeds up visibly. PKAPP_CT=0: as before (tests).
+static LONGLONG ct_prev;  // arrival of the original before (the start of the pair), on the card's clock below
+// 1.0.4: the card's clock. Live, the arrival of a picture moves by 1-2 ms around the card's own 60 Hz (driver and USB/PCIe timing);
+// placed by it, those moves went straight into the refreshes (PresentMon: 7.5-9.2 ms 91% -> 77%). The card sends a picture every
+// scan, so its arrivals sit on an even grid: a slow loop follows that grid (its start and its period) and a picture counts at the
+// nearest grid point. Far off (more than 0.4 scan: the card restarted, the format changed): the grid starts again from it.
+static LONGLONG on_card_clock(LONGLONG t)
+{
+    static double origin = 0, period = 0;
+    const double nominal = (double)qpc_freq / (fmt.fps > 10 ? fmt.fps : 60.0);
+    if (period <= 0 || std::fabs(period - nominal) > 0.01 * nominal) { period = nominal; origin = (double)t; return t; }
+    const double n = std::floor(((double)t - origin) / period + 0.5), grid = origin + n * period, err = (double)t - grid;
+    if (n < 0 || std::fabs(err) > 0.4 * period || n > 1e7) { origin = (double)t; return t; }
+    origin += 0.05 * err;                        // the phase follows slowly
+    if (n > 0) period += 0.002 * err / std::min(n, 50.0); // and the period (59.94 vs 60 Hz)
+    return (LONGLONG)(grid + 0.05 * err);
+}
+static LONGLONG ct_cur;   // this pair's original on the card's clock
+static volatile double ct_step_ms; // the pictures' step on game time (the presenter keeps it while the game is late), 0: not on game time
+static volatile LONGLONG ct_expect; // when the next pair's first picture is due if the game is on time
+static double ct_d = 0;   // ms from the game's moment to the screen
+// 1.0.5 (12-02 night): D was set by the first made picture alone. The later ones of a pair (made one by one, each after a flip gap)
+// came too late at the low D and were left out: live 120 -> 90 fps with the originals at a steady 30, and D never rose for it.
+// How late the latest picture of the last pairs came is added to what a pair needs.
+static double ct_extra = 0, ct_late = 0; static bool ct_lone = false; static bool ct_lost = false; // this pair left pictures out
+static int ct_mode() { static int v = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_CT", e, 4) ? e[0] - L'0' : 2; }(); return v; } // tests: 0 off, 1 game time, 2 + count
+static bool game_time_on(const Job &j)
+{
+    if (!ct_mode() || !even_mode() || !ct_prev || j.m < 2) return false;
+    ct_cur = on_card_clock(j.arrival);
+    if (ct_cur <= ct_prev) return false;
+    const double pair = ms_of(ct_cur - ct_prev);
+    // 12-03 (3070, Switch): a game between 30 and 60 (35 fps: pairs of one and two scans mixed) was taken for a 60 fps game, the
+    // pairs of one scan fell out of game time and back in, D started over every few pairs (replay 35 fps, 2x: 11.6 fps shown, 3100
+    // dropped, latency 100 ms). Game time is made for a steady rate (30, 25-29, 60); with one-scan pairs among longer ones it stays
+    // off (the old timing, as before 1.0.4) until they are gone again.
+    const double scan = 1000.0 / (fmt.fps > 10 ? fmt.fps : 60.0);
+    static double short_share = 0;
+    static bool mixed = false;
+    short_share = 0.95 * short_share + 0.05 * (pair < 1.5 * scan ? 1.0 : 0.0);
+    const bool slow = src_ms > 1.3 * scan; // the game is not at the card's own rate
+    if (!mixed && slow && short_share > 0.1) { mixed = true; logf("gametime: off (pairs of %.0f fps among slower ones)", fmt.fps); }
+    else if (mixed && (!slow || short_share < 0.03)) { mixed = false; logf("gametime: on again"); }
+    if (mixed) return false;
+    return pair >= 0.6 * src_ms && pair <= 2.6 * src_ms;
+}
+// 1.0.4: shown over its own time, a 50 ms pair of 4x had its 4 pictures 12.5 ms apart and a 33 ms pair 8.3 ms: with G-SYNC the
+// refreshes changed length from pair to pair. The capture card brings the game every 16.7 ms (60 Hz), so pairs are 2, 3 or 4 scans
+// long: with 4x the pictures are kept a half scan apart (8.3 ms) and a pair gets as many as fit (33 ms: 4, 50 ms: 6, made 3 and 5).
+// The screen then changes every 8.3 ms whatever the game does, and every picture still shows its own moment of the game.
+// Live (PS5 GTA 6 at "30"), a single pair of 3 scans now and then raised D to 43 ms for the 2 s it took to come down (latency 27 -> 34 ms
+// for one missed game frame). Shown on the old timing instead, such a pair made the motion jump by up to 14 ms (replay at 29 fps:
+// 8 jumps over 4 ms in 2 s): the "laggy" feel when the game drops a little. So it stays on game time, and D comes back fast
+// (1 ms a pair: 0.5 s after one missed frame, the motion 3% faster meanwhile) unless the game really runs below 30 (about one pair
+// in seven long: then 0.25 ms a pair, so D does not go up and down).
+static bool ct_below, ct_longer; // the game runs below its usual rate; this pair is longer than the usual one
+static int game_count(const Job &j)
+{
+    if (!game_time_on(j)) { ct_d = 0; ct_step_ms = 0; return 0; }
+    const double fps = fmt.fps > 10 ? fmt.fps : 60.0, scan = 1000.0 / fps;
+    const double base = scan * std::max(1.0, std::floor(src_ms / scan + 0.25)); // the usual pair (2 scans at 25-30 fps)
+    const double pair = ms_of(ct_cur - ct_prev);
+    static double long_share = 0; // of the last pairs, how many were longer than the usual one
+    const bool longer = pair > base + 0.5 * scan;
+    ct_longer = longer;
+    long_share = 0.95 * long_share + 0.05 * (longer ? 1.0 : 0.0);
+    ct_below = long_share > 0.12;
+    if (pair > 3.5 * scan && !ct_below) return 0; // a hitch (4 scans or more) on its own: the old timing, D stays
+    // night sweep: 3x too (replay at 25 fps: a 50 ms pair had its 3 pictures 16.7 ms apart, the 33 ms ones 11.1: refreshes even 19%).
+    // 50 ms is 4.5 steps of 11.1: 5 pictures 10 ms apart.
+    // 12-03: 2x too, where the engine makes a picture at any moment (VFG, RIFE) and the 3x/4x pictures are there (have_multi):
+    // replay at 25-29 fps, a 50 ms pair had one picture in its middle (25 ms steps among 16.7 ones); now two, 16.7 ms apart.
+    // 12-03: only for a game around 30 (pairs of two scans): with the usual pair taken for one scan (35 fps) a 33 ms pair of 2x got 4.
+    const bool two_ok = j.m == 2 && have_multi && engine_multi && multi2_wanted() && base > 1.5 * scan;
+    { static int said; if (j.m == 2 && pair > 45 && said < 4) { said++; logf("gametime: 2x long pair %.1f: multi %d/%d wanted %d off %d family %d src %.1f", pair, (int)have_multi, (int)engine_multi, (int)multi2_wanted(), (int)multi2_off, engine_family(), src_ms); } }
+    if (ct_mode() < 2 || (j.m != 4 && j.m != 3 && !two_ok) || engine_family() == FAMILY_DLSSG || scan > 20) return j.m; // DLSS FG makes only 1/m 2/m...
+    // night sweep: DLSS 5 at full size with 4x (and size 2 with 5 layers) did not keep up: pictures were left out at random
+    // (120 -> 30-118 fps, judder p95 34-48 ms). A guess from the measured times was too careful (60 fps where 118 worked), so this
+    // follows what really happens: pairs that lost pictures (left out by the worker, dropped by the presenter, originals skipped;
+    // not for a missed game frame) bring the count down by one, every pair the same (3 in 33 ms: an even 90 fps); after 10 s
+    // without a loss it tries one more (after a failed try, twice as long).
+    static double bad = 0; static int cap = 99, last_k = 4; static LONGLONG hold = 0, lost_seen = 0, tried_at = 0; static double wait_s = 10;
+    {
+        const LONGLONG t = qpc(), lost_now = (LONGLONG)num.dropped + (LONGLONG)num.skipped;
+        if (lost_now != lost_seen) { lost_seen = lost_now; ct_lost = true; }
+        bad = 0.9 * bad + 0.1 * (ct_lost && !ct_lone ? 1.0 : 0.0);
+        ct_lost = false;
+        // only with DLSS 5 (the passes that overload the card): with V-Sync a few losses in a row brought 4x to 90 fps for 10 s
+        if (bad > 0.3 && nr_wanted() && std::min(last_k, cap) > 2) { static LONGLONG failed_at = 0; const bool retry = tried_at && t - tried_at < ticks_of(10000.0); const bool long_ok = !failed_at || t - failed_at > ticks_of(120000.0); failed_at = t; cap = std::min(last_k, cap) - 1; bad = 0; wait_s = retry ? std::min(80.0, wait_s * 2) : long_ok ? 10 : wait_s; /* a loss soon after a try (or within 2 min of the last one): wait longer */ hold = t + ticks_of(wait_s * 1000.0); logf("gametime: %d pictures a pair (losing pictures)", cap); }
+        else if (cap < 99 && t > hold && bad < 0.02) { cap++; tried_at = t; hold = t + ticks_of(4000.0); logf("gametime: trying %d pictures a pair", cap); if (cap > MSET + 1) cap = 99; }
+    }
+    const double half = base / j.m;
+    int k = (int)std::lround(pair / half);
+    if (k < 2 || k > MSET + 1 || std::fabs(pair - k * half) > (j.m == 3 ? 0.55 : 0.3) * half) k = j.m;
+    if (j.m == 2 && k > 3) k = 3; // 12-03: 2x makes at most two pictures (a 50 ms pair)
+    else
+    {
+        // no more pictures than the card makes in time: each one costs the engine and, with DLSS 5, its pass (replay 25 fps with DLSS 5:
+        // five pictures for a 50 ms pair did not keep up, latency 60-75 ms). Fewer pictures: the pair's steps are a bit longer.
+        const double each = engine_ms + (nr_wanted() ? nr_ms() + 1.0 : 0.0) + 0.8;
+        while (k > j.m && (k - 1) * each > 0.6 * pair) --k;
+    }
+    if (k > cap) k = cap;
+    last_k = k;
+    return k;
+}
+static void game_time(const Job &j, int mk, LONGLONG now, LONGLONG last_due, LONGLONG &first, LONGLONG &step, bool &skip)
+{
+    const double pair = ms_of(ct_cur - ct_prev), part = pair / mk;
+    // night sweep: one late picture (10 ms) raised D by all of it for 8 s (latency 27 -> 35-42 ms). Up by 1.5 ms a pair at most (a
+    // lateness that stays builds up within a few pairs), down by 0.2 ms a pair.
+    if (!ct_lone) ct_extra = std::min(12.0, std::max(ct_extra - 0.2, std::min(ct_late, ct_extra + 1.5)));
+    ct_late = 0;
+    const double need = ms_of(now - ct_prev) - part + 0.4 + ct_extra; // the first made picture is ready now (+ the later ones' margin)
+    // One missed game frame on its own (replay at 29 fps): raising D for it still showed the gap once (the frame came late) and then
+    // kept the latency up for a while. D stays; the pictures of that pair that can no longer be on time are left out, the rest
+    // go out at their moments: the one unavoidable gap, without a catch-up after it.
+    // D goes on from what the original before was really given (it may have been later, after a pair on the old timing); else
+    // a later start was carried from pair to pair for good (replay at 29 fps: 35 ms where 26.5 was meant)
+    const double was = last_due && last_due > ct_prev ? ms_of(last_due - ct_prev) : 0, from = std::max(ct_d, was);
+    static const int lone_mode = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_LONE", e, 4) ? e[0] - L'0' : 0; }(); // tests
+    // night sweep (replay at 25 fps): below 30 a single odd pair (an original skipped: 83 ms; a made picture 13 ms late) raised D
+    // 43 -> 67 ms, and below 30 D comes down 0.25 ms a pair: 6 s of 60 ms latency. Such a jump on its own is treated as above
+    // (the late pictures left out, D stays); a second one within 8 pairs means the game really got slower: D goes up.
+    static int since_jump = 99;
+    since_jump++;
+    // At 30 too (replay at 29 fps, 2x with DLSS 5: one slow pass raised D 22 -> 55 ms, the motion judder p95 18 ms for 2 s).
+    const bool jump = from > 0 && need > from + 6.0 && since_jump > 8;
+    if (from > 0 && need > from + 6.0) since_jump = 0;
+    // night sweep: a game that misses frames often (2 within 8 s) keeps D up for a whole missed frame until 8 s after the last
+    // miss. Each miss had shown a 25-37 ms stop and a jump (the "laggy" feel where the game drops): PS5 recording, 13 misses in 15 s:
+    // gaps over twice the step 12 -> 2, latency there 26.6 -> 44 ms (where the game does not miss: 26.5 as before).
+    // PKAPP_MISS = seconds (0: off). 1.0.4 (12-03): 8 -> 4 s. Replays, VFG 2x / 4x: real PS5 timings (misses now and then) 36.2 -> 29.2 /
+    // 47.2 -> 40.0 ms, a 28 fps game 33.7 -> 33.4 / 46.5 -> 44.6 ms with as few stops. 2 s and off broke 4x of the 28 fps game
+    // (115-117 skipped, p95 22-28 ms).
+    static const double miss_win = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_MISS", e, 16) ? _wtof(e) : 4.0; }();
+    static LONGLONG last_miss = 0, miss_before = 0;
+    if (miss_win > 0 && ct_longer) { miss_before = last_miss; last_miss = now; }
+    // (not below 30: there every other pair is long, D is set for it already, and with this it only went up: 25 fps with DLSS 5 47 -> 68 ms)
+    const bool often = miss_win > 0 && !ct_below && miss_before && last_miss - miss_before < ticks_of(miss_win * 1000.0) && now - last_miss < ticks_of(miss_win * 1000.0);
+    const bool lone = lone_mode == 0 && !(often && ct_longer) && ((ct_longer && !ct_below) || jump) && from > 0 && need > from + 2.0;
+    ct_lone = lone;
+    { static int on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) ? 1 : 0; static LONGLONG said; static int every = GetEnvironmentVariableW(L"PKAPP_GTLOG", nullptr, 0) ? 1 : 0; if (on && (every || ms_of(now - said) > 2000)) { said = now; logf("gametime: pair %.1f mk %d need %.1f D %.1f extra %.1f below %d lone %d made %.1f", pair, mk, need, ct_d, ct_extra, (int)ct_below, (int)lone, ms_of(now - j.arrival)); } }
+    ct_d = lone ? from : need > from ? need : std::max(need, from - (often ? 0.05 : ct_below ? 0.25 : lone_mode == 3 ? 2.0 : lone_mode == 4 ? 0.5 : 1.0));
+    first = ct_prev + ticks_of(part + ct_d);
+    step = ticks_of(part);
+    // A change of D is spread over the pair's pictures (live: D 1 ms lower at once made the first picture of every pair 7.3 ms after
+    // the original, refreshes 7.3 / 8.3 ms with G-SYNC): from the original before to this one in equal steps
+    if (!lone && was > 0)
+    {
+        const LONGLONG end = ct_cur + ticks_of(ct_d), each = (end - last_due) / mk;
+        if (each > ticks_of(0.7 * part) && each < ticks_of(1.5 * part)) { step = each; first = last_due + each; }
+    }
+    if (!lone) first = std::max(first, now); // lone: the late ones are left out (worker)
+    ct_step_ms = ms_of(step);
+    skip = false;
+} // frame rhythm "even" (its own setting, with any display sync)
+static LONG share_now() { return even_mode() ? 50 : tune.share; } // % of an interval a made picture stays
+// 1.0.5: in even mode the pictures of one original follow the last original by exactly one step, one timeline over the originals
+// (each original's own arrival + lead carried its arrival jitter into the spacing: refreshes 6.8-11.2 ms where 8.3 was meant).
+// A game that misses its 30 fps arrives 2 and 3 scans apart (25 fps: 33 and 50 ms); placed by its arrival, the original then stayed
+// up to 32 ms (replay 25 fps 4x: presents p95 31.8 ms). On the timeline an original that comes early waits for its place, up to one
+// scan of the card (16.7 ms, the most a 2/3 cadence is off), so the steps stay even. Not ready by its place, or the source paused
+// (more than half a step later than the place): the timeline starts again from this original. Far behind what is wanted: caught up
+// half a step at a time.
+static LONGLONG on_timeline(LONGLONG at, LONGLONG step, LONGLONG now, LONGLONG last)
+{
+    if (!even_mode() || !last || step <= 0) return at;
+    LONGLONG next = last + step;
+    if (next < now || at - next > step / 2) return at;
+    if (next - at > ticks_of(17.0)) return std::max(at, next - step / 2);
+    // earlier than its place: it waits, but the timeline moves 0.5 ms closer each time, so the wait shrinks back to what the late
+    // ones need (a late one moves it out again at once): the latency stays near the latest arrivals, not at the 16.7 ms limit
+    static double pull = [] { wchar_t v[16]; return GetEnvironmentVariableW(L"PKAPP_PULL", v, 16) ? _wtof(v) : 0.5; }(); // tests
+    return std::max(at, next - std::min(next - at, ticks_of(pull)));
+}
+static bool no_line() { return free_run() || newest_only(); } // pictures do not wait in line: each one at least a refresh apart
 // How long a made picture stays before the original follows. With variable refresh or sync off, 20% is enough in 30 fps games
 // as long as that is at least one refresh.
 static double share_ms()
 {
-    double base = src_ms * 0.01 * tune.share, hz_ms = num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0;
+    double base = src_ms * 0.01 * share_now(), hz_ms = num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0;
     // V-Sync: the two pictures wait in line, the original takes the refresh right after the made one
-    if ((!tune.sync || !num.tearing) && hz_ms > 0 && src_ms > 2.2 * hz_ms) return tune.queue > 1 ? 0.2 : 1.1 * hz_ms; // a queue of one: each waits for its own refresh
+    // (not in even mode: 12-02 live sweep, 2x with V-Sync showed the made picture one refresh and the original 27 ms, in every rhythm)
+    if (!even_mode() && !no_line() && hz_ms > 0 && src_ms > 2.2 * hz_ms) return tune.queue > 1 ? 0.2 : 1.1 * hz_ms; // a queue of one: each waits for its own refresh
     // the monitor follows the pictures: two pictures closer than a refresh would leave part of the first one on the screen
     if (num.vrr == 2 && hz_ms > 0 && base < hz_ms + 0.1 && src_ms > 1.9 * hz_ms) return std::min(hz_ms + 0.1, src_ms * 0.5);
-    if (tune.share <= 25 && src_ms > 25 && tune.sync && num.tearing && num.hz_mhz > 0)
+    if (share_now() <= 25 && src_ms > 25 && no_line() && num.hz_mhz > 0)
     {
         double refresh = 1000000.0 / num.hz_mhz, low = std::max(src_ms * 0.19, refresh + 0.1);
         if (low < base) base = low;
     }
     // without V-Sync a picture shown for less than a refresh may never be seen (composed) or only in part (variable refresh)
-    if (tune.sync && num.tearing && hz_ms > 0 && src_ms > 1.9 * hz_ms && base < hz_ms + 0.1) base = std::min(hz_ms + 0.1, src_ms * 0.5);
+    if (no_line() && hz_ms > 0 && src_ms > 1.9 * hz_ms && base < hz_ms + 0.1) base = std::min(hz_ms + 0.1, src_ms * 0.5);
     return base;
 }
 // Where between the two originals a made picture lies. Shown at even spacing that is i / m; but the pictures are shown closer
 // together than that (the generated frame time), so a made picture shown `before` ms ahead of the original shows the moment
 // `before` ms ahead of it. The motion then keeps one speed (with variable refresh every picture is shown at its own time).
 // FSR 3, AMD FG and DLSS FG only make the middle.
+// 1.0.5: a pair whose pictures differ much more than usual (a fast pan of a map, a quick camera turn): the motion is often not found
+// there, and a made picture becomes both originals laid over each other. In the middle (0.5) that double picture is at its strongest,
+// and with even spacing such pictures stay on screen 75% of the time (GTA 6 map, phone video of the 4x test build). For these pairs
+// the made pictures of RIFE / VFG show moments closer to the newer original (0.25 0.5 0.75 -> 0.63 0.75 0.88): the timing stays even,
+// the double picture fades. Only while such blends were really found (made_check, 2 s): a plain fast pan VFG follows well (300 px:
+// 39.7 dB at 0.5), and moved moments there would only make the motion uneven. Hard: a sample difference over 26 (walking with the
+// camera turning: 6-32, 22 typical; a cut: over 40), or 1.5 times the usual. 3x / 4x do not start early on a hard pair.
+static bool hard_pair(double d) { return d > std::max(26.0, 1.5 * std::max(usual_change, 8.0)); }
+static float steady_phase(const Job &j, float p)
+{
+    int f = engine_family();
+    static int off = GetEnvironmentVariableW(L"PKAPP_NO_STEADY", nullptr, 0) ? 1 : 0; // tests: the phases as before
+    static double force = [] { wchar_t v[16]; return GetEnvironmentVariableW(L"PKAPP_FORCE_PHASE", v, 16) ? _wtof(v) : 0.0; }(); // tests
+    if (force > 0) return (float)force;
+    // only hard pairs while blends are found. (12-02: doing it always, "balanced", had fewer pixels outside both originals - 9.4% at
+    // 0.5, 7.7% at 0.75 - but the motion it made uneven showed the double pictures more strongly on the screen: removed)
+    if (off || tune.pace != 1 || !j.hard || qpc() > blend_until || (f != FAMILY_RIFE && f != FAMILY_VFG) || video_tune) return p;
+    return 1.f - (1.f - p) * 0.5f;
+}
 static float phase_before(double before, float even)
 {
     int f = engine_family();
@@ -1352,7 +1904,10 @@ static double refresh_ms() { return num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0;
 static double shown_before(double scheduled)
 {
     double hz = refresh_ms();
-    if ((!tune.sync || !num.tearing) && hz > 0) return std::ceil(std::max(scheduled, hz) / hz - 0.05) * hz;
+    // 1.0.5: only when the pictures wait in line (V-Sync). With "auto" at the monitor's own rate a picture is not held for whole
+    // refreshes: it is shown from the next refresh on, as scheduled (rounded up it made VFG / RIFE show the moment 0.25 in the middle
+    // of 2x: GTA 6 replay 16.7 dB)
+    if (!no_line() && hz > 0) return std::ceil(std::max(scheduled, hz) / hz - 0.05) * hz;
     return scheduled;
 }
 // The least time after the last original before the next picture: a fifth of the interval, and never less than a refresh
@@ -1360,7 +1915,7 @@ static double shown_before(double scheduled)
 static double gap_after_original()
 {
     double hz = refresh_ms(), g = src_ms * 0.2;
-    return tune.sync && num.tearing && hz > 0 ? std::max(g, std::min(hz + 0.1, src_ms * 0.5)) : g;
+    return no_line() && hz > 0 ? std::max(g, std::min(hz + 0.1, src_ms * 0.5)) : g;
 }
 // A model that cannot keep up only costs frame rate: after 30 late pictures (and no smaller RIFE motion size left) the originals are
 // shown alone until a try is fast enough.
@@ -1371,17 +1926,61 @@ static void speed_check(double took)
     double limit = extra ? 0.55 * src_ms : 1.1 * src_ms;
     if (took > limit) slow_count = slow_count + 1;
     else slow_count = 0;
+    // 12-03: made pictures that take most of the interval: a graphics card left at a low clock is woken (gpuwake.cpp)
+    static int slowish;
+    if (!extra && took > 0.7 * src_ms) { if (++slowish >= 8) { slowish = 0; gpu_wake("made pictures slow"); } }
+    else slowish = 0;
     if (extra && extra_lines > 200 && slow_count >= 20) // a smaller search first
     {
         extra_lines = extra_lines == 360 ? 270 : 180;
         slow_count = 0;
         logf("extra: motion at %d lines", extra_lines);
     }
-    if (num.too_slow ? took < (extra ? 0.5 : 0.95) * src_ms : slow_count >= (smaller ? 900 : 30))
+    // 12-03 (3070, 60 fps, VFG + DLSS 5 at its smallest size): a try made while only originals were shown found an idle card
+    // (15 ms) and every made picture then also had DLSS 5 (12 ms): fast / too slow every 2-5 s, 50-58 fps shown of 60, hundreds
+    // skipped. A try now counts the DLSS 5 its made picture will also need.
+    const double again = took + (num.too_slow && !extra && nr_wanted() ? nr_ms() : 0.0);
+    const int fewest = (engine_family() == FAMILY_VFG || engine_family() == FAMILY_RIFE) ? 2 : 3;
+    static const bool no_slow = GetEnvironmentVariableW(L"PKAPP_NO_SLOW", nullptr, 0) != 0; // tests
+    if (!num.too_slow && !extra && slow_count >= (smaller ? 900 : 30) && mult_now > fewest && !no_slow) // see slow_cap
+    {
+        slow_cap = mult_now - 1;
+        slow_rate = 1000.0 / src_ms;
+        slow_count = 0;
+        logf("video: %d pictures per original at most (made pictures too slow: %.1f ms for %.1f)", (int)slow_cap, took, src_ms);
+        return;
+    }
+    // 1.0.4 (12-03, 5080, 4K 60 fps VFG 4x): three made pictures took 15.6 ms of 16.7, under the limit above, but with copying and
+    // showing them a pair needed 18.1 ms: every third original came while the engine was still busy (skipped 500, dropped 1488 in
+    // 35 s, 148 fps shown). Originals that come while the engine is busy are counted over two seconds:
+    // a card that cannot keep up with this multiplier (more than one in five, two windows in a row: a hard moment alone lowered 3x), one picture fewer per original (3x there: 178 fps, nothing dropped).
+    {
+        static ULONGLONG at;
+        static LONG64 src0, skip0;
+        const ULONGLONG t = GetTickCount64();
+        if (!at || t - at > 4000) { at = t; src0 = num.sources; skip0 = num.skipped; }
+        else if (t - at >= 2000)
+        {
+            const LONG64 s = num.sources - src0, k = num.skipped - skip0;
+            at = t; src0 = num.sources; skip0 = num.skipped;
+            static int windows;
+            windows = k * 5 > s ? windows + 1 : 0;
+            if (!num.too_slow && !extra && mult_now > fewest && s >= 20 && windows >= 2 && !no_slow)
+            {
+                windows = 0;
+                slow_cap = mult_now - 1;
+                slow_rate = 1000.0 / src_ms;
+                slow_count = 0;
+                logf("video: %d pictures per original at most (%lld of %lld originals came while the engine was busy)", (int)slow_cap, (long long)k, (long long)s);
+                return;
+            }
+        }
+    }
+    if (num.too_slow ? again < (extra ? 0.5 : 0.95) * src_ms : slow_count >= (smaller ? 900 : 30))
     {
         InterlockedExchange(&num.too_slow, !num.too_slow);
         slow_count = 0;
-        logf("engine: %s (%.1f ms for %.1f)", num.too_slow ? "too slow, originals only" : "fast enough again", took, src_ms);
+        logf("engine: %s (%.1f ms for %.1f)", num.too_slow ? "too slow, originals only" : "fast enough again", num.too_slow ? took : again, src_ms);
     }
 }
 static void flow_check(double took)
@@ -1408,13 +2007,91 @@ static void flow_check(double took)
     if (flow_ms > 0.85 * src_ms && held > (flow_ms > 1.4 * src_ms ? 5000u : 10000u) && flow_level < (large ? 3 : 2)) { set(flow_level + 1); ini_set(key, flow_level); }
     else if (flow_level > flow_base(engine_model) && !flow_raised && held > 15000 && 3.2 * flow_ms < 0.6 * src_ms) { flow_raised = true; set(flow_level - 1); ini_set(key, flow_level); }
 }
+// 1.1.0 (12-04): VFG beside DLSS FG costs a second engine on every fast pair. RTX 3070 (1080p, 6th replay sweep): at 30 fps fine
+// (latency +0.6-4 ms), but at 45 fps 3x/4x the pairs did not fit (skipped 39-233, dropped 65-424 where DLSS FG alone had 0 / 6),
+// 60 fps 2x latency 8.5 -> 14 ms and 30 fps 2x with DLSS 5 24.6 -> 32.8 ms. The time of DLSS FG for one picture, per million
+// pixels, tells the card: RTX 5080 at 4K 0.30-0.42 ms (2.4-3.5 ms a picture, as timed here), RTX 3070 at 1080p 1.55 ms (VFG and DLSS FG take about the same time per picture
+// on both, so the time alone does not). A slow card (over 0.9 ms) with a game over 40 fps or DLSS 5 on: DLSS FG alone
+// (fast scenes smear again there, about 11% of the made pictures on the 3070). Back on below 0.7 ms / 37 fps / DLSS 5 off.
+// PKAPP_ALT_SLOW (tests): 0 never off, 1 the card counts as slow.
+static double dlssg_ms; // DLSS FG, one picture, smoothed (0 until it has warmed up)
+static int dlssg_n;
+// The first pictures after DLSS FG starts take much longer (RTX 5080 at 4K: 12.7 ms, then 2-4 ms), so the first 60 are not counted.
+static void dlssg_took(double ms)
+{
+    if (!(ms > 0 && ms < 100) || ++dlssg_n <= 60) return;
+    dlssg_ms = dlssg_ms > 0 ? 0.95 * dlssg_ms + 0.05 * (std::min)(ms, 3 * dlssg_ms) : ms;
+}
+static bool alt_too_heavy()
+{
+    static const int mode = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_ALT_SLOW", v, 4) ? v[0] - L'0' : -1; }();
+    static bool slow, heavy;
+    const double per_mp = W > 0 && H > 0 ? dlssg_ms / ((double)W * H / 1e6) : 0;
+    if (mode == 0) return false;
+    if (mode == 1) slow = true;
+    else if (dlssg_n < 90) slow = false;
+    else if (per_mp > 0.9) slow = true;
+    else if (per_mp < 0.7) slow = false;
+    const double fps = src_ms > 0 ? 1000.0 / src_ms : 0;
+    const bool load = nr_wanted() || fps > (heavy ? 37.0 : 40.0);
+    const bool now = slow && load;
+    if (now != heavy)
+        logf("alt: VFG beside DLSS FG %s (DLSS FG %.2f ms a picture at %dx%d = %.2f ms per million pixels, game %.0f fps, DLSS 5 %s)",
+             now ? "off: the card is too slow for both here" : "on again", dlssg_ms, W, H, per_mp, fps, nr_wanted() ? "on" : "off");
+    heavy = now;
+    return heavy;
+}
+// 1.1.0 (12-04): VFG rests for a second (DLSS FG alone) at the start and when the pairs got stuck behind each other. RTX 5080, 4K
+// replay at 60 fps, DLSS FG 2x (1.0.4 too, one run in two): when the engine was still busy as the next original came in, its
+// early start (the made picture begun before the last lines are in) was missed, the pair then took 15 ms instead of 6.5 and the
+// next early start was missed again: 0% early, 55 originals a second skipped, latency 13.6 -> 24.5 ms, until the end. With DLSS FG
+// alone for the first pictures (they are slow anyway, see dlssg_took) the early start took hold every time and kept it.
+static bool alt_paused()
+{
+    static LONGLONG at, until; static LONG64 skip0; static int said;
+    const LONGLONG now = qpc();
+    if (dlssg_n <= 60 || now < until) return true;
+    if (!at || ms_of(now - at) > 1000)
+    {
+        const LONG64 k = num.skipped - skip0;
+        if (at && k >= 6 && early_wanted())
+        {
+            until = now + ticks_of(1000);
+            if (said++ < 20) logf("alt: VFG rests a second (%lld originals skipped in the last second; DLSS FG alone gets its early start back)", (long long)k);
+        }
+        at = now; skip0 = num.skipped;
+    }
+    return false;
+}
+static double stage_sum[3]; static int stage_calls; // engine stages (copy in, model, copy out), PKAPP_STATS
 static float phase_now = 0.5f; // where the last made picture lies (DLSS 5 blends the originals with it)
 static int engine_call(int a, uint64_t ida, int b, uint64_t idb, int out, float t)
 {
     phase_now = t;
     bool fail = false;
     guard_fault(engine_model, fail);
-    return fail ? -1 : engine.generate(a, ida, b, idb, out, t);
+    if (fail) return -1;
+    LONGLONG g0 = qpc();
+    Engine &e = use_alt ? alt : engine;
+    // 1.0.4 (12-03): DLSS FG keeps going while VFG makes the pictures: every picture of every pair (written over by VFG's).
+    // Night tests (GTA6 replay, DLSS FG 3x, fast scene by VFG then a slow one): fed once a pair (only its first picture), the
+    // first DLSS FG pair after it came out melted toward a picture seconds old (8 of 421 made, every run, 3x and 4x); not fed,
+    // none melted but the original stood 3 times in a row there (5 stops); fed every picture: none of either, latency +1.5 ms.
+    // PKAPP_ALT_FEED (tests): 0 not fed, 1 once a pair.
+    static uint64_t fed;
+    static const int feed_mode = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_ALT_FEED", v, 4) ? v[0] - L'0' : 2; }();
+    LONGLONG d0 = qpc(); bool timed = false;
+    if (use_alt && feed_mode == 2) { engine.generate(a, ida, b, idb, out, t); timed = true; } // every picture of the pair
+    else if (use_alt && feed_mode == 1 && fed != idb) { fed = idb; engine.generate(a, ida, b, idb, out, t); timed = true; }
+    else if (!use_alt) fed = idb;
+    if (timed) dlssg_took(ms_of(qpc() - d0));
+    if (!use_alt) d0 = qpc();
+    int r = e.generate(a, ida, b, idb, out, t);
+    if (!use_alt && !r && alt_ok) dlssg_took(ms_of(qpc() - d0));
+    if (!r) num.picture.add(ms_of(qpc() - g0)); // 1.0.4: one picture in the engine, the "latency" shown (as other programs show it)
+    for (int k = 0; k < 3; k++) stage_sum[k] += e.stage_ms(k);
+    stage_calls++;
+    return r;
 }
 static void measure_late(Job &j) // after the original was presented
 {
@@ -1450,16 +2127,21 @@ static LONG early_wait(Job &j)
 // What the next original will probably look like (only its lowest lines are ever used, see early_start).
 static void predict(Job &j)
 {
-    if (!tune.early || nr_wanted() || repair_on() || !pred || bench_on || engine_family() == FAMILY_EXTRA || !extra_prepared() || num.generate.get() > 0.5 * src_ms) { pred_of = 0; return; }
+    if (!tune.early || repair_on() || !pred || bench_on || engine_family() == FAMILY_EXTRA || !extra_prepared() || num.generate.get() > 0.5 * src_ms) { pred_of = 0; return; }
     wait_until(qpc() + ticks_of(0.4)); // the made picture is on its way to the screen
+    if (even_mode()) flip_gap(2.5); // 1.0.4: the motion search below is GPU work too
     // These models continue from the picture they saw last: they get the finished one, or they would start afresh with every picture (and
     // only mix the two originals then).
     if (j.seen && (engine_family() == FAMILY_FSR3 || engine_family() == FAMILY_AMDFG)) engine.generate(j.b, j.seen, j.b, j.idb, OUT0 + (j.out ^ 1), 0.5f);
     AcquireSRWLockExclusive(&gl.l);
     if (extra_size(dev, ctx, W, H, extra_lines))
     {
-        if (fed_of != j.ida || j.fresh) extra_forget();
-        extra_feed(ctx, srvTex[j.b], false);
+        if (nr_wanted() && nr_fed_slot >= 0 && nr_fed_slot != j.b) { pred_of = 0; ReleaseSRWLockExclusive(&gl.l); return; } // DLSS 5 fed a newer original already: feeding this one again would run the motion backwards
+        if (!(nr_wanted() && nr_fed_slot == j.b)) // DLSS 5 already fed this original to the motion search (1.0.4): not twice
+        {
+            if (fed_of != j.ida || j.fresh) extra_forget();
+            extra_feed(ctx, srvTex[j.b], false);
+        }
         fed_of = j.idb;
         if (extra_ready())
         {
@@ -1480,6 +2162,10 @@ static DWORD WINAPI worker_main(void *)
     {
         if (!busy) continue;
         Job j = job;
+        { // 1.0.5 tests (PKAPP_STATS): how many pairs count as hard (steady_phase)
+            static int on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) ? 1 : 0, n, h;
+            if (on && j.gen && ++n) { h += j.hard; if (n == 300) { logf("pairs: %d of 300 hard (usual change %.1f)", h, usual_change); n = h = 0; } }
+        }
         bool ready = (!j.gen || wait_converted(j.a)) && wait_converted(j.b, j.fence);
         double ready_ms = ms_of(qpc() - j.arrival);
         if (!j.early) num.ready.add(ready_ms);
@@ -1495,16 +2181,15 @@ static DWORD WINAPI worker_main(void *)
             measure_late(j);
             for (int i = 1; i < j.m && extra_ready(); i++)
             {
-                int target = j.m > 2 ? MULTI0 + 3 * j.set + i - 1 : OUT0 + j.out;
+                int target = j.m > 2 ? MULTI0 + MSET * j.set + i - 1 : OUT0 + j.out;
                 AcquireSRWLockExclusive(&gl.l);
                 ExtraProtect p = {s_map, t_bits[text_turn].s, t_block.s, tune.hud && hud_sources >= 31, tune.text && text_pairs >= 1, text_dh && H >= 2000 ? 2u : 1u, (unsigned)text_dw / 4, (unsigned)text_dh / 4, (unsigned)text_dw, (unsigned)text_dh};
                 extra_draw(ctx, rtv[target], srvTex[j.a], srvTex[j.b], (float)(j.rate * i / j.m), (float)j.past, p);
-                ctx->End(hud_query);
-                ctx->Flush();
+                UINT64 mark = gpu_mark();
                 ReleaseSRWLockExclusive(&gl.l);
-                if (!wait_query(hud_query)) break;
+                if (!gpu_wait(mark)) break;
                 if (video_hook) video_hook(target, j.a, j.b);
-                if (i == 1) { num.generate.add(ms_of(qpc() - t0)); num.made.add(ms_of(qpc() - j.arrival)); }
+                if (i == 1) { num.picture.add(ms_of(qpc() - t0)); num.generate.add(ms_of(qpc() - t0)); num.made.add(ms_of(qpc() - j.arrival)); }
                 if (i == 1 && bench_on && bench_n < BENCH_MAX) { bench_sample[bench_n] = {(float)ready_ms, (float)ms_of(qpc() - t0), (float)ms_of(qpc() - j.arrival)}; InterlockedIncrement(&bench_n); }
                 post(nr_finish(target, j.b, j.b, 1), 1, t0 + ticks_of(src_ms * i / j.m), j.arrival, j.idb * 2 + 1);
                 made = true;
@@ -1519,67 +2204,161 @@ static DWORD WINAPI worker_main(void *)
         }
         if (ready && j.gen && TryAcquireSRWLockExclusive(&engine_lock.l))
         {
+            if (alt_ok) // DLSS FG: fast motion by VFG (see alt)
+            {
+                static const double local_at = [] { wchar_t v[16] = {}; return GetEnvironmentVariableW(L"PKAPP_ALT_LOCAL", v, 16) ? _wtof(v) : 18.0; }(); // tests
+                if (j.diff > 8.0 || (local_at > 0 && j.local > local_at)) alt_until = qpc() + ticks_of(500);
+                static const bool warm = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_ALT_WARM", v, 4) && v[0] == L'1'; }(); // tests
+                static uint64_t warm_pair;
+                static bool was_want;
+                bool want = qpc() < alt_until;
+                if (warm && was_want && !want) warm_pair = j.ida; // the first pair after VFG: VFG once more (DLSS FG is fed)
+                was_want = want;
+                use_alt = want || (warm && warm_pair == j.ida);
+                if (alt_too_heavy() || alt_paused()) use_alt = false; // 1.1.0: a slow card with a fast game or DLSS 5 (see alt_too_heavy)
+                static const bool stats = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
+                static int n, by; static LONGLONG said;
+                n++; by += use_alt;
+                if (stats && ms_of(qpc() - said) > 2000) { said = qpc(); logf("alt: %d of %d pairs by NVIDIA VFG (fast motion), DLSS FG %.2f ms a picture", by, n, dlssg_ms); n = by = 0; }
+            }
+            else use_alt = false;
             if (num.engine_state == 2)
             {
                 tried = true;
                 LONGLONG t0 = qpc(), first = 0, step = 0;
-                if (j.m > 2)
+                const int gc_two = j.m == 2 ? game_count(j) : 0; // 12-03: 2x, a long pair may get two pictures (the 3x/4x way below)
+                if (j.m > 2 || gc_two > 2)
                 {
-                    int base = MULTI0 + 3 * j.set, n = 0;
+                    int base = MULTI0 + MSET * j.set, n = 0;
+                    const int gc = j.m == 2 ? gc_two : game_count(j), mk = gc ? gc : j.m; // 1.0.4: pictures of this pair (game time: by its length)
+                    const bool gt = gc > 0;
                     bool skip = false;
-                    double each = src_ms / j.m * tune.share / 50.0, hz_ms = num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0;
+                    double each = src_ms / j.m * share_now() / 50.0, hz_ms = num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0;
                     // Two pictures closer than a refresh: with variable refresh part of the first stays on the screen, and when Windows
                     // composes the window (a window, or anything over the full screen) only the newer one is shown at all.
                     // So never closer than a refresh; if the pictures do not fit that way, evenly over the interval.
                     // (with V-Sync the pictures would wait in line anyway, and a full line loses one)
                     // DLSS FG makes its pictures only at 1/m, 2/m...: shown closer together than that, the motion would speed up and
-                    // slow down, so they go out evenly
+                    // slow down (11-30), so they go out evenly
                     if (engine_family() != FAMILY_RIFE && engine_family() != FAMILY_VFG) each = src_ms / j.m;
                     if (hz_ms > 0 && each < hz_ms + 0.1)
                         each = j.m * (hz_ms + 0.1) < src_ms ? hz_ms + 0.1 : src_ms / j.m;
                     // a picture is posted when it is made: spaced closer than they take to make, they bunch up again
                     double per = num.generate.get() / (j.m - 1);
                     if (per > each) each = std::min(per * 1.05, src_ms / j.m);
-                    for (int i = 1; i < j.m; i++)
+                    // 1.0.5: started early (3x, 4x): the first made picture now, from the picture as far as it is here (the rest guessed);
+                    // the others after the last lines, from the whole picture, while the first one is on the screen. All of them before
+                    // the last lines made the first one later than not starting early at all (10 ms of making, 5 ms of lines left).
+                    bool pre1 = false, lost = false;
+                    // 1.0.5 (12-02): made one by one while the first was already on the screen, VFG (CUDA) kept the GPU busy right when
+                    // the next flips were due: PresentMon on the 5080, presents 8.33 ms sd 0.07 but displayed 0.4-2.4 ms after them,
+                    // refreshes 6.8-9.7 ms in a 4-picture cycle (a 30 Hz pulse of G-SYNC brightness, and judder). Fixed by flip_gap()
+                    // before each picture (refreshes 7.5-9.2 ms: 31% -> 91-97%, latency the same 26 ms). All made pictures first and
+                    // then shown was as even, but 8 ms later.
+                    float phase1 = 0;
+                    double making = 0; // ms in the engine
+                    if (j.early)
                     {
-                        if (engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, phase_before(shown_before(each) * (j.m - i), (float)i / (float)j.m))) break;
-                        if (!compose(base + i - 1, OUT0 + j.out, j.a, j.b) && !copy_texture(base + i - 1, OUT0 + j.out)) break;
+                        if (even_mode()) flip_gap(engine_ms + 0.3); // 1.0.5
+                        LONGLONG g0 = qpc();
+                        if (!engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, gt ? steady_phase(j, 1.f / (float)mk) : steady_phase(j, phase_before(shown_before(each) * (j.m - 1), 1.f / (float)j.m))))
+                        {
+                            making += ms_of(qpc() - g0);
+                            phase1 = phase_now;
+                            AcquireSRWLockExclusive(&gl.l);
+                            made_check(j.a, j.b, OUT0 + j.out, j.hard);
+                            ReleaseSRWLockExclusive(&gl.l);
+                            if (even_mode()) flip_gap(1.2);
+                            pre1 = compose(base, OUT0 + j.out, j.a, j.b) || copy_texture(base, OUT0 + j.out);
+                        }
+                        LONG how = early_wait(j); // the last lines: the real arrival, its DLSS 5, the cut check
+                        if (how != EARLY_COMPLETE)
+                        {
+                            // another picture than the one guessed (a cut, the camera somewhere else): nothing made is shown, and that is
+                            // not a failure of the engine (three in a row would open it again). As with 2x below: a cut shows the
+                            // original at once (ready); nothing at all leaves it to the capture side, which shows the picture itself.
+                            lost = true;
+                            tried = false;
+                            ready = how == EARLY_ORIGINAL;
+                        }
+                        j.early = false; // handled here
+                    }
+                    for (int i = 1; i < mk && !lost; i++)
+                    {
+                        if (gt && i > 1 && first && first + step * (i - 1) < qpc() + ticks_of(engine_ms - 3.0)) { ct_late = std::max(ct_late, ms_of(qpc() - first - step * (i - 1)) + engine_ms + 0.5); ct_lost = true; n = i; continue; } // 1.0.4: too late to be seen at its moment
+                        UINT64 owe = 0; // 1.0.5: with DLSS 5 one wait for both
+                        float ph = phase1;
+                        if (!(i == 1 && pre1))
+                        {
+                            if (even_mode()) flip_gap(engine_ms + 0.3); // 1.0.5
+                            LONGLONG g0 = qpc();
+                            if (engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, gt ? steady_phase(j, (float)i / (float)mk) : steady_phase(j, phase_before(shown_before(each) * (j.m - i), (float)i / (float)j.m)))) break;
+                            making += ms_of(qpc() - g0);
+                            ph = phase_now;
+                            if (i == 1) { AcquireSRWLockExclusive(&gl.l); made_check(j.a, j.b, OUT0 + j.out, j.hard); ReleaseSRWLockExclusive(&gl.l); } // 1.0.5
+                            if (even_mode()) flip_gap(1.2); // 1.0.4: the copy / HUD pass after it is GPU work too (live: present to screen p95 1.15 -> 2.05 ms without)
+                            if (!compose(base + i - 1, OUT0 + j.out, j.a, j.b, nr_will(j.a, j.b) ? &owe : nullptr) && !copy_texture(base + i - 1, OUT0 + j.out)) break;
+                        }
                         n = i;
-                        int show = nr_finish(base + i - 1, j.a, j.b, phase_now);
+                        int show = nr_finish(base + i - 1, j.a, j.b, ph, owe);
                         LONGLONG now = qpc();
                         if (i == 1)
                         {
                             lead(ms_of(now - j.arrival));
+                            num.made.add(ms_of(now - j.arrival));
                             LONGLONG want = j.arrival + ticks_of(lead_ms);
                             first = std::max(want, now);
                             if (last_due && first < last_due + ticks_of(gap_after_original())) first = last_due + ticks_of(gap_after_original());
                             step = ticks_of(each);
+                            first = on_timeline(first, step, now, last_due); // 1.0.5
                             num.share.add(each); // how long each made picture stays (shown in the overlay)
                             skip = first - want > ticks_of(src_ms * 0.5);
+                            if (gt) game_time(j, mk, now, last_due, first, step, skip);
                         }
-                        if (!skip) post(show, 1, first + step * (i - 1), j.arrival, j.idb * 2 - 1);
+                        if (gt && i > 1) ct_late = std::max(ct_late, ms_of(now - first - step * (i - 1)) + 0.5); // 1.0.5: ready after its moment
+                        if (gt && first + step * (i - 1) < now - ticks_of(3.0)) ct_lost = true;
+                        if (!skip && !(gt && first + step * (i - 1) < now - ticks_of(3.0))) post(show, 1, first + step * (i - 1), j.arrival, j.idb * 2 - 1, ph);
                     }
                     num.generate.add(ms_of(qpc() - t0));
-                    if (n == j.m - 1)
+                    { // PKAPP_STATS: where the time of a 3x/4x pair goes
+                        static const bool on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
+                        static LONGLONG said; static double tot, mk_sum, gaps; static int pairs;
+                        tot += ms_of(qpc() - t0); mk_sum += making; gaps += gap_waited; gap_waited = 0; pairs++;
+                        if (on && ms_of(qpc() - said) > 2000 && pairs && stage_calls)
+                        {
+                            said = qpc();
+                            logf("pairs: %d x%d, a pair %.1f ms: engine %.1f (in %.2f, model %.2f, out %.2f a picture), waits for flips %.1f, rest %.1f", pairs, mk, tot / pairs, mk_sum / pairs, stage_sum[0] / stage_calls, stage_sum[1] / stage_calls, stage_sum[2] / stage_calls, gaps / pairs, (tot - mk_sum - gaps) / pairs);
+                            tot = mk_sum = gaps = 0; pairs = 0; stage_sum[0] = stage_sum[1] = stage_sum[2] = 0; stage_calls = 0;
+                        }
+                    }
+                    if (making > 0) engine_ms = 0.9 * engine_ms + 0.1 * std::min(50.0, making / (mk - 1)); // 1.0.5: one picture's time (early start)
+                    if (n == mk - 1)
                     {
                         made = true;
-                        LONGLONG orig = skip ? std::max(first, j.arrival + ticks_of(lead_ms) + ticks_of(src_ms * 0.5)) : first + step * (j.m - 1);
+                        LONGLONG orig = skip ? std::max(first, j.arrival + ticks_of(lead_ms) + ticks_of(src_ms * 0.5)) : first + step * (mk - 1);
                         post(j.b, 0, orig, j.arrival, j.idb * 2);
                         last_due = orig;
+                        ct_prev = gt ? ct_cur : on_card_clock(j.arrival);
+                        ct_expect = gt ? orig + step + ticks_of(1.0) : 0;
                         flow_check(ms_of(qpc() - j.arrival));
+                        predict(j); // 1.0.5: so that the next original can start early (3x, 4x)
                     }
                 }
-                else if (!engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, video_tune > 100 ? video_tune / 100.f : phase_before(shown_before(share_ms()), 0.5f)))
+                else if ((even_mode() ? flip_gap(engine_ms + 0.3) : (void)0), !engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, video_tune > 100 ? video_tune / 100.f : steady_phase(j, phase_before(shown_before(share_ms()), 0.5f))))
                 {
                     made = true;
                     LONGLONG t1 = qpc();
                     num.generate.add(ms_of(t1 - t0));
                     engine_ms = 0.9 * engine_ms + 0.1 * std::min(50.0, ms_of(t1 - t0));
                     int show = OUT0 + j.out;
-                    if (j.early && tune.early > 1) // the made picture does not even wait for the last lines
+                    AcquireSRWLockExclusive(&gl.l);
+                    made_check(j.a, j.b, show, j.hard); // 1.0.5
+                    ReleaseSRWLockExclusive(&gl.l);
+                    if (j.early && tune.early > 1 && !nr_wanted()) // the made picture does not even wait for the last lines (with DLSS 5 it does)
                     {
-                        if (compose(HUD0 + j.out, show, j.a, j.b)) show = HUD0 + j.out;
-                        show = nr_finish(show, j.a, j.b, phase_now);
+                        UINT64 owe = 0; // 1.0.5: with DLSS 5 one wait for both
+                        if (compose(HUD0 + j.out, show, j.a, j.b, nr_will(j.a, j.b) ? &owe : nullptr)) show = HUD0 + j.out;
+                        show = nr_finish(show, j.a, j.b, phase_now, owe);
                         LONGLONG now = qpc();
                         num.hud.add(ms_of(now - t1));
                         num.made.add(ms_of(now - j.arrival));
@@ -1587,14 +2366,22 @@ static DWORD WINAPI worker_main(void *)
                         LONGLONG mid = std::max(j.arrival + ticks_of(lead_ms), now);
                         if (last_due && mid < last_due + ticks_of(gap_after_original())) mid = last_due + ticks_of(gap_after_original());
                         double share = share_ms();
+                        mid = on_timeline(mid, ticks_of(share), now, last_due); // 1.0.5
                         num.share.add(share);
-                        post(show, 1, mid, j.arrival, j.idb * 2 - 1);
+                        const int gc2 = gc_two; // 1.0.4: 2x on game time too
+                        LONGLONG st = ticks_of(share);
+                        bool late2 = false;
+                        if (gc2 > 0) { game_time(j, 2, now, last_due, mid, st, late2); late2 = mid < now - ticks_of(3.0); }
+                        if (!late2) post(show, 1, mid, j.arrival, j.idb * 2 - 1, phase_now);
                         LONG how = early_wait(j);
                         if (how == EARLY_COMPLETE || how == EARLY_ORIGINAL)
                         {
-                            LONGLONG orig = std::max(qpc(), mid + ticks_of(share));
+                            LONGLONG orig = std::max(qpc(), mid + st);
+                            if (gc2 > 0) ct_late = std::max(ct_late, ms_of(qpc() - (mid + st)) + 0.5); // 1.0.5: the original came after its moment
                             post(j.b, 0, orig, j.arrival, j.idb * 2);
                             last_due = orig;
+                            ct_prev = gc2 > 0 ? ct_cur : on_card_clock(j.arrival);
+                            ct_expect = gc2 > 0 ? orig + st + ticks_of(1.0) : 0;
                             if (how == EARLY_COMPLETE) predict(j);
                         }
                         flow_check(ms_of(t1 - t0) + 0.5);
@@ -1604,9 +2391,10 @@ static DWORD WINAPI worker_main(void *)
                     {
                     LONG how = early_wait(j);
                     if (how == EARLY_COMPLETE) {
-                    if (compose(HUD0 + j.out, show, j.a, j.b)) show = HUD0 + j.out;
+                    UINT64 owe = 0; // 1.0.5: with DLSS 5 one wait for both (not for the test hook, which looks at the picture first)
+                    if (compose(HUD0 + j.out, show, j.a, j.b, nr_will(j.a, j.b) && !video_hook ? &owe : nullptr)) show = HUD0 + j.out;
                     if (video_hook) video_hook(show, j.a, j.b);
-                    show = nr_finish(show, j.a, j.b, phase_now);
+                    show = nr_finish(show, j.a, j.b, phase_now, owe);
                     LONGLONG now = qpc();
                     num.hud.add(ms_of(now - t1));
                     num.made.add(ms_of(now - j.arrival));
@@ -1615,16 +2403,22 @@ static DWORD WINAPI worker_main(void *)
                     LONGLONG want = j.arrival + ticks_of(lead_ms), mid = std::max(want, now), half = ticks_of(src_ms * 0.5);
                     if (last_due && mid < last_due + ticks_of(gap_after_original())) mid = last_due + ticks_of(gap_after_original());
                     double share = share_ms();
+                    mid = on_timeline(mid, ticks_of(share), now, last_due); // 1.0.5
                     num.share.add(share);
                     bool skip = mid - want > half;
                     LONGLONG orig = skip ? std::max(mid, want + half) : mid + ticks_of(share);
-                    if (!skip) post(show, 1, mid, j.arrival, j.idb * 2 - 1);
+                    const int gc2 = gc_two; // 1.0.4: 2x on game time too
+                    LONGLONG st = 0;
+                    if (gc2 > 0) { game_time(j, 2, now, last_due, mid, st, skip); skip = mid < now - ticks_of(3.0); orig = mid + st; }
+                    if (!skip) post(show, 1, mid, j.arrival, j.idb * 2 - 1, phase_now);
                     post(j.b, 0, orig, j.arrival, j.idb * 2);
                     last_due = orig;
+                    ct_prev = gc2 > 0 ? ct_cur : on_card_clock(j.arrival);
+                    ct_expect = gc2 > 0 ? orig + st + ticks_of(1.0) : 0;
                     flow_check(j.early ? ms_of(qpc() - t0) : ms_of(qpc() - j.arrival));
                     predict(j);
                     }
-                    else if (how == EARLY_ORIGINAL) { LONGLONG now = qpc(); post(j.b, 0, now, j.arrival, j.idb * 2); last_due = now; }
+                    else if (how == EARLY_ORIGINAL) { LONGLONG now = qpc(); post(j.b, 0, now, j.arrival, j.idb * 2); last_due = now; ct_prev = on_card_clock(j.arrival); ct_expect = 0; }
                     }
                 }
                 else
@@ -1648,6 +2442,10 @@ static DWORD WINAPI worker_main(void *)
             ResetEvent(shown_event);
             post(j.b, 0, now, j.arrival, j.idb * 2); // generation off, loading, a cut or a failure: the original as it is
             last_due = now;
+            // night sweep: the pair after a cut counted from the original before the cut (66 ms): its pictures 16.7 ms apart and D
+            // 36 ms for 2 s. The cut is the start of the next pair.
+            ct_prev = on_card_clock(j.arrival);
+            ct_expect = 0;
         }
         if (j.late) measure_late(j);
         if (nr_wanted() && have_nr) // the pictures are on their way: now the network may look at the newest one
@@ -1681,7 +2479,7 @@ static DWORD WINAPI setup_main(void *)
         WaitForSingleObject(setup_wake, 300);
         if (stop_all) break;
         static ULONGLONG vrr_checked;
-        if (GetTickCount64() - vrr_checked > 3000) { vrr_checked = GetTickCount64(); num.vrr = vrr_state(window); if (num.hz_mhz) num.hz_mhz = monitor_mhz(); LONG was = num.hdr; static int pretend = GetEnvironmentVariableW(L"PKAPP_HDR", nullptr, 0) ? 2 : 0; /* tests: only this window's own output */ num.hdr = pretend ? pretend : hdr_state(window); if (num.hdr == 2 && (was != 2 || !num.hdr_peak)) num.hdr_peak = (LONG)std::min(4000.f, std::max(0.f, hdr_peak(window))); }
+        if (GetTickCount64() - vrr_checked > 3000) { vrr_checked = GetTickCount64(); { int v = vrr_state(window); if (v >= 0 || !num.vrr_known) num.vrr = v; if (v >= 0) num.vrr_known = 1; } /* 1.0.4: a passing failure (-1) keeps the last answer */ if (num.hz_mhz) num.hz_mhz = monitor_mhz(); LONG was = num.hdr; static int pretend = GetEnvironmentVariableW(L"PKAPP_HDR", nullptr, 0) ? 2 : 0; /* tests: only this window's own output */ num.hdr = pretend ? pretend : hdr_state(window); if (num.hdr == 2 && (was != 2 || !num.hdr_peak)) num.hdr_peak = (LONG)std::min(4000.f, std::max(0.f, hdr_peak(window))); }
         int want = tune.model, w = W, h = H;
         if (w <= 0 || !tex[0]) continue;
         { // the trial of DLSS 5
@@ -1736,11 +2534,65 @@ static DWORD WINAPI setup_main(void *)
                 ReleaseSRWLockExclusive(&reason_lock.l);
             }
         }
+        { // 1.0.4: DLSS 5 that cannot keep up (over 60% of the source interval for 4 s) goes one processing size down, with a notice.
+          // On a 3070 with 4K pictures: "Fast" 720p ~9 ms, "Normal" 1080p 38 fps shown, "Full" 13 fps.
+            static ULONGLONG slow_since;
+            double one = nr_ms();
+            // 12-03 (3070 PC, Switch 60 fps): DLSS 5 20 ms + VFG 16 ms per original filled the card (96%), the capture thread came late and the
+            // driver dropped pictures: 60 -> 40 came in, with no repeats. The check above looked at the interval of what still came in
+            // (47 ms, so 20 ms seemed little). Now also: the card's pictures lost (under 85% of the signal) while DLSS 5 takes a third of it.
+            static ULONGLONG rate_at;
+            static LONG64 rate_n;
+            static double card_rate;
+            const ULONGLONG tnow = GetTickCount64();
+            if (!rate_at || tnow - rate_at > 3000) { rate_at = tnow; rate_n = num.captured; card_rate = 0; }
+            else if (tnow - rate_at >= 1000) { card_rate = (double)(num.captured - rate_n) * 1000.0 / (double)(tnow - rate_at); rate_at = tnow; rate_n = num.captured; }
+            const double signal = fmt.fps > 10 ? fmt.fps : 60.0;
+            const bool lost = card_rate > 5 && card_rate < 0.85 * signal && one > 0.33 * 1000.0 / signal;
+            if (tune.nr && tune.nr_size > 0 && one > 0 && ((src_ms > 20 && one > 0.6 * src_ms) || lost) && !bench_running)
+            {
+                if (!slow_since) slow_since = GetTickCount64();
+                else if (GetTickCount64() - slow_since > 4000)
+                {
+                    logf("nr: %.1f ms for %.1f (card %.1f of %.0f), processing size %ld -> %ld", one, src_ms, card_rate, signal, tune.nr_size, tune.nr_size - 1);
+                    InterlockedExchange(&tune.nr_size, tune.nr_size - 1);
+                    guard_say(tr(L"DLSS 5가 따라가지 못해서 처리 해상도를 한 단계 낮췄어요", L"DLSS 5 could not keep up: its processing size was lowered one step"));
+                    slow_since = 0;
+                }
+            }
+            else slow_since = 0;
+        }
+        { // 12-03: DLSS 5 switched off: what was too slow with it is judged anew at once (not after a try every two seconds)
+            // the same for a smaller multiplier (4x too slow -> 3x waited up to seconds for the next try)
+            static LONG nr_was, mult_was = 2;
+            if (num.too_slow && ((nr_was && !tune.nr) || tune.mult < mult_was)) { InterlockedExchange(&num.too_slow, 0); slow_count = 0; logf("engine: %s, made pictures again", tune.mult < mult_was ? "fewer per original" : "DLSS 5 off"); }
+            nr_was = tune.nr;
+            mult_was = tune.mult;
+        }
         const ModelInfo *info = model_by_id(want);
         int m = 2;
         fill_mult(m, info);
-        bool multi = m > 2;
+        const bool two = m == 2 && !multi2_off && multi2_family(info->family); // 12-03: 2x of VFG / RIFE, for a long pair's two pictures
+        bool multi = m > 2 || two;
         static ULONGLONG restarted;
+        if (InterlockedExchange(&made_broken, 0) && num.engine_state == 2 && engine_model == want) // 1.0.5: made_check()
+        {
+            static ULONGLONG made_restarted;
+            int next = guard_next_model(want);
+            if (made_restarted && GetTickCount64() - made_restarted < 120000 && next >= 0)
+            {
+                logf("engine: %ls makes broken pictures again, using %ls", info->name, model_by_id(next)->name);
+                guard_say(std::wstring(info->name) + tr(L"의 생성 프레임이 깨져서 ", L" made broken pictures: ") + model_by_id(next)->name + tr(L"(으)로 바꿨어요", L" is used now"));
+                InterlockedExchange(&tune.model, next);
+                made_restarted = 0;
+                continue; // opened on the next round
+            }
+            made_restarted = GetTickCount64();
+            logf("engine: %ls makes broken pictures, opening it again", info->name);
+            guard_say(std::wstring(info->name) + tr(L": 생성 프레임이 깨져서 다시 켰어요", L": made pictures were broken, restarted"));
+            InterlockedExchange(&num.engine_state, 1);
+            engine_model = -1;
+        }
         if (InterlockedExchange(&engine_broken, 0) && num.engine_state == 2 && engine_model == want)
         {
             if (restarted && GetTickCount64() - restarted < 60000) guard_restart("the engine failed again");
@@ -1757,11 +2609,13 @@ static DWORD WINAPI setup_main(void *)
         InterlockedExchange(&num.engine_state, 1);
         AcquireSRWLockExclusive(&engine_lock.l);
         engine.close();
+        alt.close(); alt_ok = false;
         if (multi && !have_multi)
         {
             AcquireSRWLockExclusive(&gl.l);
             have_multi = make_textures(MULTI0, NRO0);
-            if (!have_multi) { free_textures(MULTI0, NRO0); InterlockedExchange(&tune.mult, 2); } // no memory for them
+            if (!have_multi) { free_textures(MULTI0, NRO0); if (two) multi2_off = true; else InterlockedExchange(&tune.mult, 2); logf("video: no memory for the made pictures (%dx)", m); } // no memory for them (2x: on without them)
+            else logf("video: made pictures ready (%dx)", m);
             ReleaseSRWLockExclusive(&gl.l);
         }
         wchar_t key[40];
@@ -1788,6 +2642,16 @@ static DWORD WINAPI setup_main(void *)
             else FreeLibrary(rt);
         }
         bool ok = why.empty();
+        if (ok && info->family == FAMILY_DLSSG && vfg_installed() && !GetEnvironmentVariableW(L"PKAPP_NO_ALT", nullptr, 0))
+        {
+            const ModelInfo *v = model_by_id(9);
+            std::string w2 = v ? alt.open(*v, w, h, 0) : "no VFG";
+            for (int i = 0; w2.empty() && i < 5; i++)
+                if (!alt.import(nt[i], i)) w2 = std::string("import: ") + alt.error();
+            alt_ok = w2.empty();
+            if (!alt_ok) alt.close();
+            logf("engine: NVIDIA VFG beside DLSS FG for fast motion: %s", alt_ok ? "ready" : w2.c_str());
+        }
         wchar_t worked[24];
         swprintf(worked, 24, L"worked_%d_%d", want, h);
         if (ok) ini_set(worked, 1);
@@ -1827,6 +2691,9 @@ static DWORD WINAPI setup_main(void *)
         num.engine_w = w;
         num.engine_h = h;
         num.generate.clear();
+        AcquireSRWLockExclusive(&gl.l);
+        made_check_reset(); // 1.0.5
+        ReleaseSRWLockExclusive(&gl.l);
         num.made.clear();
         lead_ms = 4;
         extra_lines = 360;
@@ -1842,6 +2709,7 @@ static DWORD WINAPI setup_main(void *)
     }
     AcquireSRWLockExclusive(&engine_lock.l);
     engine.close();
+    alt.close(); alt_ok = false;
     ReleaseSRWLockExclusive(&engine_lock.l);
     return 0;
 }
@@ -1948,6 +2816,33 @@ static void note_presented(const Item &it, LONGLONG now)
 {
     static LONGLONG last;
     static int last_made;
+    { // 1.0.4 tests (PKAPP_STATS): motion. Each picture shows a moment of the game (ct); shown at `now`. When the time between two
+      // pictures on the screen differs from the time between the moments they show, the motion jumps: that difference is judder.
+        static int on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) ? 1 : 0;
+        static LONGLONG last_ct, last_now, said;
+        static std::vector<double> jud, off, lateby;
+        if (on && it.ct)
+        {
+            if (last_ct && it.ct > last_ct && now > last_now) jud.push_back(std::fabs(ms_of(now - last_now) - ms_of(it.ct - last_ct)));
+            off.push_back(ms_of(now - it.ct));
+            lateby.push_back(ms_of(now - it.due));
+            last_ct = it.ct; last_now = now;
+            if (!said) said = now;
+            if (ms_of(now - said) > 2000 && jud.size() > 20)
+            {
+                std::sort(jud.begin(), jud.end());
+                double a = 0, o = 0, o2 = 0;
+                for (double x : jud) a += x;
+                for (double x : off) { o += x; o2 += x * x; }
+                o /= off.size();
+                int big = 0;
+                for (double x : jud) big += x > 4.0;
+                double lb = 0; for (double x : lateby) lb += x; lb /= std::max<size_t>(1, lateby.size());
+                logf("motion: judder mean %.2f p95 %.2f max %.2f ms, over 4 ms %d of %zu | shown after the game's moment %.1f ms sd %.2f | after its due %.2f ms", a / jud.size(), jud[jud.size() * 19 / 20], jud.back(), big, jud.size(), o, std::sqrt(std::max(0.0, o2 / off.size() - o * o)), lb);
+                jud.clear(); off.clear(); lateby.clear(); said = now;
+            }
+        }
+    }
     if (last)
     {
         double us = ms_of(now - last) * 1000.0;
@@ -1955,6 +2850,28 @@ static void note_presented(const Item &it, LONGLONG now)
         {
             LONG at = InterlockedIncrement(&num.ring_next) - 1;
             InterlockedExchange(&num.ring[(unsigned)at % 256], (LONG)us | (last_made ? RING_MADE : 0));
+            // 1.0.5 tests (PKAPP_STATS): how evenly the pictures go out (with variable refresh: how long each refresh lasts)
+            static int on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) ? 1 : 0;
+            static std::vector<double> iv;
+            static LONGLONG said;
+            if (on)
+            {
+                iv.push_back(us / 1000.0);
+                if (!said) said = now;
+                if (ms_of(now - said) > 2000 && iv.size() > 20)
+                {
+                    std::vector<double> v = iv;
+                    std::sort(v.begin(), v.end());
+                    double a = 0, b = 0;
+                    for (double x : v) { a += x; b += x * x; }
+                    double mean = a / v.size(), sd = std::sqrt(std::max(0.0, b / v.size() - mean * mean));
+                    int big = 0;
+                    for (double x : v) big += x > 1.6 * mean;
+                    logf("pace: %zu presents, %.2f ms sd %.2f p5 %.2f p95 %.2f max %.2f, long %d", v.size(), mean, sd, v[v.size() / 20], v[v.size() * 19 / 20], v.back(), big);
+                    iv.clear();
+                    said = now;
+                }
+            }
         }
     }
     last = now;
@@ -1962,7 +2879,7 @@ static void note_presented(const Item &it, LONGLONG now)
     num.shown = num.shown + 1;
     if (it.made) return;
     double ms = ms_of(now - it.arrival);
-    if ((!tune.sync || !num.tearing) && num.hz_mhz > 0) ms += (num.share.get() > 0 && num.share.get() < 1 ? 1.5 : 0.5) * 1000000.0 / num.hz_mhz; // V-Sync: waits for its refresh
+    if (!free_run() && num.hz_mhz > 0) ms += (num.share.get() > 0 && num.share.get() < 1 ? 1.5 : 0.5) * 1000000.0 / num.hz_mhz; // V-Sync: waits for its refresh
     num.latency.add(ms);
     if ((LONG)(ms * 1000) > num.lat_peak) num.lat_peak = (LONG)(ms * 1000);
 }
@@ -1977,6 +2894,31 @@ static int monitor_mhz()
     int hz = (int)dm.dmDisplayFrequency;
     if ((hz + 1) % 60 == 0) hz++;
     return hz * 1000;
+}
+// 1.0.5 (12-02): when Windows starts composing the picture (instead of showing the swap chain directly), G-SYNC can stop for
+// that time and the panel's brightness changes (the user's "colours change, then come back"). The usual reason is a window
+// over the picture; the visible windows above it that cover part of it are written to the log, so it can be found.
+static void log_windows_over(HWND w)
+{
+    RECT me{};
+    if (!w || !GetWindowRect(w, &me)) return;
+    int n = 0;
+    for (HWND h = GetWindow(w, GW_HWNDPREV); h && n < 6; h = GetWindow(h, GW_HWNDPREV))
+    {
+        RECT r{}, x{};
+        if (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h, &r) || !IntersectRect(&x, &r, &me)) continue;
+        BOOL cloaked = FALSE;
+        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) continue;
+        wchar_t cls[64] = L"", exe[MAX_PATH] = L"";
+        GetClassNameW(h, cls, 64);
+        DWORD pid = 0, len = MAX_PATH;
+        GetWindowThreadProcessId(h, &pid);
+        if (HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) { QueryFullProcessImageNameW(pr, 0, exe, &len); CloseHandle(pr); }
+        const wchar_t *name = wcsrchr(exe, L'\\') ? wcsrchr(exe, L'\\') + 1 : exe;
+        logf("present: composed: window above %ls (%ls) %ldx%ld", name, cls, x.right - x.left, x.bottom - x.top);
+        ++n;
+    }
+    if (!n) logf("present: composed: no window above (overlay, or the window is not full screen)");
 }
 static DWORD WINAPI present_main(void *)
 {
@@ -2081,9 +3023,13 @@ static DWORD WINAPI present_main(void *)
         c->PSSetShaderResources(0, 1, &none);
     };
     auto present = [&] {
-        LONG queue = tune.sync && tearing ? 2 : tune.queue; // without V-Sync nothing waits
+        const bool free = free_run();
+        static int said_free = -1;
+        const int how = free ? 1 : newest_only() ? 2 : 0;
+        if (how != said_free) { said_free = how; logf("present: %s (sync %ld, vrr %ld)", how == 1 ? "without V-Sync" : how == 2 ? "newest at each refresh" : "V-Sync", tune.sync, num.vrr); }
+        LONG queue = how ? 2 : tune.queue; // without V-Sync nothing waits
         if (queue_now != queue && dd) { queue_now = queue; dd->SetMaximumFrameLatency((UINT)std::min<LONG>(3, std::max<LONG>(1, queue_now))); }
-        // when Windows composes (a window), a picture posted just before a refresh is taken at that refresh or the next,
+        // 11-30: when Windows composes (a window), a picture posted just before a refresh is taken at that refresh or the next,
         // by chance: 30 fps came out 25-44 ms apart. Posted that close, it waits until just after the refresh instead.
         static LONGLONG posted;
         if (num.composed == 1 && !getenv("PKAPP_NO_PHASE"))
@@ -2097,7 +3043,23 @@ static DWORD WINAPI present_main(void *)
             }
         }
         posted = qpc();
-        HRESULT hr = tune.sync && tearing ? chain->Present(0, DXGI_PRESENT_ALLOW_TEARING) : chain->Present(1, DXGI_PRESENT_DO_NOT_WAIT);
+        HRESULT hr;
+        if (free) hr = chain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
+        else if (how == 2) hr = chain->Present(0, 0); // 1.0.5 auto: shown at the next refresh, a newer picture replaces it until then
+        else
+        {
+            // 3070 test build (12-01): with V-Sync a full queue (DXGI_ERROR_WAS_STILL_DRAWING) threw the picture away, unseen and not
+            // counted: 30 -> 60 fps came out at 54. It now waits for room, at most two refreshes.
+            static long waited, lost;
+            static ULONGLONG said_at;
+            const LONGLONG until = qpc() + ticks_of(2.0 * std::max(8.0, refresh_ms()));
+            bool busy = false;
+            // 1.0.5: looked at again after 1 ms on the high resolution timer instead of Sleep(1), which often takes 1.5-2 ms
+            while ((hr = chain->Present(1, DXGI_PRESENT_DO_NOT_WAIT)) == DXGI_ERROR_WAS_STILL_DRAWING && qpc() < until) { busy = true; wait_until(qpc() + ticks_of(1.0)); }
+            if (busy) ++waited;
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) ++lost;
+            if ((waited || lost) && GetTickCount64() - said_at > 10000) { said_at = GetTickCount64(); logf("present: queue full %ld times (waited for room), %ld pictures still not taken", waited, lost); }
+        }
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) InterlockedExchange(&present_lost, 1);
         if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) { static int said; if (said++ < 5) logf("present: failed %08lx", (unsigned long)hr); }
         return SUCCEEDED(hr);
@@ -2105,6 +3067,13 @@ static DWORD WINAPI present_main(void *)
     uint64_t drawn = 0; // order of the picture that is already in the back buffer
     LONGLONG last_present = 0, made_at = 0, again[4] = {}; // again: when the same picture is presented once more, see below
     int again_n = 0;
+    // 1.0.4: on game time, while a late game frame is awaited (a missed frame: the pictures that could not be on time are left out),
+    // the last picture is shown again every step. With G-SYNC the panel then keeps refreshing every 8.3 ms instead of holding one
+    // refresh for 33 ms (a change of brightness), and the picture looks the same.
+    // not checked live yet (the console stopped sending during the test): only with PKAPP_KEEP=1 for now
+    static const int keep_on = GetEnvironmentVariableW(L"PKAPP_KEEP", nullptr, 0) ? 1 : 0;
+    auto keep_step = [&]() -> double { return keep_on && even_mode() && free_run() && num.composed != 1 && !video_tune ? ct_step_ms : 0; };
+    LONGLONG keep_at = 0; // when the last picture is shown once more if nothing has come (only after ct_expect: the game is late)
     auto repeat = [&](LONGLONG due) { // shows the last picture again when it is time; true: look at the queue again
         while (again_n && qpc() - again[0] > ticks_of(2)) { memmove(again, again + 1, sizeof(LONGLONG) * 3); --again_n; } // missed
         if (!again_n || (due && due < again[0] + ticks_of(std::max(6.6, refresh_ms() + 0.1)))) return false; // a scan takes a refresh: nothing may be in the way of the next picture
@@ -2206,6 +3175,18 @@ static DWORD WINAPI present_main(void *)
                 if (!present()) InterlockedExchange(&redraw, 1);
             }
             if (repeat(0)) continue;
+            if (keep_at && keep_step() > 4)
+            {
+                LONGLONG now = qpc();
+                if (now >= keep_at)
+                {
+                    if (ct_expect && now > ct_expect && now - keep_at < ticks_of(2.0) && last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made); present(); last_present = qpc(); }
+                    keep_at += ticks_of(keep_step());
+                    continue;
+                }
+                WaitForSingleObject(item_wake, (DWORD)std::max(1.0, std::min(50.0, ms_of(keep_at - now))));
+                continue;
+            }
             WaitForSingleObject(item_wake, 50);
             continue;
         }
@@ -2242,8 +3223,58 @@ static DWORD WINAPI present_main(void *)
         if (present())
         {
             note_presented(it, qpc());
+            // 1.0.4 tests: when the original really reached the screen (its refresh), not only when it was handed over
+            static struct { UINT id; LONGLONG arrival; } seen[32];
+            static int seen_n;
+            static IDXGISwapChain1 *seen_chain;
+            if (seen_chain != chain) { seen_chain = chain; seen_n = 0; } // a new swap chain counts its presents from the start
+            UINT pid = 0;
+            if (!it.made && seen_n < 32 && SUCCEEDED(chain->GetLastPresentCount(&pid))) seen[seen_n++] = {pid, it.arrival};
+            DXGI_FRAME_STATISTICS fs{};
+            if (seen_n && SUCCEEDED(chain->GetFrameStatistics(&fs)) && fs.PresentCount)
+            {
+                int keep = 0;
+                for (int i = 0; i < seen_n; i++)
+                    if (seen[i].id == fs.PresentCount) num.on_screen.add(ms_of(fs.SyncQPCTime.QuadPart - seen[i].arrival));
+                    else if (seen[i].id > fs.PresentCount) seen[keep++] = seen[i];
+                seen_n = keep;
+            }
+            { // 1.0.5 tests (PKAPP_STATS): how the monitor really showed the pictures. Uneven refreshes = the flicker of variable refresh
+                static int on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) ? 1 : 0;
+                static UINT last_pc, last_rc;
+                static LONGLONG last_q, last_shown, said_at;
+                static std::vector<double> refresh, shown;
+                DXGI_FRAME_STATISTICS s{};
+                if (on && SUCCEEDED(chain->GetFrameStatistics(&s)) && s.PresentCount)
+                {
+                    if (last_q && s.SyncRefreshCount > last_rc && s.SyncQPCTime.QuadPart > last_q)
+                        refresh.push_back(ms_of(s.SyncQPCTime.QuadPart - last_q) / (s.SyncRefreshCount - last_rc));
+                    if (s.PresentCount != last_pc && last_shown && s.SyncQPCTime.QuadPart > last_shown) shown.push_back(ms_of(s.SyncQPCTime.QuadPart - last_shown));
+                    if (s.PresentCount != last_pc) last_shown = s.SyncQPCTime.QuadPart;
+                    if (s.SyncRefreshCount != last_rc) { last_rc = s.SyncRefreshCount; last_q = s.SyncQPCTime.QuadPart; }
+                    last_pc = s.PresentCount;
+                    if (!said_at) said_at = qpc();
+                    if (ms_of(qpc() - said_at) > 2000 && refresh.size() > 10 && shown.size() > 10)
+                    {
+                        auto spread = [](std::vector<double> v, double &mean, double &sd, double &lo, double &hi) {
+                            std::sort(v.begin(), v.end());
+                            double a = 0, b = 0;
+                            for (double x : v) { a += x; b += x * x; }
+                            mean = a / v.size(); sd = std::sqrt(std::max(0.0, b / v.size() - mean * mean));
+                            lo = v[v.size() / 20]; hi = v[v.size() * 19 / 20];
+                        };
+                        double rm, rs, rl, rh, sm, ss, sl, sh;
+                        spread(refresh, rm, rs, rl, rh);
+                        spread(shown, sm, ss, sl, sh);
+                        logf("display: refresh %.2f ms sd %.2f (p5 %.2f p95 %.2f) | pictures %.2f ms sd %.2f (p5 %.2f p95 %.2f) n=%zu", rm, rs, rl, rh, sm, ss, sl, sh, shown.size());
+                        refresh.clear();
+                        shown.clear();
+                        said_at = qpc();
+                    }
+                }
+            }
             rec_pq = pq_input;
-            if (rec_on()) rec_frame(d, c, srv[it.tex], W, H, 1000.0 / std::max(4.0, src_ms) * (rec_made && tune.on && engine_family() >= 0 ? (double)tune.mult : 1.0), last_present, it.made != 0);
+            if (rec_on()) rec_frame(d, c, srv[it.tex], W, H, 1000.0 / std::max(4.0, src_ms) * (rec_made && tune.on && engine_family() >= 0 ? (double)mult_now : 1.0), last_present, it.made != 0);
         }
         else InterlockedExchange(&redraw, 1); // if nothing follows, it is shown after all
         if (!it.made) SetEvent(shown_event);
@@ -2254,13 +3285,19 @@ static DWORD WINAPI present_main(void *)
         // second showing of the made picture. Shown again here, in the long gap after the original, the rate stays above that.
         again_n = 0;
         if (it.made) { if (!follows) made_at = last_present; }
-        else if (num.vrr == 2 && num.composed != 1 && tune.sync == 1 && src_ms > 24 && src_ms < 60 && made_at && !video_tune)
+        else if (num.vrr == 2 && num.composed != 1 && (tune.sync == 1 || tune.sync == 3) && src_ms > 24 && src_ms < 60 && made_at && !video_tune)
         {
             LONGLONG next = made_at + ticks_of(src_ms);
             double span = ms_of(next - last_present);
-            int n = std::min(3, std::max(0, (int)(span / std::max(10.0, refresh_ms() + 0.1)) - 1)); // never closer than a refresh
+            // 1.0.4 (12-03): only where the gap is long enough for the driver to show the picture twice by itself (below about 48 Hz),
+            // and as few times as that needs. Before, every gap of two refreshes got one more showing: 2x of a 30 fps game on a 144 Hz
+            // G-SYNC monitor (the default) refreshed 16.7, 8.3, 8.3 ms instead of 16.7 every time, uneven and with G-SYNC's step in
+            // brightness: "with G-SYNC on it is less smooth" (user report). Only with G-SYNC working (vrr 2), so the tests never saw it.
+            int n = span > 21.0 ? std::min(3, (int)std::ceil(span / 20.0) - 1) : 0;
+            if (n > 0 && span / (n + 1) < refresh_ms() + 0.1) n = std::max(0, (int)(span / (refresh_ms() + 0.1)) - 1); // never closer than a refresh
             for (int i = 1; i <= n; i++) again[again_n++] = last_present + ticks_of(span * i / (n + 1));
         }
+        keep_at = keep_step() > 4 ? last_present + ticks_of(keep_step()) : 0; // 1.0.4 (see keep_step)
         if (media && GetTickCount64() - media_checked > 1000)
         {
             media_checked = GetTickCount64();
@@ -2268,7 +3305,7 @@ static DWORD WINAPI present_main(void *)
             HRESULT hr = media->GetFrameStatisticsMedia(&fs);
             static int said = -9;
             int now_mode = FAILED(hr) ? -1 : (int)fs.CompositionMode;
-            if (now_mode != said) { said = now_mode; logf("present: composition mode %d (%08lx)", now_mode, (unsigned long)hr); }
+            if (now_mode != said) { said = now_mode; logf("present: composition mode %d (%08lx)", now_mode, (unsigned long)hr); if (now_mode == 0) log_windows_over(window); }
             InterlockedExchange(&num.composed, FAILED(hr) ? -1 : fs.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_COMPOSED);
         }
     }
@@ -2316,6 +3353,18 @@ bool video_start(HWND w)
     if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&mt)))) { mt->SetMultithreadProtected(TRUE); release(mt); }
     IDXGIDevice *xd = nullptr;
     if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&xd)))) { xd->SetGPUThreadPriority(5); release(xd); }
+    { // 1.0.5: the whole process (CUDA of VFG, Direct3D 12 of DLSS FG and DLSS 5 too) before other programs on the card: scheduling class HIGH
+      // (REALTIME would need administrator rights). A game on the same card (screen input) gets the card after this program.
+        static bool done;
+        if (!done)
+        {
+            done = true;
+            typedef LONG(APIENTRY * SetClass)(HANDLE, int);
+            auto set_class = reinterpret_cast<SetClass>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass")));
+            LONG r = set_class ? set_class(GetCurrentProcess(), 4 /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */) : -1;
+            logf("video: graphics card priority HIGH %s (%08lx)", r == 0 ? "set" : "not set", (unsigned long)r);
+        }
+    }
     vs_full = make_vs(dev, vs_src);
     ps_convert = make_ps(dev, ps_convert_src);
     vs_hud = make_vs(dev, hud_src, "vs_full");

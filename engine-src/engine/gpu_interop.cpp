@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// GPU-path prototype. Measures a frame path with no CPU copies:
+// 11-16 GPU-path prototype (test tree only). Measures a frame path with no CPU copies:
 //   D3D11 texture (stands in for the application's frame) --CopyResource--> D3D11 shared texture
 //   --imported as VkImage--> vkCmdCopyImageToBuffer --> ncnn VkMat --> RIFE (same shaders/network)
 //   --> packed VkMat --> vkCmdCopyBufferToImage --> D3D11 shared output texture --CopyResource--> D3D11 texture.
@@ -145,7 +145,7 @@ extern "C" __declspec(dllexport) int pk_gpu_bench(void* engine,const uint8_t* a,
     return rc;
 }
 
-// ---- step 2c: live GPU context used by the application's test mode (PK_TEST_GPU_GEN=1) ----
+// ---- 11-16 step 2c: live GPU context used by the application's test mode (PK_TEST_GPU_GEN=1) ----
 // The application owns D3D11 shared textures on the host's device and passes their NT handles here; this side imports them
 // as Vulkan images. generate(): copy the two source images into RIFE's input buffers (only when their id changed),
 // run RIFE, copy the packed result into the output image. Blocking; called from the application's worker thread.
@@ -205,7 +205,7 @@ extern "C" __declspec(dllexport) int pk_gpu_ctx_import(void* p,HANDLE handle){
         vkCmdPipelineBarrier(c->cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&ib);})){g_err="layout";return -7;}
     return c->slots++;
 }
-// change RIFE's flow size while running (worker thread only, no generate in flight). floor as in pk_set_flow_floor.
+// 2.4.0: change RIFE's flow size while running (worker thread only, no generate in flight). floor as in pk_set_flow_floor.
 // Returns 0, or <0 when the network could not be reloaded (the context must then not be used any more).
 extern "C" void pk_set_flow_floor(void* p,int fhd_floor);
 extern "C" __declspec(dllexport) int pk_gpu_ctx_set_flow(void* p,int floor){

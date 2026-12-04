@@ -32,7 +32,11 @@ struct Tuning
     volatile LONG hdr = 0, hdr_white = 200, hdr_boost = 50; // HDR output; brightness of ordinary white in nits, how far highlights go (% of the way to the monitor's peak)
     volatile LONG text = 1;        // text protection: works from the third picture a text is on screen
     volatile LONG queue = 2;       // pictures that may wait for the monitor (V-Sync), 1-3
-    volatile LONG sync = 1;        // 0 V-Sync, 1 variable refresh, 2 off
+    volatile LONG pace = 1;        // 1.0.5: frame rhythm (12-02 live sweep: only even kept every picture the same time - 4x 8.43 ms sd 0.1 - latency first 4x
+                                   // alternated 6.3 / 14.4 ms, the flicker of G-SYNC; "auto" (3) flipped between them and was removed). 1 even (one timeline: smooth, no flicker of variable refresh, a game below 30 fps
+                                   // without stops; more latency), (2 "balanced", made nearer the newer original, was tried on
+                                   // 12-02 and removed: the uneven motion made the double pictures worse), 0 latency first (a made picture stays `share` % of the interval)
+    volatile LONG sync = 3;        // 0 V-Sync, 1 variable refresh, 2 off, 3 auto (1.0.5: the newest picture at each refresh of the monitor's own rate)
     volatile LONG range = 0;       // 0 automatic (full for MJPEG, else limited), 1 full, 2 limited
     volatile LONG fit = 0;         // 0 keep the aspect ratio, 1 stretch
     volatile LONG osd = 1;         // 0 off, 1 simple, 2 detailed
@@ -43,13 +47,20 @@ extern Tuning tune;
 struct Numbers // for the window; all read without locks
 {
     Smooth ahead, early, copy, ready, generate, hud, made, share, latency, interval; // ms
+    Smooth picture; // ms, 1.0.4: the time to make one picture (the engine), shown as the latency of generation as other programs show it
+    Smooth on_screen; // ms, 1.0.4 tests: arrival of an original until the refresh that really showed it (DXGI frame statistics)
     volatile LONG flow = 0, w = 0, h = 0, engine_model = -1, engine_state = 0, engine_w = 0, engine_h = 0, too_slow = 0, monitor_h = 0, view_w = 0, view_h = 0, lat_peak = 0; // lat_peak: us, largest since the reader set it to 0
     // state 0 none, 1 loading, 2 ready, -1 failed
     volatile LONG64 captured = 0, sources = 0, made_count = 0, skipped = 0, dropped = 0, late = 0, shown = 0, cuts = 0, last_arrival = 0;
+    volatile LONG vrr_known = 0; // 1.0.4: the driver has answered at least once
     volatile LONG hz_mhz = 0, tearing = 0, composed = -1, vrr = -1, hdr = 0, hdr_peak = 0, hdr_out = 0; // composed: 1 Windows composes the window (about 10 ms more), 0 straight to the screen
     volatile LONG ring[256]{}, ring_next = 0; // how long each picture stayed on screen in us, bit 30 = made picture
 };
 extern Numbers num;
+// 1.0.4 (12-03): the latency people see is the time to make one picture, as other frame generation programs show it.
+// Arrival of an original until the screen (num.latency, more than that) is shown beside it. Without generation it is the only one.
+inline bool latency_is_gen() { return tune.on && num.engine_state == 2 && num.picture.get() > 0; }
+inline double latency_shown() { return latency_is_gen() ? num.picture.get() : num.latency.get(); }
 enum { RING_MADE = 1 << 30 };
 
 bool video_start(HWND window);
@@ -65,6 +76,8 @@ void video_no_signal();        // forget the last pictures (input changed)
 std::string video_engine_error();
 std::string video_nr_error(); // empty: ready or off
 IDXGIAdapter1 *video_adapter();
+int video_mult_now(); // 12-03: the multiplier really used, after lowering it to the monitor
+void gpu_wake(const char *why); // gpuwake.cpp: a graphics card at a low clock while made pictures are slow
 extern void (*video_hook)(int made, int older, int newer); // tests: called after every made picture
 extern bool video_even;                                    // tests: even times
 extern int video_tune;                                     // tests: trial switches

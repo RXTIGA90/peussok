@@ -22,3 +22,4 @@ void sys_stop();
 void sys_want(bool on);
 const SysInfo &sys_info();
 SysLive sys_live();
+bool sys_gpu_clock(float &mhz, float &max_mhz); // NVIDIA: the clock now and its highest (any thread)

@@ -5,6 +5,7 @@
 // the PC already plays it itself.
 #include "screen.h"
 #include "video.h"
+#include "hdrcap.h"
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <dwmapi.h>
@@ -272,6 +273,7 @@ void ScreenCapture::loop()
         ID3D11Device *dev = nullptr;
         ID3D11DeviceContext *ctx = nullptr;
         IDXGIOutputDuplication *dup = nullptr;
+        DXGI_FORMAT taken_as = DXGI_FORMAT_B8G8R8A8_UNORM; // what the duplication hands over (its desc says the desktop's own format)
         // The monitor of the frame device's graphics card, not turned: its pictures stay on the card (direct). Otherwise a device of
         // its own, and the pictures go through the CPU.
         bool direct = false;
@@ -292,8 +294,11 @@ void ScreenCapture::loop()
                 HRESULT hr = E_FAIL;
                 if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput5), (void **)&o5)))
                 {
-                    DXGI_FORMAT fm = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    // 1.0.4: an HDR desktop as scRGB (hdrcap.h); taken as 8-bit it came out too bright
+                    DXGI_FORMAT fm = monitor_hdr(od.Monitor) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
                     hr = o5->DuplicateOutput1(dev, 0, 1, &fm, &dup);
+                    if (FAILED(hr) && fm != DXGI_FORMAT_B8G8R8A8_UNORM) { fm = DXGI_FORMAT_B8G8R8A8_UNORM; hr = o5->DuplicateOutput1(dev, 0, 1, &fm, &dup); }
+                    if (SUCCEEDED(hr)) taken_as = fm;
                     o5->Release();
                 }
                 if (FAILED(hr)) hr = out->DuplicateOutput(dev, &dup);
@@ -309,7 +314,9 @@ void ScreenCapture::loop()
         int turn = dd.Rotation == DXGI_MODE_ROTATION_ROTATE90 ? 90 : dd.Rotation == DXGI_MODE_ROTATION_ROTATE180 ? 180 : dd.Rotation == DXGI_MODE_ROTATION_ROTATE270 ? 270 : 0;
         LONG dw = od.DesktopCoordinates.right - od.DesktopCoordinates.left, dh = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
         if (turn) direct = false;
-        logf("screen: %ls %ux%u rotation %d%s", od.DeviceName, dd.ModeDesc.Width, dd.ModeDesc.Height, (int)dd.Rotation, direct ? " (on the card)" : "");
+        const bool hdr = taken_as == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        HdrToSdr to_sdr; // the copy through the CPU (own device)
+        logf("screen: %ls %ux%u rotation %d%s%s", od.DeviceName, dd.ModeDesc.Width, dd.ModeDesc.Height, (int)dd.Rotation, direct ? " (on the card)" : "", hdr ? " HDR" : "");
         ID3D11Texture2D *stage = nullptr;
         int sw = 0, sh = 0, tw = 0, th = 0; // tw, th: the staging copy of a turned monitor (all of it)
         bool have = false;
@@ -412,6 +419,7 @@ void ScreenCapture::loop()
                 }
                 VideoFormat nf;
                 nf.pixel = Pixel::bgra; nf.w = w; nf.h = h; nf.fps = fps; nf.full = true;
+                nf.white = hdr ? monitor_sdr_white(od.Monitor) : 0; // converted on the frame device (video.cpp)
                 AcquireSRWLockExclusive(&fl);
                 vf = nf;
                 taken = {od.DesktopCoordinates.left + want.left, od.DesktopCoordinates.top + want.top, od.DesktopCoordinates.left + want.left + w, od.DesktopCoordinates.top + want.top + h};
@@ -450,7 +458,14 @@ void ScreenCapture::loop()
                 gap_n = 0;
             }
             LONGLONG t0 = qpc();
-            if (turn) ctx->CopyResource(stage, t);
+            if (hdr) // brought back to SDR on this device first (hdrcap.h)
+            {
+                D3D11_BOX box = turn ? D3D11_BOX{0, 0, 0, td.Width, td.Height, 1} : D3D11_BOX{(UINT)want.left, (UINT)want.top, 0, (UINT)(want.left + w), (UINT)(want.top + h), 1};
+                ID3D11Texture2D *sdr = to_sdr.convert(ctx, t, box, monitor_sdr_white(od.Monitor));
+                if (!sdr) { t->Release(); dup->ReleaseFrame(); continue; } // not converted: nothing is sent rather than an old picture
+                ctx->CopyResource(stage, sdr);
+            }
+            else if (turn) ctx->CopyResource(stage, t);
             else
             {
                 D3D11_BOX box = {(UINT)want.left, (UINT)want.top, 0, (UINT)(want.left + w), (UINT)(want.top + h), 1};
