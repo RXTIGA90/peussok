@@ -74,17 +74,7 @@ For more help, click **Guide** at the bottom left of the program, or read 설명
 Frame generation makes the picture come out a little later. The table shows how much time PEUSSOK adds between the picture arriving
 from the capture card and it going to the monitor. (The console, capture card and monitor's own delay are not included. 1000 ms = 1 second.)
 
-Measured on: RTX 5080, 4K, default settings, in ms
-
-**60 fps games** (PS5 home screen, 60 fps games and so on)
-
-| Model | Fast |
-|---|---|
-| NVIDIA VFG 2x | **10.5** |
-| NVIDIA DLSS FG 2x | 14 |
-| NVIDIA VFG 4x | 19 |
-
-**30 fps games** (originals are twice as far apart, so longer than 60 fps games)
+Measured on: RTX 5080, 4K, 30 fps game, default settings, in ms
 
 | Model | Instant | Fast | Balanced | Quality |
 |---|---|---|---|---|
@@ -100,7 +90,7 @@ Measured on: RTX 5080, 4K, default settings, in ms
 | AMD FSR FG 2x | 16 | 18 | 20 | 25 |
 
 - **A bigger multiplier adds more delay** (2x → 4x: about +9 ms). If response matters, use 2x.
-- A 60 fps game has originals half as far apart, so about 8-9 ms less than a 30 fps game.
+- A 60 fps game has less delay than the table.
 - DLSS 5 adds about 3-7 ms.
 - Setting **Frame rhythm** (Generate tab) to *Latency first* makes it shorter (4x: 26 → 20 ms), but a G-SYNC monitor may flicker.
 - The big "latency" number in the program is the time to make one new picture. The value used in this table is shown below it as "arrival → screen".
