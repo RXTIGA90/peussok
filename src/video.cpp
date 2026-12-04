@@ -287,7 +287,7 @@ static LONGLONG last_due;
 // engine
 static Engine engine;
 // 1.0.4 (12-03): DLSS FG with NVIDIA VFG beside it for fast motion. DLSS FG follows the motion with its own optical flow and the
-// vectors given to it change nothing (same PSNR with none, block-matched or reversed ones; Veyra's notes find the same), so it
+// vectors given to it change nothing (same PSNR with none, block-matched or reversed ones), so it
 // smears fast camera turns (17% of the made pictures of a GTA6 turn at 2x). On the same recording (pictures made between two
 // originals against the real one between them) VFG was better on 93-100% of the pairs; where the two originals differ by more
 // than 8 (mean of 255) VFG +1.3 dB (a turn) / +3.9 dB (fast all along), the worst DLSS FG pair 23.8 -> 28.5 dB. Those pairs,
