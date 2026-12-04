@@ -16,7 +16,7 @@ typedef int (*Luid)(void*, uint8_t*);
 typedef int (*Import)(void*, HANDLE);
 typedef int (*Gen)(void*, int, uint64_t, int, uint64_t, int, double*);
 typedef int (*GenMf)(void*, int, uint64_t, int, uint64_t, int, unsigned, unsigned, double*);
-struct SeqGpu { void* e = nullptr; Destroy destroy = nullptr; Import import = nullptr; Gen gen = nullptr; GenMf genMf = nullptr; int n = 2; };
+struct SeqGpu { void* e = nullptr; Destroy destroy = nullptr; Import import = nullptr; Gen gen = nullptr; GenMf genMf = nullptr; int n = 2; uint64_t lastA = ~0ull, lastB = ~0ull; };
 thread_local std::string err;
 bool exists(const std::wstring& p) { DWORD a = GetFileAttributesW(p.c_str()); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
 std::wstring dlssgRuntime(const std::wstring& bundled) {
@@ -51,6 +51,11 @@ extern "C" __declspec(dllexport) int pk_seq_gpu_ctx_import(void* p, HANDLE h) { 
 extern "C" __declspec(dllexport) int pk_seq_gpu_ctx_generate(void* p, int a, uint64_t aid, int b, uint64_t bid, int out, float t, double* ms3) {
  auto* s = static_cast<SeqGpu*>(p); if (!s) return -1;
  double ms = 0; int r;
+ // 12-04: a pair's first call is index 1 (3x/4x ask 1/n first), so a new pair that starts at the midpoint is 2x. Before, n stayed 4
+ // after 4x -> 2x and every pair was asked for index 2 of 4 alone: DLSS-G's multi-frame then showed overlapping pictures for a while.
+ const bool newPair = aid != s->lastA || bid != s->lastB;
+ s->lastA = aid; s->lastB = bid;
+ if (newPair && t > 0.499f && t < 0.501f) s->n = 2;
  if (t > 0.499f && t < 0.501f && s->n == 2) r = s->gen(s->e, a, aid, b, bid, out, &ms);
  else {
   // n stays from the previous call while t fits it (4x asks 1/4, 2/4, 3/4 and 2/4 is also the midpoint)

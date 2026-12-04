@@ -27,12 +27,15 @@ std::wstring runtimeDir(const std::wstring& bundled) {
  return L"";
 }
 struct Dg final : SeqEngine {
- HMODULE mod = nullptr; DgCreate create = nullptr; DgInterp interp = nullptr; DgDestroy destroy = nullptr; DgInterpMf interpMf = nullptr; int n = 2;
+ HMODULE mod = nullptr; DgCreate create = nullptr; DgInterp interp = nullptr; DgDestroy destroy = nullptr; DgInterpMf interpMf = nullptr; int n = 2; uint64_t lastA = ~0ull, lastB = ~0ull;
  void* e = nullptr; int w = 0, h = 0; std::wstring rt; std::vector<uint8_t> ta, tb, to;
  ~Dg() override { if (e && destroy) destroy(e); }
  int process(const uint8_t* a, const uint8_t* b, int fw, int fh, int ch, float t, uint8_t* o, uint64_t aid, uint64_t bid) override {
   // 11-17 multi-frame: t = index/n. n stays from the previous pair while t fits it (4x keeps t=0.5 as index 2 of 4).
   auto fits = [&](int k) { float x = t * k; return std::fabs(x - std::round(x)) < 1e-3f && std::round(x) >= 1 && std::round(x) < k; };
+  // 12-04: a pair's first call is index 1, so a new pair that starts at the midpoint is 2x (n stayed 4 after 4x -> 2x: see seq_gpu.cpp)
+  if ((aid != lastA || bid != lastB) && std::fabs(t - 0.5f) < 1e-3f) n = 2;
+  lastA = aid; lastB = bid;
   if (!fits(n)) { int k = 2; while (k <= 6 && !fits(k)) k++; if (k > 6) return -4; n = k; }
   if (n > 2 && !interpMf) return -4;
   unsigned index = (unsigned)std::lround(t * n);
