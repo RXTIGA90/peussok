@@ -38,7 +38,7 @@ For more help, click **Guide** at the bottom left of the program, or read 설명
 ### Over a PC game
 
 1. Run the game **borderless** (windowed full screen). Exclusive full screen is not supported.
-2. In PEUSSOK's **Input** tab, set the input type to **Window** and pick the game window.
+2. In PEUSSOK's **Input** tab, set the input type to **Window** and pick the game window. You can also set it to **Monitor** and pick the monitor the game is on (the whole monitor is covered).
 3. Switch on **Show over the game (PC games)** or press **Ctrl+Alt+O**.
 4. Bring the game to the front and play. Bringing PEUSSOK to the front hides the overlay for a moment so you can change settings.
 
