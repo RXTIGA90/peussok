@@ -43,7 +43,6 @@ For more help, click **Guide** at the bottom left of the program, or read 설명
 4. Bring the game to the front and play. Bringing PEUSSOK to the front hides the overlay for a moment so you can change settings.
 
 - 2x is recommended for a 60 fps game. Going above the monitor's refresh rate adds delay.
-- Click → screen delay (RTX 5080, 60 fps game at 2x, the game alone 11.6 ms): RIFE 4.6 18-20 ms, FSR 3 20-21 ms.
 
 ## Which settings should I pick?
 
