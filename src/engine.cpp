@@ -133,6 +133,51 @@ bool vfg_installed()
 // The best picture that runs without more being installed: VFG on RTX 30, 40 and 50 when it is there, RIFE on other RTX cards, the light FSR 3 everywhere else.
 // RTX 30 too (vfg_ampere.cpp); on a 3070 VFG took 9.0 ms on screen against RIFE 4.6's 13.5 ms.
 int default_model() { return nvidia_rtx() >= 30 && vfg_installed() ? 9 : nvidia_rtx() ? 0 : 5; }
+// 1.1.1 (12-04 night, 4K replay of a GTA 6 subtitle scene, fast pans): each protection is recommended for a model only where it
+// measured better than off (text: 16x16 blocks around subtitles and elsewhere that match neither original; repair: smeared made
+// pictures). Filled in from the results; see 모델별-설정-시험결과-12-04.
+// Text (fixed protection, Peussok-text2): around subtitles / elsewhere / stroke error, off -> on:
+//   VFG 8.27/0.75/1.31 -> 8.43/0.79/1.28, DLSS FG 8.26/0.73/1.30 -> 8.41/0.77/1.28 (a little worse around: off),
+//   RIFE 4.6 7.87/0.84/2.08 -> 7.72/0.82/1.80, RIFE lite 6.79/0.87/1.36 -> 6.70/0.82/1.31, FSR 3 11.15/2.62/1.54 -> 11.07/2.63/1.36 (on),
+//   AMD FSR FG 30.9/26.7/1.06 -> 31.3/26.5/1.03 (no gain: off).
+// Face / motion fix: AMD FSR FG smeared made pictures 84% -> 41% (on, +4 ms); the others 0-0.4% either way, +4-5 ms (off).
+// HUD protection: no difference in the picture measured on any model; on costs 0.1-0.9 ms (VFG 30.6 -> 31.2, DLSS FG 35.0 -> 35.6).
+// 12-05 (user): VFG and DLSS FG, recommended with no protection at all, have it off too; the others keep it on with text protection.
+void protect_recommended(int model, int &hud, int &text, int &repair)
+{
+    hud = 1; text = 0; repair = 0;
+    switch (model)
+    {
+    case 0: case 11: case 5: text = 1; break; // RIFE 4.6, RIFE 4.15 lite, FSR 3
+    case 18: repair = 1; break;               // AMD FSR FG
+    case 9: case 12: hud = 0; break;          // VFG, DLSS FG: no protection
+    default: break;                           // others
+    }
+}
+// 1.1.1 (12-05): latency settings recommended per model, picked when the model is chosen (12-04 night, 4K 30 fps, 160 Hz, ms
+// from source to screen, balanced -> latency first / start early low / high):
+//   VFG 4x 30.4 -> 22.7 / 27.6 / 27.6, RIFE 4.6 4x 29.2 -> 22.5 / 26.6 / 26.6, RIFE lite 4x 30.1 -> 23.4 / 29.8 / 29.9: latency first;
+//   DLSS FG 4x 33.1 -> 33.1 / 32.9 / 32.9: nothing helps, even; FSR 3 2x 21.0 -> 20.8 / 18.4 / 15.3, AMD 2x 20.9 -> 21.1 / 19.0 / 15.7:
+//   start early high (they only make the middle frame, so they stay even). Broken pictures: 0% with every setting.
+void latency_recommended(int model, int &pace, int &early)
+{
+    pace = 1; early = 0;
+    switch (model)
+    {
+    // 12-05 (user): even for every model by default (latency first flickered with G-SYNC); latency first stays a choice
+    case 5: case 18: early = 2; break;        // FSR 3, AMD FSR FG
+    default: break;                           // DLSS FG, others
+    }
+}
+// 12-05: the home page presets follow the model too. Start early high is the "Instant" preset (time 20, margin 0.1 ms; time 20 and
+// 25 measured the same, 20.9 against 21.0 ms on FSR 3), the others "Balanced" (25, 0.1 ms). Time 50: +4 ms, never recommended.
+void latency_recommended_more(int model, int &share, int &margin_x10)
+{
+    int pace, early;
+    latency_recommended(model, pace, early);
+    share = early == 2 ? 20 : 25;
+    margin_x10 = 1;
+}
 // DLSS FG: NVIDIA's signed runtime in engines\dlssg on every card (on RTX 30 with dlssg_ampere.cpp).
 std::wstring dlssg_folder()
 {

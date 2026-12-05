@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// PEUSSOK uninstaller (1.1.0): removes the program folder (this file's folder), the shortcuts and the installed-apps entry.
+// PEUSSOK uninstaller (1.1.1): removes the program folder (this file's folder), the shortcuts and the installed-apps entry.
 // The settings and the NVIDIA VFG runtime (%LOCALAPPDATA%\Peussok) stay unless the person chooses to remove them.
 using System;
 using System.Diagnostics;
@@ -10,8 +10,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PEUSSOK Uninstall")]
 [assembly: AssemblyProduct("PEUSSOK")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 
 static class Uninstall
 {

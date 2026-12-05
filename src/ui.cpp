@@ -6,6 +6,7 @@
 // All of this runs on the window thread without the graphics card; the picture path has its own threads and its own device.
 #include "app.h"
 #include "screen.h"
+#include "overlay.h"
 #include "bench.h"
 #include "draw.h"
 #include "sys.h"
@@ -38,11 +39,12 @@ static bool glass; // Windows draws the blurred desktop behind the window
 #define SKY SECOND
 static const Ink CARD = ink(255, 255, 255, 14), CARD_HI = ink(255, 255, 255, 26), FIELD = ink(255, 255, 255, 20), FIELD_HI = ink(255, 255, 255, 38), EDGE = ink(255, 255, 255, 18), AMBER = ink(255, 190, 84), VIOLET = ink(184, 150, 255), CORAL = ink(255, 126, 110);
 enum { TOP = 44, RAIL = 84, PANEL_W = 404, DATA_H = 304, CARD_H = 136, GAP = 8, EDGE_PAD = 12 };
-enum { CARD_FPS, CARD_LATENCY, CARD_PACE, CARD_GEN, CARD_QUALITY, CARD_SOURCE, CARD_GPU, CARD_CPU, CARD_RAM, CARD_SCREEN, CARD_SPEC, CARDS };
+enum { CARD_FPS, CARD_LATENCY, CARD_PACE, CARD_GEN, CARD_QUALITY, CARD_SOURCE, CARD_GPU, CARD_CPU, CARD_RAM, CARD_SCREEN, CARD_SPEC, CARD_MAKE, CARDS }; // CARD_MAKE (1.1.1, bit 11): the making time, shown after latency
+static const int card_order[] = {CARD_FPS, CARD_LATENCY, CARD_MAKE, CARD_PACE, CARD_GEN, CARD_QUALITY, CARD_SOURCE, CARD_GPU, CARD_CPU, CARD_RAM, CARD_SCREEN, CARD_SPEC};
 enum { P_HOME, P_GENERATE, P_PICTURE, P_SCREEN, P_INPUT, P_SOUND, P_RECORD, P_DATA, P_THEME, P_BENCH, P_SETTINGS, PAGES };
 
 // ---- history: one value a second, two minutes ----
-enum { H_SHOWN, H_SOURCE, H_LATENCY, H_GPU, H_CPU, HISTORY_KINDS, HISTORY = 120 };
+enum { H_SHOWN, H_SOURCE, H_LATENCY, H_GPU, H_CPU, H_MAKE, HISTORY_KINDS, HISTORY = 120 };
 static float history[HISTORY_KINDS][HISTORY];
 static int history_n;
 static double peak_ms;
@@ -75,7 +77,7 @@ static std::wstring fmt(const wchar_t *f, ...)
     return t;
 }
 static std::wstring num1(float v, const wchar_t *f) { return v < 0 ? std::wstring(L"—") : fmt(f, (double)v); }
-enum { MK_POWER, MK_PRESETS, MK_MODEL, MK_MULT, MK_DEVICE, MK_FULL, MK_RECORD, MK_RAIL_SCREEN, MK_RAIL_SOUND, MK_RAIL_BENCH, MK_RAIL_GUIDE, MK_COUNT };
+enum { MK_POWER, MK_PRESETS, MK_MODEL, MK_MULT, MK_DEVICE, MK_FULL, MK_RECORD, MK_RAIL_SCREEN, MK_RAIL_SOUND, MK_RAIL_BENCH, MK_RAIL_GUIDE, MK_RHYTHM, MK_COUNT };
 static void mark(int i, float x, float y, float w, float h);
 static void set(volatile LONG &v, int x) { InterlockedExchange(&v, x); tuning_save(); }
 static void clip_to(float x, float y, float w, float h)
@@ -302,9 +304,10 @@ static bool rough(const ModelInfo &m) { return m.quality <= 3; }
 static std::wstring rhythm_desc()
 {
     const int f = model_by_id(tune.model)->family;
+    if (overlay_active() && !(f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3)) return tr(L"게임 위에 겹쳐 보는 동안은 지연이 가장 짧은 '지연 우선'으로 보여 줘요", L"While shown over a game, frames use Latency first (lowest latency)");
     if (!tune.pace && (f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3)) return tr(L"이 모델은 원본 사이 한가운데 프레임만 만들어서 '고르게'처럼 같은 간격으로 보여 줘요", L"This model only makes the middle frame, so frames are spaced evenly as with Even");
     return tune.pace ? tr(L"모든 프레임을 같은 간격으로 · 가장 부드럽지만 빠른 곳에 잔상이 생길 수 있어요", L"Same spacing for every frame: smoothest, may ghost at fast motion")
-                     : tr(L"생성 프레임을 원본 바로 앞에 짧게 · 지연이 짧아요 · G-SYNC에선 깜빡일 수 있어요", L"Made frames just before the source frame: lowest latency, may flicker");
+                     : tr(L"생성 프레임을 원본 바로 앞에 짧게 · 지연이 짧아요 · G-SYNC에선 깜빡이지 않게 간격을 맞춰요", L"Made frames just before the source frame: lowest latency; with G-SYNC spaced so it does not flicker");
 }
 static std::wstring sync_desc()
 {
@@ -313,13 +316,31 @@ static std::wstring sync_desc()
          : tune.sync == 1 ? tr(L"G-SYNC가 프레임마다 따라와요 · 지연이 짧아요", L"G-SYNC follows every frame, low latency")
                           : tr(L"기다리지 않아요 · 화면이 찢어질 수 있어요", L"Never waits, the picture may tear");
 }
+static std::wstring rec_pace()
+{
+    int pace, early;
+    latency_recommended((int)tune.model, pace, early);
+    return pace ? tr(L" · 이 모델 권장: 고르게", L" · recommended for this model: even") : tr(L" · 이 모델 권장: 지연 우선", L" · recommended for this model: latency first");
+}
+static std::wstring rec_early()
+{
+    int pace, early;
+    latency_recommended((int)tune.model, pace, early);
+    return early == 2 ? tr(L" · 이 모델 권장: 강", L" · recommended for this model: high") : early ? tr(L" · 이 모델 권장: 약", L" · recommended for this model: low") : tr(L" · 이 모델 권장: 끔", L" · recommended for this model: off");
+}
+static std::wstring rec_preset()
+{
+    int share, margin;
+    latency_recommended_more((int)tune.model, share, margin);
+    return share == 20 ? tr(L" · 이 모델 권장: 초저지연", L" · recommended for this model: Instant") : tr(L" · 이 모델 권장: 균형", L" · recommended for this model: Balanced");
+}
 static std::wstring early_desc()
 {
     std::wstring d = tune.early == 0 ? tr(L"원본이 다 들어온 뒤 만들어요 · 가장 정확해요", L"Starts after the whole frame arrived: most exact")
                    : tune.early == 1 ? tr(L"마지막 일부를 예측해서 먼저 시작해요 · 지연이 조금 줄어요", L"Guesses the last lines and starts earlier: a little less latency")
                                      : tr(L"더 많이 예측해서 먼저 시작해요 · 지연이 가장 짧고 화면 아래쪽은 덜 정확해요", L"Guesses more and starts earliest: lowest latency, bottom less exact");
     if (tune.early && num.ahead.get() > 50) d += tr(L" · 작동 중", L" (active)");
-    return d;
+    return d + rec_early();
 }
 static int preset_now()
 {
@@ -569,7 +590,7 @@ static void power(Col &c, float r)
     text(F_SMALL, on ? ACCENT_HI : SOFT, cx - r, cy + 28, 2 * r, 22, A_CENTER, on ? tr(L"눌러서 끄기", L"Click to turn off") : tr(L"눌러서 켜기", L"Click to turn on"));
     if (pressed(cx - r, cy - r, 2 * r, 2 * r)) app_generation(!on);
     c.y += 2 * r + 34;
-    std::wstring s = app.signal ? fmt(tr(L"지연 %.1f ms   ·   %dp %.0f fps 입력", L"Latency %.1f ms   ·   %dp %.0f fps input"), latency_shown(), app.current.h, app.current.fps) : app_status_line();
+    std::wstring s = !app.signal ? app_status_line() : latency_is_gen() ? fmt(tr(L"지연 %.1f ms · 생성 %.1f ms   ·   %dp %.0f fps 입력", L"Latency %.1f ms · making %.1f ms   ·   %dp %.0f fps input"), num.latency.get(), latency_shown(), app.current.h, app.current.fps) : fmt(tr(L"지연 %.1f ms   ·   %dp %.0f fps 입력", L"Latency %.1f ms   ·   %dp %.0f fps input"), num.latency.get(), app.current.h, app.current.fps);
     text(F_BODY, SOFT, c.x, c.y, c.w, 24, A_CENTER, s);
     c.y += 32;
 }
@@ -737,7 +758,7 @@ static void page_home(Col &c)
         c.y += 44;
     }
     const wchar_t *n[4] = {tr(L"초저지연", L"Instant"), tr(L"저지연", L"Fast"), tr(L"균형", L"Balanced"), tr(L"화질 우선", L"Quality")}, *ic[4] = {L"\xE945", L"\xEC4A", L"\xE9F5", L"\xE7B3"};
-    const wchar_t *a[4] = {tr(L"입력 지연이 가장 짧아요 · 화면 아래쪽은 덜 정확해요", L"Fastest response, bottom less exact"), tr(L"지연이 짧고 화면 깨짐이 적어요", L"Fast response, fewer artifacts"), tr(L"지연과 화질의 균형 (권장)", L"Good response and quality (default)"), tr(L"움직임이 가장 부드러워요 · 지연은 늘어요", L"Smoothest motion, slower response")};
+    const wchar_t *a[4] = {tr(L"입력 지연이 가장 짧아요 · 화면 아래쪽은 덜 정확해요", L"Fastest response, bottom less exact"), tr(L"지연이 짧고 화면 깨짐이 적어요", L"Fast response, fewer artifacts"), tr(L"지연과 화질의 균형", L"Good response and quality"), tr(L"움직임이 가장 부드러워요 · 지연은 늘어요", L"Smoothest motion, slower response")};
     int now = preset_now();
     float w = (c.w - 24) / 4;
     mark(MK_PRESETS, c.x, c.y, c.w, 84);
@@ -752,11 +773,13 @@ static void page_home(Col &c)
     }
     c.y += 90;
     bool waits = tune.model == 100, early = preset_early[now >= 0 ? now : 2] && waits; // these do not start early (1.0.5: 3x and 4x do)
-    text(F_SMALL, SOFT, c.x, c.y, c.w, 22, A_CENTER, waits ? std::wstring(tr(L"이 모델은 원본을 바로 보여 줘요", L"This model shows source frames at once")) : early ? std::wstring(tr(L"2배에서만 더 빨라져요", L"Faster with 2x only")) : now >= 0 ? std::wstring(a[now]) : std::wstring(tr(L"사용자 설정", L"Custom settings")));
+    text(F_SMALL, SOFT, c.x, c.y, c.w, 22, A_CENTER, waits ? std::wstring(tr(L"이 모델은 원본을 바로 보여 줘요", L"This model shows source frames at once")) : early ? std::wstring(tr(L"2배에서만 더 빨라져요", L"Faster with 2x only")) : (now >= 0 ? std::wstring(a[now]) : std::wstring(tr(L"사용자 설정", L"Custom settings"))) + rec_preset());
     c.y += 30;
     { // 1.0.5: frame rhythm on the home page too, with what it does
-        int hp = segment_row(c, L"\xE916", tr(L"프레임 리듬", L"Frame rhythm"), rhythm_desc(), {tr(L"고르게", L"Even"), tr(L"지연 우선", L"Latency first")}, tune.pace ? 0 : 1);
+        const float ry = c.y;
+        int hp = segment_row(c, L"\xE916", tr(L"프레임 리듬", L"Frame rhythm"), rhythm_desc() + rec_pace(), {tr(L"고르게", L"Even"), tr(L"지연 우선", L"Latency first")}, tune.pace ? 0 : 1);
         if (hp >= 0) set(tune.pace, hp == 0 ? 1 : 0);
+        mark(MK_RHYTHM, c.x, ry, c.w, c.y - ry - 6);
     }
     float my = c.y;
     model_card(c);
@@ -815,20 +838,24 @@ static void page_generate(Col &c)
     if (toggle(c.x + c.w - 58, y + 18 - card_more / 2, tune.on != 0)) app_generation(!tune.on);
     model_rows(c);
     multiplier(c);
-    heading(c, tr(L"지연", L"Latency"));
+    heading(c, tr(L"지연 · 모델마다 따로 저장", L"Latency (kept per model)"));
     double refresh = num.hz_mhz ? 1000000.0 / num.hz_mhz : 0, share = num.share.get();
     // 1.0.5: frame rhythm. Even: every picture the same time on screen, on one timeline (no flicker with G-SYNC, a game that drops
     // below 30 fps without stops); latency first: the made pictures right before the original, for "Generated frame time"
-    int p = segment_row(c, L"\xE916", tr(L"프레임 리듬", L"Frame rhythm"), rhythm_desc(), {tr(L"고르게", L"Even"), tr(L"지연 우선", L"Latency first")}, tune.pace ? 0 : 1);
+    int p = segment_row(c, L"\xE916", tr(L"프레임 리듬", L"Frame rhythm"), rhythm_desc() + rec_pace(), {tr(L"고르게", L"Even"), tr(L"지연 우선", L"Latency first")}, tune.pace ? 0 : 1);
     if (p >= 0) set(tune.pace, p == 0 ? 1 : 0);
     slider_row(c, L"\xE916", 10, tr(L"생성 프레임 표시 시간", L"Generated frame time"), tune.pace == 1 ? fmt(tr(L"고르게 · %.1f ms", L"even · %.1f ms"), share) : share > 0 ? fmt(L"%ld%% · %.1f ms%ls", tune.share, share, tune.sync && refresh > share ? tr(L" (<1주기)", L" (<1 refresh)") : L"") : fmt(L"%ld%%", tune.share), tr(L"짧으면 지연이 줄고 길면 움직임이 고르게 보여요", L"Shorter: less latency. Longer: smoother"), tune.share, 20, 50, 25);
     slider_row(c, L"\xE81C", 11, tr(L"여유 시간", L"Safety margin"), fmt(L"%.1f ms", tune.margin_x10 / 10.0), tr(L"늘리면 끊김이 줄고, 줄이면 지연이 짧아져요", L"Higher: steadier. Lower: less latency"), tune.margin_x10, 0, 30, 1);
     int e = segment_row(c, L"\xE945", tr(L"선행 생성", L"Start early"), early_desc(), {tr(L"끔", L"Off"), tr(L"약", L"Low"), tr(L"강", L"High")}, tune.early);
     if (e >= 0) set(tune.early, e);
-    heading(c, tr(L"생성 프레임 보호", L"Protecting made frames"));
-    switch_row(c, L"\xE7B5", tr(L"HUD 보호", L"HUD protection"), tr(L"고정된 HUD가 일그러지지 않게 해요. 대화창이 깨지면 끄세요", L"Keeps fixed HUD and text steady"), tune.hud);
-    switch_row(c, L"\xE8D2", tr(L"글자 보호", L"Text protection"), tr(L"자막·안내 문구가 뜨자마자 보호해요", L"Protects subtitles as soon as they appear"), tune.text);
-    switch_row(c, L"\xE77B", tr(L"얼굴·움직임 보정 (실험)", L"Face and motion fix (trial)"), tr(L"생성 프레임에서 움직임이 어긋난 부분을 바로잡아요", L"Fixes areas that do not match the motion"), tune.repair);
+    heading(c, tr(L"생성 프레임 보호 · 모델마다 따로 저장", L"Protecting made frames (kept per model)"));
+    // 1.1.1: each model keeps its own switches; the line says what this model is recommended (12-04 night tests)
+    int rh, rt, rr;
+    protect_recommended((int)tune.model, rh, rt, rr);
+    auto rec = [](int on) { return std::wstring(on ? tr(L" · 이 모델 권장: 켬", L" · recommended for this model: on") : tr(L" · 이 모델 권장: 끔", L" · recommended for this model: off")); };
+    switch_row(c, L"\xE7B5", tr(L"HUD 보호", L"HUD protection"), tr(L"고정된 HUD가 일그러지지 않게 해요", L"Keeps fixed HUD steady") + rec(rh), tune.hud);
+    switch_row(c, L"\xE8D2", tr(L"글자 보호", L"Text protection"), tr(L"자막·안내 문구를 보호해요", L"Protects subtitles") + rec(rt), tune.text);
+    switch_row(c, L"\xE77B", tr(L"얼굴·움직임 보정 (실험)", L"Face and motion fix (trial)"), tr(L"움직임이 어긋난 부분을 바로잡아요", L"Fixes areas off the motion") + rec(rr), tune.repair);
     slider_row(c, L"\xE8B2", 12, tr(L"장면 전환 감지", L"Scene cut detection"), tune.cut ? fmt(L"%ld", tune.cut) : tr(L"끔", L"Off"), tr(L"장면이 바뀔 때 겹쳐 보이면 값을 낮추세요", L"Lower it if scene cuts look blended"), tune.cut, 0, 96, 40);
     heading(c, L"RIFE");
     int f = segment_row(c, L"\xE7C2", tr(L"RIFE 모션 계산 해상도", L"RIFE motion size"), tr(L"낮을수록 빨라요. 자동은 PC 성능에 맞춰 정해요", L"Smaller is faster. Auto adapts to this PC"), {tr(L"자동", L"Auto"), L"1/2", L"1/4", L"1/8"}, tune.flow);
@@ -1047,6 +1074,16 @@ static void page_input(Col &c)
     {
         // a monitor or a window: nothing to choose, the picture comes as it is shown
         heading(c, tr(L"화면 캡처", L"Screen capture"));
+        { // 1.1.2: the picture laid over the game, input goes to the game (overlay.cpp)
+            row_right = 66;
+            float y = card_row(c, L"\xE7F4", tr(L"게임 위에 겹쳐 보기 (PC 게임)", L"Show over the game (PC games)"),
+                               tr(L"받는 창·모니터 바로 위에 생성된 화면을 겹쳐요. 마우스·키보드는 그대로 게임으로 가요. 프쏙 창을 앞으로 가져오면 잠시 숨어요 · Ctrl+Alt+O",
+                                  L"Lays the made picture right over the window or monitor taken. Mouse and keys still go to the game. Hidden while PEUSSOK's window is in front · Ctrl+Alt+O"));
+            if (toggle(c.x + c.w - 58, y + 18 - card_more / 2, app.overlay)) { app.overlay = !app.overlay; tuning_save(); }
+        }
+        if (app.overlay)
+            note(c, tr(L"게임은 '창 모드'나 '전체 창(보더리스)'으로 두세요. 독점 전체 화면 게임 위에는 겹칠 수 없어요. 게임에는 아무것도 넣지 않고 화면만 받아요",
+                       L"Run the game windowed or borderless: an exclusive full screen game cannot be covered. Nothing is put into the game; only its picture is taken"), 2);
         note(c, kind == 2 ? tr(L"리모트 플레이(PXPlay, PS Remote Play 등)나 PC 게임 창을 받아서 프레임 생성을 걸어요. 그 창만 받으니까 프쏙을 그 위에 전체 화면으로 띄워도 돼요",
                                L"Takes the window of remote play (PXPlay, PS Remote Play...) or a PC game. Only that window is taken, so PEUSSOK can cover it in full screen")
                           : tr(L"모니터 화면 전체를 받아서 프레임 생성을 걸어요. 같은 모니터에 프쏙을 전체 화면으로 띄우면, 프쏙 화면은 원격·녹화 프로그램에 보이지 않아요",
@@ -1211,7 +1248,7 @@ static void page_screen(Col &c)
 }
 static const wchar_t *card_name(int i)
 {
-    static const wchar_t *ko[CARDS] = {L"FPS", L"지연", L"프레임 간격", L"프레임 생성", L"화질", L"입력 소스", L"그래픽카드", L"CPU", L"메모리", L"화면 출력", L"사양"}, *en[CARDS] = {L"FPS", L"Latency", L"Frame pacing", L"Frame generation", L"Quality", L"Source", L"Graphics card", L"CPU", L"Memory", L"Display", L"Specs"};
+    static const wchar_t *ko[CARDS] = {L"FPS", L"지연", L"프레임 간격", L"프레임 생성", L"화질", L"입력 소스", L"그래픽카드", L"CPU", L"메모리", L"화면 출력", L"사양", L"생성 시간"}, *en[CARDS] = {L"FPS", L"Latency", L"Frame pacing", L"Frame generation", L"Quality", L"Source", L"Graphics card", L"CPU", L"Memory", L"Display", L"Specs", L"Making time"};
     return tr(ko[i], en[i]);
 }
 static void draw_card(int id, float x, float y, float w);
@@ -1227,14 +1264,17 @@ static void page_data(Col &c, bool popup)
 {
     heading(c, tr(L"보이는 데이터", L"Visible data"), tr(L"눌러서 숨기기·보이기", L"Click to show or hide"));
     float w = (c.w - 6) / 2;
-    for (int i = 0; i < CARDS; i++)
-        if (button(c.x + (float)(i % 2) * (w + 6), c.y + (float)(i / 2) * 38, w, 32, card_name(i), app.cards >> i & 1)) show_cards(app.cards ^ 1 << i);
+    for (int k = 0; k < CARDS; k++)
+    {
+        const int i = card_order[k];
+        if (button(c.x + (float)(k % 2) * (w + 6), c.y + (float)(k / 2) * 38, w, 32, card_name(i), app.cards >> i & 1)) show_cards(app.cards ^ 1 << i);
+    }
     c.y += (float)((CARDS + 1) / 2) * 38 + 4;
     if (button(c.x, c.y, w, 32, tr(L"모두 보기", L"Show all"))) show_cards((1 << CARDS) - 1);
     if (button(c.x + w + 6, c.y, w, 32, tr(L"모두 숨기기", L"Hide all"))) show_cards(0);
     c.y += 42;
     if (popup)
-        for (int i = 0; i < CARDS; i++)
+        for (int i : card_order)
             if (app.cards >> i & 1) { draw_card(i, c.x, c.y, c.w); c.y += CARD_H + GAP; }
     heading(c, tr(L"기록", L"Log"));
     row_right = 114;
@@ -1431,34 +1471,42 @@ static void page_record(Col &c)
 }
 static float panel_width();
 // ---- user guide: the window goes dark, one place at a time is lit and explained (Next / Back / Skip) ----
-enum { M_NONE = -1, M_POWER = MK_POWER, M_PRESETS = MK_PRESETS, M_MODEL = MK_MODEL, M_MULT = MK_MULT, M_DEVICE = MK_DEVICE, M_FULL = MK_FULL, M_RECORD = MK_RECORD, M_RAIL_SCREEN = MK_RAIL_SCREEN, M_RAIL_SOUND = MK_RAIL_SOUND, M_RAIL_BENCH = MK_RAIL_BENCH, M_RAIL_GUIDE = MK_RAIL_GUIDE, MARKS = MK_COUNT };
+enum { M_NONE = -1, M_POWER = MK_POWER, M_PRESETS = MK_PRESETS, M_MODEL = MK_MODEL, M_MULT = MK_MULT, M_DEVICE = MK_DEVICE, M_FULL = MK_FULL, M_RECORD = MK_RECORD, M_RAIL_SCREEN = MK_RAIL_SCREEN, M_RAIL_SOUND = MK_RAIL_SOUND, M_RAIL_BENCH = MK_RAIL_BENCH, M_RAIL_GUIDE = MK_RAIL_GUIDE, M_RHYTHM = MK_RHYTHM, MARKS = MK_COUNT };
 static float marks[MARKS][4];
 static bool marked[MARKS];
 static void mark(int i, float x, float y, float w, float h) { marks[i][0] = x; marks[i][1] = y; marks[i][2] = w; marks[i][3] = h; marked[i] = true; }
 static int guide = -1;   // the step shown, -1: none
+struct RailSpot { float y = 0, h = 0; const wchar_t *icon = L""; std::wstring name; bool known = false; };
+static RailSpot rail_spot[PAGES]; // the rail's tabs as last drawn
 struct GuideStep { int page, mark; const wchar_t *t_ko, *t_en, *b_ko, *b_en; };
 static const GuideStep guide_steps[] = {
     {P_HOME, M_NONE, L"프쏙에 오신 걸 환영해요", L"Welcome to PEUSSOK",
-     L"캡처보드로 받은 게임 화면의 프레임을 늘려서 더 부드럽게 보여 줘요. 30fps 게임은 60fps 이상으로 보여요.\n\n중요한 곳만 짧게 둘러볼게요.",
-     L"PEUSSOK shows your capture card's game picture with more frames: a 30 fps game looks like 60 fps or more.\n\nA short tour of the important places."},
+     L"게임 화면의 프레임을 늘려서 더 부드럽게 보여 줘요. 캡처보드로 받은 콘솔 게임도, PC 게임 창도 돼요. 30fps 게임은 60fps 이상으로 보여요.\n\n중요한 곳만 짧게 둘러볼게요.",
+     L"PEUSSOK shows a game with more frames: a console through a capture card or a PC game window. A 30 fps game looks like 60 fps or more.\n\nA short tour of the important places."},
     {P_INPUT, M_DEVICE, L"1. 입력 고르기", L"1. Choose the input",
-     L"콘솔이 연결된 캡처보드를 고르세요. 형식·해상도·초당 장수는 '자동'이 가장 좋아요. 리모트 플레이나 PC 게임은 입력 종류에서 '창'을 고르고 그 창을 고르면 돼요.", L"Choose the card your console is connected to and leave the format on Automatic. For remote play or a PC game, choose Window as the input type and pick its window."},
+     L"왼쪽 '입력' 탭이에요. 콘솔이 연결된 캡처보드를 고르세요. 형식·해상도·초당 장수는 '자동'이 가장 좋아요.\n\nPC 게임이나 리모트 플레이는 입력 종류에서 '창'을 고르고 그 창을 고르세요. '게임 위에 겹쳐 보기'를 켜면 게임 창 위에 바로 보여요.", L"The Input tab on the left. Choose the card your console is connected to and leave the format on Automatic.\n\nFor a PC game or remote play, choose Window as the input type and pick its window. Turn on Show over the game to see it right over the game window."},
     {P_HOME, M_POWER, L"2. 켜고 끄기", L"2. On and off",
-     L"가운데 원을 누르면 프레임 생성이 켜지고 꺼져요. 원 안에 보이는 fps와 원본 fps가 나와요.", L"Click the circle to switch frame generation on or off. It shows the frames you see and the source frames."},
+     L"가운데 원을 누르면 프레임 생성이 켜지고 꺼져요. 원 안에는 지금 보이는 fps와 원본 fps가 나와요. 단축키(기본 Ctrl+Alt+G)로도 돼요.", L"Click the circle to switch frame generation on or off. It shows the frames you see and the source frames. The hotkey (Ctrl+Alt+G by default) works too."},
     {P_HOME, M_PRESETS, L"3. 반응과 화질 고르기", L"3. Response or quality",
-     L"처음에는 '균형'을 쓰세요. 반응이 중요한 게임은 '초저지연', 부드러움이 중요하면 '화질 우선'이에요.", L"Start with Balanced. Instant for fast games, Quality for the smoothest motion."},
-    {P_HOME, M_MODEL, L"4. 모델", L"4. Model",
-     L"프레임을 만드는 방법이에요. '추천'이 붙은 모델을 쓰세요. NVIDIA VFG는 처음 고를 때 NVIDIA 파일을 받아요.", L"How the frames are made. Use the one marked Best here. NVIDIA VFG downloads NVIDIA's files the first time."},
-    {P_HOME, M_MULT, L"5. 배수", L"5. Multiplier",
-     L"원본 한 장을 몇 장으로 늘릴지예요. 30fps 게임은 2배면 60, 4배면 120fps가 돼요. 모니터 주사율을 넘지 않게 고르세요.", L"How many frames per source frame: 30 fps becomes 60 with 2x, 120 with 4x. Stay within your monitor's refresh rate."},
-    {P_HOME, M_FULL, L"6. 전체 화면", L"6. Full screen",
-     L"게임은 전체 화면에서 하세요. 지연이 가장 짧아요. F11로도 바꿀 수 있고, Esc로 나와요.", L"Play in full screen: it has the lowest latency. F11 switches, Esc leaves."},
-    {P_HOME, M_RECORD, L"7. 녹화", L"7. Recording",
-     L"보이는 화면 그대로 소리와 함께 MP4로 저장해요. 다시 누르면 멈춰요. Ctrl+Alt+R로도 돼요.", L"Saves what you see, with sound, as MP4. Click again to stop. Ctrl+Alt+R works too."},
-    {P_SCREEN, M_RAIL_SCREEN, L"8. 화면 설정", L"8. Display settings",
-     L"G-SYNC·FreeSync, HDR, 게임 화면 위 fps 표시는 여기 있어요. 소리·녹화 설정은 그 아래 탭에 있어요.", L"G-SYNC/FreeSync, HDR and the on-screen fps are here. Sound and recording have their own tabs below."},
-    {P_HOME, M_RAIL_BENCH, L"9. 내 컴퓨터에 맞추기", L"9. Fit it to this PC",
-     L"벤치마크가 이 컴퓨터에서 잘 도는 모델과 배수를 찾아 줘요. 처음 한 번 해 보세요.", L"The benchmark finds the model and multiplier that run well on this PC. Try it once."},
+     L"모델을 고르면 그 모델에 맞는 프리셋이 자동으로 골라져요 (아래 '이 모델 권장'). 반응이 중요한 게임은 '초저지연', 부드러움이 중요하면 '화질 우선'을 고르세요. 바꾼 값은 모델마다 기억해요.", L"Choosing a model picks the preset that suits it ('recommended for this model' below). Instant for fast games, Quality for the smoothest motion. Your choice is kept per model."},
+    {P_HOME, M_PRESETS, L"4. 지연을 줄이려면", L"4. For the lowest latency",
+     L"위 줄의 '지연'은 원본이 들어와서 화면에 나올 때까지의 시간이에요. 프리셋을 바꾸면 바로 달라져요. '생성'은 그래픽카드가 프레임을 만드는 시간이에요.\n\n지연을 줄이려면\n· '초저지연' 프리셋을 고르세요\n· 프레임 리듬을 '지연 우선'으로 (다음 단계)\n· 배수를 낮추세요 (4배 → 2배)\n· 전체 화면, G-SYNC·FreeSync를 켜세요",
+     L"'Latency' in the line above is the time from an original coming in to the screen: it changes as soon as you pick a preset. 'Making' is the time the graphics card takes to make the frames.\n\nFor the lowest latency\n· pick Instant\n· set the frame rhythm to Latency first (next step)\n· use a lower multiplier (4x → 2x)\n· play in full screen with G-SYNC / FreeSync on"},
+    {P_HOME, M_RHYTHM, L"5. 프레임 리듬", L"5. Frame rhythm",
+     L"'고르게'(기본)는 모든 프레임을 같은 간격으로 보여 줘서 가장 부드러워요.\n\n'지연 우선'은 프레임이 준비되는 대로 바로 보여 줘서 지연이 짧아요 (NVIDIA VFG·RIFE에서 약 7 ms). 대신 조금 덜 고르게 보여요.\n\n반응이 중요한 게임은 '지연 우선'을 고르세요.",
+     L"Even (the default) shows every frame at the same interval: the smoothest.\n\nLatency first shows each frame as soon as it is ready: shorter latency (about 7 ms with NVIDIA VFG and RIFE), a little less even.\n\nPick Latency first for games where response matters."},
+    {P_HOME, M_MODEL, L"6. 모델", L"6. Model",
+     L"프레임을 만드는 방법이에요. '추천'이 붙은 모델을 쓰세요. 모델을 고르면 그 모델에 맞는 권장 설정(지연·보호 기능)이 자동으로 들어가요.\n\nNVIDIA VFG·DLSS FG 파일은 프쏙에 함께 들어 있어서 따로 받을 필요가 없어요.", L"How the frames are made. Use the one marked Best here. Choosing a model also sets what suits it (latency and protection).\n\nThe NVIDIA VFG and DLSS FG files come with PEUSSOK: nothing to download."},
+    {P_HOME, M_MULT, L"7. 배수", L"7. Multiplier",
+     L"원본 한 장을 몇 장으로 늘릴지예요. 30fps 게임은 2배면 60, 4배면 120fps가 돼요. 모니터 주사율을 넘지 않게 고르세요 (60fps 게임은 2배).", L"How many frames per source frame: 30 fps becomes 60 with 2x, 120 with 4x. Stay within your monitor's refresh rate (2x for a 60 fps game)."},
+    {P_HOME, M_FULL, L"8. 전체 화면", L"8. Full screen",
+     L"게임은 전체 화면에서 하세요. 지연이 가장 짧아요. F11로도 바꿀 수 있고, Esc를 누르면 나와요.", L"Play in full screen: it has the lowest latency. F11 switches, Esc leaves."},
+    {P_HOME, M_RECORD, L"9. 녹화", L"9. Recording",
+     L"보이는 화면 그대로 소리와 함께 MP4로 저장해요. 다시 누르면 멈춰요. Ctrl+Alt+R로도 돼요. 그래픽카드 인코더를 써서 지연이 늘지 않아요.", L"Saves what you see, with sound, as MP4. Click again to stop. Ctrl+Alt+R works too. The graphics card's encoder is used, so latency does not grow."},
+    {P_SCREEN, M_RAIL_SCREEN, L"10. 화면 설정", L"10. Display settings",
+     L"G-SYNC·FreeSync, HDR, 게임 화면 위 fps·지연 표시는 여기 있어요. 소리·녹화 설정은 그 아래 탭에 있어요.", L"G-SYNC/FreeSync, HDR and the on-screen fps and latency are here. Sound and recording have their own tabs below."},
+    {P_HOME, M_RAIL_BENCH, L"11. 내 컴퓨터에 맞추기", L"11. Fit it to this PC",
+     L"홈의 '내 컴퓨터에 맞는 설정 찾기'나 왼쪽 '벤치마크'를 누르면 이 컴퓨터에서 잘 도는 모델과 배수를 찾아 줘요. 처음 한 번 해 보세요.", L"Find the best settings for this PC on the home page, or Benchmark on the left, finds the model and multiplier that run well on this PC. Try it once."},
     {P_HOME, M_RAIL_GUIDE, L"다 됐어요", L"All set",
      L"이 안내는 왼쪽 아래 '사용 가이드'에서 언제든 다시 볼 수 있어요. 자세한 내용은 설명서.txt에 있어요.", L"Open this tour again with Guide at the bottom left. More in the manual (설명서.txt / README.txt)."},
 };
@@ -1505,10 +1553,21 @@ static void guide_draw(float W, float H)
         box(hx, hy, hw, hh, 12, ink(0, 0, 0, 0), ACCENT, 2.5f);
     }
     else fill(0, 0, W, H, dark);
+    // a step on another page: its tab on the left is lit too, so it can be found again
+    const bool rail_mark = g.mark == M_RAIL_SCREEN || g.mark == M_RAIL_SOUND || g.mark == M_RAIL_BENCH || g.mark == M_RAIL_GUIDE;
+    if (g.page != P_HOME && !rail_mark && g.page < PAGES && rail_spot[g.page].known)
+    {
+        const RailSpot &r = rail_spot[g.page];
+        box(8, r.y, RAIL - 16, r.h, 10, CARD_HI, ACCENT, 2.5f);
+        float top = r.y + std::max(0.f, (r.h - 48) / 2);
+        text(F_ICON_BIG, ACCENT_HI, 0, top + 1, RAIL, 28, A_CENTER, r.icon);
+        text(F_SMALL, TEXT, 2, top + 28, RAIL - 4, 20, A_CENTER, r.name);
+    }
     // the card stays over the settings column (the game picture is a window of its own, nothing is drawn over it):
     // under the lit place where there is room, else over it
     float pw = panel_width(), ax = pw > 0 ? RAIL : 0, aw = pw > 0 ? pw : W;
-    float cw = std::min(380.f, aw - 24), chh = 226, cx = ax + (aw - cw) / 2, cy;
+    const float more = wcslen(tr(g.b_ko, g.b_en)) > 80 ? 96.f : 0.f; // 1.1.1: the latency step is longer
+    float cw = std::min(380.f, aw - 24), chh = 226 + more, cx = ax + (aw - cw) / 2, cy;
     if (!hole) cy = (H - chh) / 2;
     else if (hy + hh + 14 + chh < H - 8) cy = hy + hh + 14;
     else cy = hy - 14 - chh;
@@ -1516,7 +1575,7 @@ static void guide_draw(float W, float H)
     box(cx, cy, cw, chh, 14, theme_shade(1.2f), ACCENT, 1.5f);
     text(F_SMALL, SOFT, cx + 20, cy + 14, cw - 40, 20, A_LEFT, fmt(L"%d / %d", guide + 1, GUIDE_STEPS));
     text(F_BOLD, TEXT, cx + 20, cy + 36, cw - 40, 26, A_LEFT, tr(g.t_ko, g.t_en));
-    text(F_BODY, TEXT, cx + 20, cy + 68, cw - 40, 104, A_WRAP, tr(g.b_ko, g.b_en));
+    text(F_BODY, TEXT, cx + 20, cy + 68, cw - 40, 104 + more, A_WRAP, tr(g.b_ko, g.b_en));
     float by = cy + chh - 50;
     bool last = guide == GUIDE_STEPS - 1;
     if (!last && button(cx + 16, by, 96, 36, tr(L"건너뛰기", L"Skip"))) { gui.mode = MOVE; guide_go(-1); return; }
@@ -1642,7 +1701,7 @@ static void pace(double &avg, double &p99)
 static Ink step_color_of(int i) { const Ink c[5] = {SKY, ACCENT, VIOLET, ink(255, 255, 255, 90), AMBER}; return c[i]; }
 static void draw_card(int id, float x, float y, float w)
 {
-    static const wchar_t *icons[CARDS] = {L"\xEC4A", L"\xE916", L"\xE9D2", L"\xE945", L"\xE7B3", L"\xE7F4", L"\xE7F1", L"\xE950", L"\xE964", L"\xE7F8", L"\xE946"};
+    static const wchar_t *icons[CARDS] = {L"\xEC4A", L"\xE916", L"\xE9D2", L"\xE945", L"\xE7B3", L"\xE7F4", L"\xE7F1", L"\xE950", L"\xE964", L"\xE7F8", L"\xE946", L"\xE916"};
     bool h = hot(x, y, w, CARD_H);
     box(x, y, w, CARD_H, 12, h ? CARD_HI : CARD, EDGE);
     text(F_ICON, ACCENT, x + 12, y + 6, 20, 24, A_LEFT, icons[id]);
@@ -1676,9 +1735,10 @@ static void draw_card(int id, float x, float y, float w)
     }
     case CARD_LATENCY:
     {
-        big(live ? fmt(L"%.1f", latency_shown()) : L"—", L"ms");
+        big(live ? fmt(L"%.1f", num.latency.get()) : L"—", L"ms"); // 1.1.1 (12-05, user): arrival to screen; the making time has its own card
         spark(H_LATENCY, hx, y + 32, hw, 34, AMBER, history_top(H_LATENCY, 5) * 1.1f);
         double v[5] = {num.ready.get(), num.generate.get(), num.hud.get(), tune.margin_x10 / 10.0, num.share.get()}, total = 0, at = 0;
+        const int made_n = made_per_pair(); // made pictures a pair (12-05)
         for (double z : v) total += z;
         box(ix, y + 76, iw, 9, 4.5f, ink(255, 255, 255, 26));
         if (gen && total > 0.1)
@@ -1688,8 +1748,18 @@ static void draw_card(int id, float x, float y, float w)
                 at += v[i];
                 fill(a, y + 76, std::max(0.f, ix + iw * (float)(at / total) - a - 1), 9, step_color_of(i));
             }
-        text(F_SMALL, SOFT, ix, y + 90, iw, 20, A_LEFT, gen ? fmt(tr(L"변환 %.1f 생성 %.1f HUD %.1f 표시 %.1f", L"In %.1f · gen %.1f · HUD %.1f · show %.1f"), v[0], v[1], v[2], v[4]) : L"");
-        text(F_SMALL, SOFT, ix, y + 110, iw, 20, A_LEFT, !live ? L"" : latency_is_gen() ? fmt(tr(L"입력→화면 %.1f ms · 최대 %.1f ms", L"Arrival→screen %.1f ms · max %.1f ms"), num.latency.get(), peak_ms) : fmt(tr(L"최대 %.1f ms (입력→출력)", L"Max %.1f ms (arrival→present)"), peak_ms));
+        (void)made_n;
+        text(F_SMALL, SOFT, ix, y + 90, iw, 20, A_LEFT, gen ? fmt(tr(L"변환 %.1f · 생성 %.1f · 간격 %.1f", L"In %.1f · gen %.1f · each %.1f"), v[0], v[1], v[4]) : L"");
+        text(F_SMALL, SOFT, ix, y + 110, iw, 20, A_LEFT, !live ? L"" : gen ? fmt(tr(L"HUD %.1f · 최대 %.1f ms", L"HUD %.1f · max %.1f ms"), v[2], peak_ms) : fmt(tr(L"입력→화면 · 최대 %.1f ms", L"Arrival→screen · max %.1f ms"), peak_ms));
+        break;
+    }
+    case CARD_MAKE: // 1.1.1 (12-05, user): the engine's time for all the pictures between two originals
+    {
+        const bool on = live && latency_is_gen();
+        const int made_n = made_per_pair();
+        big(on ? fmt(L"%.1f", latency_shown()) : L"—", L"ms");
+        spark(H_MAKE, hx, y + 32, hw, 34, ACCENT, history_top(H_MAKE, 5) * 1.1f);
+        facts(ix, y + 72, iw, {{tr(L"만든 장수", L"Made"), on ? fmt(tr(L"%d장 (%d배)", L"%d (%dx)"), made_n, made_n + 1) : L"—"}, {tr(L"한 장", L"Each"), on ? fmt(L"%.1f ms", num.picture.get()) : L"—"}, {tr(L"모델", L"Model"), model_by_id(tune.model)->name}});
         break;
     }
     case CARD_PACE:
@@ -1774,7 +1844,7 @@ static void draw_data(float x, float y, float w, float h)
     scroll_max[1] = std::max(0.f, (float)rows * (CARD_H + GAP) + 6 - h);
     scroll[1] = std::min(scroll[1], scroll_max[1]);
     clip_to(x, y, w, h);
-    for (int k = 0; k < CARDS; k++)
+    for (int k : card_order)
     {
         if (!(app.cards >> k & 1)) continue;
         draw_card(k, x + (float)(i % cols) * (cw + GAP), y + GAP - scroll[1] + (float)(i / cols) * (CARD_H + GAP), cw);
@@ -1941,7 +2011,7 @@ static void backdrop(HWND w, bool on)
 }
 void ui_layout()
 {
-    if (!app.view) return;
+    if (!app.view || overlay_active()) return; // 1.1.2: the overlay places the picture
     static int had = -1;
     if (had != (int)app.fullscreen) { had = app.fullscreen; backdrop(app.window, !app.fullscreen); }
     if (app.fullscreen)
@@ -1989,6 +2059,7 @@ static void draw_rail(float H, bool popup)
     {
         bool on = i == P_BENCH ? app.bench_page && !popup : !app.bench_page && (popup || app.show_panel) && page == i;
         float at = i == P_SETTINGS ? H - 8 - step : y; // the last one, at the bottom
+        if (!popup) { rail_spot[i].y = at; rail_spot[i].h = step - 6; rail_spot[i].icon = ic[i]; rail_spot[i].name = tr(ko[i], en[i]); rail_spot[i].known = true; }
         if (!popup && i == P_SCREEN) mark(MK_RAIL_SCREEN, 8, at, RAIL - 16, step - 6);
         if (!popup && i == P_BENCH) mark(MK_RAIL_BENCH, 8, at, RAIL - 16, step - 6);
         if (rail_item(at, step - 6, ic[i], tr(ko[i], en[i]), on) && !bench_running) { go = i; if (on && !popup) go = PAGES; }
@@ -2364,7 +2435,8 @@ void ui_tick()
         bool live = app.signal || bench_running;
         history[H_SHOWN][at] = live ? (float)app_shown_fps() : 0;
         history[H_SOURCE][at] = live ? (float)app_source_fps() : 0;
-        history[H_LATENCY][at] = live ? (float)latency_shown() : 0;
+        history[H_LATENCY][at] = live ? (float)num.latency.get() : 0;
+        history[H_MAKE][at] = live && latency_is_gen() ? (float)latency_shown() : 0;
         history[H_GPU][at] = s.gpu;
         history[H_CPU][at] = s.cpu;
         history_n++;

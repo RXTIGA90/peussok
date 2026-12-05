@@ -4,6 +4,7 @@
 // the same monitor, over the window it takes the picture from. The sound is what the PC plays (loopback), for recordings only:
 // the PC already plays it itself.
 #include "screen.h"
+#include "overlay.h"
 #include "video.h"
 #include "hdrcap.h"
 #include <d3d11.h>
@@ -138,10 +139,11 @@ void screen_exclude_own(bool on)
     static int had = -1;
     if (GetEnvironmentVariableW(L"PKAPP_NO_EXCLUDE", nullptr, 0)) on = false; // tests: screenshots of the window
     struct S { DWORD how; } s = {on ? 0x11u /* WDA_EXCLUDEFROMCAPTURE */ : 0u};
+    // 1.1.2: the overlay lies over what is taken: always left out (it would take itself)
     EnumWindows([](HWND w, LPARAM p) -> BOOL {
         DWORD pid = 0;
         GetWindowThreadProcessId(w, &pid);
-        if (pid == GetCurrentProcessId())
+        if (pid == GetCurrentProcessId() && w != overlay_window())
         {
             DWORD now = 0;
             GetWindowDisplayAffinity(w, &now);
@@ -155,6 +157,18 @@ void screen_exclude_own(bool on)
 // ---- picture ----
 RECT ScreenCapture::area() const
 {
+    // 1.1.2: a window (Windows Graphics Capture, wgc.cpp) is taken from the top left of its inside, width a multiple of 8 and height
+    // even: where it is now on the desktop (it moves with the window; the overlay follows it). Minimized: none.
+    if (thread && path.rfind(L"window:", 0) == 0)
+    {
+        HWND hw = find_window(path.substr(7));
+        RECT client{};
+        POINT o = {0, 0};
+        if (!hw || IsIconic(hw) || !GetClientRect(hw, &client) || !ClientToScreen(hw, &o)) return RECT{};
+        const LONG w = client.right & ~7L, h = client.bottom & ~1L;
+        if (w < 64 || h < 64) return RECT{};
+        return RECT{o.x, o.y, o.x + w, o.y + h};
+    }
     AcquireSRWLockShared(&fl);
     RECT r = taken;
     ReleaseSRWLockShared(&fl);

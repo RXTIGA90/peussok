@@ -9,6 +9,7 @@ so a 30 fps game looks like 60 fps (or 120 fps), and a 60 fps game like 120 fps.
 
 - No OBS or other streaming program needed: just PEUSSOK.
 - No capture card? It also works on a remote play window (PS Remote Play, PXPlay) or a PC game window.
+- **For PC games it can lie right over the game window.** Mouse and keys still go to the game.
 - Free, and the full source is open.
 
 ## Download
@@ -34,6 +35,16 @@ Click **"More info → Run anyway"**.
 The first time, try **Find the best settings for this PC** on the home screen. It picks settings that run well on your PC.
 For more help, click **Guide** at the bottom left of the program, or read 설명서.txt (Korean) that comes with it.
 
+### Over a PC game
+
+1. Run the game **borderless** (windowed full screen). Exclusive full screen is not supported.
+2. In PEUSSOK's **Input** tab, set the input type to **Window** and pick the game window.
+3. Switch on **Show over the game (PC games)** or press **Ctrl+Alt+O**.
+4. Bring the game to the front and play. Bringing PEUSSOK to the front hides the overlay for a moment so you can change settings.
+
+- 2x is recommended for a 60 fps game. Going above the monitor's refresh rate adds delay.
+- Click → screen delay (RTX 5080, 60 fps game at 2x, the game alone 11.6 ms): RIFE 4.6 18-20 ms, FSR 3 20-21 ms.
+
 ## Which settings should I pick?
 
 **Model** (how the new pictures are made)
@@ -45,15 +56,25 @@ For more help, click **Guide** at the bottom left of the program, or read 설명
 | **RIFE 4.6 / RIFE 4.15 lite** | Most graphics cards, including AMD and Intel. Good picture. |
 | **FSR 3 / AMD FSR FG** | Light. Good for slower PCs and laptops. |
 
+Choosing a model puts in its **recommended settings** (latency preset, start early, protections).
+Your changes are kept per model. "Recommended for this model" in a setting's description shows the recommended value.
+
 **Multiplier** (how many pictures from one original)
 - 30 fps game: 2x = 60 fps, 4x = 120 fps
 - 60 fps game: 2x = 120 fps
 - No need to go above your monitor's refresh rate (Hz). On a 60 Hz monitor, 2x is enough for a 30 fps game.
 
 **Preset** (quick response or smooth picture first)
-- Start with **Balanced**.
+- Start with the model's recommendation (**Balanced** for NVIDIA VFG, DLSS FG and RIFE; **Instant** for FSR 3 and AMD FSR FG).
 - **Instant** for shooting and fighting games, where response matters.
 - **Quality** if you prefer the smoothest motion.
+
+**Frame rhythm**
+- **Even** (default): every frame at the same interval, the smoothest.
+- **Latency first**: each frame as soon as it is ready, shorter delay (about 7 ms with NVIDIA VFG and RIFE), a little less even.
+
+**Latency** in the line at the top of the home screen is the time from an original arriving to the screen, so it changes as soon as you change the preset or frame rhythm.
+**Making** beside it is the graphics card's time to make the frames (3 pictures at 4x, 1 at 2x).
 
 ## Features
 
@@ -65,6 +86,9 @@ For more help, click **Guide** at the bottom left of the program, or read 설명
 - **Text protection**: health bars, subtitles and other text stay sharp.
 - **Console HDR input**: if HDR is on at the console, color banding (in skies, for example) is reduced.
 - **Remote play and PC games**: choose "Window" or "Monitor" as the input, no capture card needed.
+- **Over the game**: the made picture lies right over a PC game window; input still goes to the game (Ctrl+Alt+O).
+- **Recommended settings per model**: choosing a model puts in what suits it, and your changes are kept per model.
+- **Guide**: the button at the bottom left points out the important places one by one (including how to cut delay).
 - **Most capture cards work**, including cheap USB ones.
 - If something goes wrong, the model is restarted or another one is used automatically.
 - Korean and English
@@ -92,8 +116,8 @@ Measured on: RTX 5080, 4K, 30 fps game, default settings, in ms
 - **A bigger multiplier adds more delay** (2x → 4x: about +9 ms). If response matters, use 2x.
 - A 60 fps game has less delay than the table.
 - DLSS 5 adds about 3-7 ms.
-- Setting **Frame rhythm** (Generate tab) to *Latency first* makes it shorter (4x: 26 → 20 ms), but a G-SYNC monitor may flicker.
-- The big "latency" number in the program is the time to make one new picture. The value used in this table is shown below it as "arrival → screen".
+- Setting **Frame rhythm** to *Latency first* makes it shorter (VFG 4x: 30 → 23 ms). It does not flicker on G-SYNC monitors.
+- **Latency** in the program is the value used in this table (arrival → screen). **Making** (the "Making time" card in the data) is the graphics card's time to make the frames.
 
 <details>
 <summary>Why is there a delay? (details)</summary>
@@ -158,6 +182,7 @@ If you try other capture cards or graphics cards, please share your results in [
 - **No picture?** Turn off HDCP in the console's settings (PS5: Settings → System → HDMI).
 - **No streaming.** To stream, use a program such as OBS separately.
 - **Full screen is faster than a window** (a window adds 7-11 ms).
+- **Over the game** works with borderless games only. While it is on, the frame rhythm switches to "Latency first".
 - In a quick camera turn, the edges of the screen (what comes in from outside) can be a little blurry.
 - Remote play pictures are compressed, so results are a little below a capture card.
 - On a card like the RTX 3070, a 60 fps game with DLSS 5 and frame generation together is too much. Frame generation then pauses and the DLSS 5 picture is shown as it is. 30 fps games can do both.

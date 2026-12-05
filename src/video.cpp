@@ -8,6 +8,7 @@
 #include "nr.h"
 #include "hdr.h"
 #include "rec.h"
+#include "overlay.h"
 #include <algorithm>
 #include <dwmapi.h>
 #include <atomic>
@@ -105,12 +106,13 @@ static const char hud_src[] =
     " bool quiet=rd>=2.0*me;bool core=CellR[id.xy].x>0&&dens>=8&&m>=0.3*max(1.0,n-s)&&quiet;uint mem=Mem[id.xy];mem=core?15u:(mem?mem-1u:0u);Mem[id.xy]=mem;ActOut[id.xy]=(core||(mem>0&&rd>=24&&quiet))?1u:0u;}"
     "RWTexture2D<float> BlockOut:register(u0);"
     "[numthreads(8,8,1)]void cs_block(uint3 id:SV_DispatchThreadID){if(id.x>=CW||id.y>=CH)return;float o=0;[unroll]for(int y=-5;y<=5;y++)[unroll]for(int x=-5;x<=5;x++){int2 p=clamp(int2(id.xy)+int2(x,y),int2(0,0),int2(CW-1,CH-1));if(ActR[p])o=max(o,saturate((6.0-length(float2(x,y)))/3.0));}BlockOut[id.xy]=o;}"
-    "cbuffer F:register(b2){uint useHud;uint useText;uint useFix;uint fpad;float2 full;float2 fpad2;};Texture2D<float2> FixM:register(t10);Texture2D<float2> FixW:register(t11);Texture2D<float4> Prev:register(t8);Texture2D<float> BlockR:register(t9);"
+    "cbuffer F:register(b2){uint useHud;uint useText;uint useFix;uint textClamp;float2 full;float2 fpad2;};Texture2D<float2> FixM:register(t10);Texture2D<float2> FixW:register(t11);Texture2D<float4> Prev:register(t8);Texture2D<float> BlockR:register(t9);"
     "float4 ps_compose(float4 p:SV_Position):SV_Target{int2 q=int2(p.xy);if(useHud&&MapR[q])return float4(Org[q].rgb,1);float3 g=Gen[q].rgb;"
     " if(useFix){float2 u=p.xy/full;float2 gs;FixW.GetDimensions(gs.x,gs.y);int2 n=int2(u*gs);float w=FixW.SampleLevel(lin,u,0).x;if(w>0.01){float2 f=FixM[n];float k=FixW[n].y;float3 a=Prev.SampleLevel(lin,(p.xy-0.5*f)/full,0).rgb,b=Org.SampleLevel(lin,(p.xy+0.5*f)/full,0).rgb;g=lerp(g,k<0.25?(a+b)*0.5:k<0.75?a:b,w);}}"
     " if(useText){int2 e=q/(int)STEP;float wt=BlockR.SampleLevel(lin,p.xy/(float2(CW,CH)*4.0*STEP),0);if(wt>0.0){float3 a=Prev[q].rgb,b=Org[q].rgb,v=abs(a-b);bool near=false;"
-    "  if(max(v.r,max(v.g,v.b))<=36.0/255.0){[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++)near=near||(Bits[clamp(e+int2(x,y),int2(0,0),int2(DW-1,DH-1))]&2u);}"
-    "  g=lerp(g,near?(a+b)*0.5:clamp(g,min(a,b)-8.0/255.0,max(a,b)+8.0/255.0),wt);}}"
+    "  if(max(v.r,max(v.g,v.b))<=6.0/255.0){[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++)near=near||(Bits[clamp(e+int2(x,y),int2(0,0),int2(DW-1,DH-1))]&2u);}"
+    "  float3 lo=min(a,b),hi=max(a,b);if(!near&&textClamp==2u){[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++){int2 r=clamp(q+int2(x,y)*2,int2(0,0),int2(full)-1);float3 c=Prev[r].rgb,d=Org[r].rgb;lo=min(lo,min(c,d));hi=max(hi,max(c,d));}}"
+    "  g=lerp(g,near?(a+b)*0.5:(textClamp?clamp(g,lo-8.0/255.0,hi+8.0/255.0):g),wt);}}"
     " return float4(g,1);}";
 
 static ID3DBlob *compile(const char *src, const char *entry, const char *target)
@@ -696,9 +698,30 @@ static void take_samples(const uint8_t *data, const VideoFormat &f)
     sample_now.resize(line * n);
     for (int i = 0; i < n; i++) memcpy(&sample_now[line * i], data + line * (i * 8 + 3), line);
 }
+// 12-05 (user, overlay over a browser: typing Korean, each syllable appeared only with the next key): a window or a monitor sends a
+// picture only when something changed, but the samples are one point in each 8x8 block, and a thin change (the letter being
+// composed, a caret) fell between them: the picture was left out as "the same", and shown only with the next bigger change. For
+// these inputs every pixel counts: sums of 16x16 blocks (sig_now), exact, since the picture is digital. The capture card keeps the
+// point samples (its noise).
+static std::vector<uint32_t> sig_now, sig_last; // the bits (a float sum from the card, a hash from memory)
+// 12-05: the same for a monitor taken into memory (turned, or on another card): a hash of every 16x16 block of the BGRA picture
+static void cpu_signature(const uint8_t *data, const VideoFormat &f)
+{
+    sig_now.clear();
+    if (f.pixel != Pixel::bgra || f.w < 16 || f.h < 16) return;
+    const int bw = (f.w + 15) / 16, bh = (f.h + 15) / 16;
+    sig_now.assign((size_t)bw * bh, 0);
+    for (int y = 0; y < f.h; y++)
+    {
+        const uint32_t *row = (const uint32_t *)(data + (size_t)f.w * 4 * y);
+        uint32_t *out = &sig_now[(size_t)(y / 16) * bw];
+        for (int x = 0; x < f.w; x++) out[x >> 4] = (out[x >> 4] ^ row[x]) * 16777619u;
+    }
+}
 // The same picture again, also when the console put a notice over the game: then it draws every picture anew, with a little noise.
 static bool same_picture()
 {
+    if (!sig_now.empty() && sig_now.size() == sig_last.size() && sig_now != sig_last) return false;
     const std::vector<uint8_t> &a = sample_now, &b = sample_last;
     if (a.size() != b.size()) return false;
     if (a == b) return true;
@@ -782,6 +805,7 @@ static bool change_format(const VideoFormat &f)
     fmt = f;
     cur = prev = -1;
     sample_last.clear();
+    sig_last.clear();
     last_source = 0;
     src_ms = f.fps > 10 ? 1000.0 / f.fps : 1000.0 / 60;
     num.w = W;
@@ -901,6 +925,7 @@ static void stream_upload(int i)
     stream.done |= 1u << i;
 }
 static double share_ms();
+static double vrr_slot(double want, int m); // 12-05, see below
 // Enough of the picture is there: the engine starts. rows: how many lines are converted.
 // 1.0.5: how many pictures per original the engine makes now (2: one made picture)
 static int engine_mult()
@@ -1216,6 +1241,51 @@ static const D3D11_BOX *gbox;
 static ID3D11RenderTargetView *small_rtv;
 static ID3D11PixelShader *ps_small;
 static const char ps_small_src[] = "Texture2D t:register(t0);float4 main(float4 p:SV_Position):SV_Target{return t.Load(int3(int2(p.xy)*8+3,0));}";
+// 12-05: every pixel of a 16x16 block, each with its own weight (a change that moves brightness between pixels still shows)
+static const char ps_sig_src[] = "Texture2D t:register(t0);float4 main(float4 p:SV_Position):SV_Target{int2 b=int2(p.xy)*16;float s=0;"
+    "[loop]for(int y=0;y<16;y++)[unroll]for(int x=0;x<16;x++){float3 c=t.Load(int3(b+int2(x,y),0)).rgb;s+=dot(c,float3(0.299,0.587,0.114))*(1.0+0.0625*x+0.03125*y);}return s;}";
+static ID3D11PixelShader *ps_sig;
+static ID3D11Texture2D *sig_rt, *sig_read;
+static ID3D11RenderTargetView *sig_rtv;
+static void gpu_signature() // inside gl, right after gpu_samples (same state)
+{
+    const int w = (W + 15) / 16, h = (H + 15) / 16;
+    D3D11_TEXTURE2D_DESC d{};
+    if (sig_rt) sig_rt->GetDesc(&d);
+    if (!sig_rt || (int)d.Width != w || (int)d.Height != h)
+    {
+        release(sig_rtv); release(sig_rt); release(sig_read);
+        d = {};
+        d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = d.ArraySize = 1; d.Format = DXGI_FORMAT_R32_FLOAT; d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        dev->CreateTexture2D(&d, nullptr, &sig_rt);
+        if (sig_rt) dev->CreateRenderTargetView(sig_rt, nullptr, &sig_rtv);
+        d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        dev->CreateTexture2D(&d, nullptr, &sig_read);
+        if (!ps_sig) ps_sig = make_ps(dev, ps_sig_src);
+    }
+    sig_now.clear();
+    if (!sig_rtv || !sig_read || !ps_sig) return;
+    D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
+    ID3D11ShaderResourceView *none = nullptr;
+    ID3D11RenderTargetView *nort = nullptr;
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vs_full, nullptr, 0);
+    ctx->PSSetShader(ps_sig, nullptr, 0);
+    ctx->PSSetShaderResources(0, 1, &srvPacked);
+    ctx->RSSetState(nullptr);
+    ctx->RSSetViewports(1, &vp);
+    ctx->OMSetRenderTargets(1, &sig_rtv, nullptr);
+    ctx->Draw(3, 0);
+    ctx->OMSetRenderTargets(1, &nort, nullptr);
+    ctx->PSSetShaderResources(0, 1, &none);
+    ctx->CopyResource(sig_read, sig_rt);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx->Map(sig_read, 0, D3D11_MAP_READ, 0, &m))) return;
+    sig_now.resize((size_t)w * h);
+    for (int y = 0; y < h; y++) memcpy(&sig_now[(size_t)y * w], (const uint8_t *)m.pData + (size_t)m.RowPitch * y, (size_t)w * 4);
+    ctx->Unmap(sig_read, 0);
+}
 static void gpu_samples() // inside gl
 {
     int w = W / 8, h = H / 8;
@@ -1349,7 +1419,8 @@ void video_alive(LONGLONG arrival)
     num.last_arrival = arrival;
 }
 ID3D11Device *video_device() { return dev; }
-void video_on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival) { on_picture(data, size, f, arrival); }
+static bool cpu_exact; // 12-05: the picture in memory comes from a monitor (turned, or on another card)
+void video_on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival, bool exact) { cpu_exact = exact; on_picture(data, size, f, arrival); cpu_exact = false; }
 static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival)
 {
     if (stop_all || f.pixel == Pixel::none || (!gsrc && size < frame_bytes(f))) return;
@@ -1365,7 +1436,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     if (!tex[0]) return;
     fmt.fps = f.fps;
     fmt.full = f.full;
-    if (InterlockedExchange(&forget_last, 0)) sample_last.clear();
+    if (InterlockedExchange(&forget_last, 0)) { sample_last.clear(); sig_last.clear(); }
     if (gsrc)
     {
         // into the input texture first (the samples are read from it); the conversion below takes it as if it had been uploaded
@@ -1381,6 +1452,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         }
         else ctx->CopySubresourceRegion(packed, 0, 0, 0, 0, gsrc, 0, gbox);
         gpu_samples();
+        gpu_signature(); // 12-05
         static int hdr_log = GetEnvironmentVariableW(L"PKAPP_HDRLOG", nullptr, 0) ? 1 : 0; // tests: the brightness that comes in
         static int hdr_n;
         if (hdr_log && (++hdr_n % 60 == 0 || hdr_n <= 3) && sample_now.size() >= 16)
@@ -1393,10 +1465,11 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         num.copy.add(ms_of(qpc() - c0));
         ReleaseSRWLockExclusive(&gl.l);
     }
-    else take_samples(data, f);
+    else { take_samples(data, f); if (cpu_exact) cpu_signature(data, f); else sig_now.clear(); }
     static const bool keep_repeats = GetEnvironmentVariableW(L"PKAPP_KEEP_REPEATS", nullptr, 0) != 0; // tests: every picture the card sends counts (a 30 fps game on 60 Hz as 60)
     if (!keep_repeats && same_picture()) { early_end(EARLY_NOTHING); stream.buffer = -1; return; } // the game has not drawn a new picture
     std::swap(sample_now, sample_last);
+    std::swap(sig_now, sig_last);
     num.sources = num.sources + 1;
     double gap = 0; // since the picture before
     if (last_source)
@@ -1511,7 +1584,16 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     {
         // a cut, or the camera jumping somewhere else: much more change than in the pictures before
         double &usual = usual_change, d = sample_difference(sample_of[slot], sample_of[cur]);
-        cut = d > level || d > 2.2 * std::max(usual, 8.0);
+        // 12-04 (user recording, a cutscene): after a quiet talk (change 4-8) the camera cut to a moving shot (20-37). Every pair of
+        // the new shot was more than 2.2x the old usual change, so 8-14 pairs in a row counted as cuts: originals only for 0.3-0.5 s
+        // (120 -> 75-100 fps on the counter). The first pair after a cut is the new shot's own motion: only the fixed level counts
+        // there while the new shot keeps moving that much. The usual change itself is not raised: it also decides the fast pairs
+        // (hard_pair: kept from the early start, 3x/4x care) and the next real cut; raising it at once made fast shots smear and break.
+        static bool new_shot;
+        const bool jump = d > 2.2 * std::max(usual, 8.0);
+        cut = d > level || (jump && !new_shot);
+        if (cut) new_shot = true;
+        else if (!jump) new_shot = false;
         usual = 0.9 * usual + 0.1 * std::min(d, 2 * usual + 1);
     }
     if (cut) { num.cuts = num.cuts + 1; static int every = GetEnvironmentVariableW(L"PKAPP_GTLOG", nullptr, 0) ? 1 : 0; if (every) logf("cut"); }
@@ -1600,6 +1682,23 @@ void video_engine_restart()
 // later: not waited for here; the mark to wait for (DLSS 5 follows on the same queue and waits once for both, nr_finish)
 static bool compose(int target, int made, int older, int original, UINT64 *later = nullptr)
 {
+    // 12-04: text protection broke the picture beside the letters with NVIDIA VFG (user, live GTA6; not HUD protection).
+    // Inside a text block a made pixel was held between the colours of the two originals at the same place. That fits
+    // models that blend (RIFE smears strokes: unreadable without it), not ones that follow the motion: where the picture
+    // behind the letters moves, the right colour is a moved one. So: 1 = held per pixel (RIFE, FSR), 0 = only the strokes
+    // come from the originals (VFG, DLSS FG), 2 = held within the colours around (5x5, every second pixel). PKAPP_TEXT_CLAMP: test.
+    // 12-04 night (replay of the user's subtitle scene, all six models): the hold mode hardly mattered (blocks beside subtitles that
+    // match neither original 12.4-13.1% in every mode, 8.4% off; elsewhere 5.4% against 0.75%). The cause was the averaging of the
+    // two originals "near a stroke": text blocks also wake on still, sharp parts of a game (bushes, a standing figure: 15-50% of the
+    // time), and a pixel that moved up to 36 levels was averaged there: a double picture. Averaged now only where the pixel did not
+    // move (6 levels): offline on the VFG recording 8.6% / 0.82% (off 8.4% / 0.75%), strokes still from the originals.
+    const int fam = engine_family();
+    static const int clamp_test = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_TEXT_CLAMP", v, 8) ? _wtoi(v) : -1; }();
+    // 12-04 night, with the averaging fixed: hold mode 1 still broke the picture around (RIFE 4.6 10.8% / 3.74% against 7.87 / 0.84
+    // off), mode 0 was better than off in every measure (RIFE 4.6 7.72 / 0.82, strokes 1.80 against 2.08; lite and FSR 3 alike).
+    // Mode 0 for every model now.
+    (void)fam;
+    const unsigned clamp_mode = clamp_test >= 0 ? (unsigned)clamp_test : 0u;
     bool hud = tune.hud && hud_sources >= 31, text = tune.text && text_pairs >= 1;
     bool fix = repair_on() && extra_both_ready();
     if (!hud && !text && !fix) return false;
@@ -1608,7 +1707,7 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     ID3D11ShaderResourceView *fm = nullptr, *fw = nullptr;
     if (fix) { extra_repair(ctx, srvTex[older], srvTex[original], srvTex[made]); extra_repair_views(&fm, &fw); }
     ID3D11ShaderResourceView *s[8] = {srvTex[made], srvTex[original], s_map, t_bits[text_turn].s, nullptr, nullptr, srvTex[older], t_block.s}, *none[10] = {}, *s2[2] = {fm, fw};
-    struct { UINT hud, text, fix, pad; float w, h, pad2[2]; } flags = {hud, text, fix, 0, (float)W, (float)H, {0, 0}};
+    struct { UINT hud, text, fix, clamp; float w, h, pad2[2]; } flags = {hud, text, fix, clamp_mode, (float)W, (float)H, {0, 0}};
     ID3D11Buffer *cb[2] = {cb_text, cb_flags};
     ctx->UpdateSubresource(cb_flags, 0, nullptr, &flags, 0, 0);
     ctx->PSSetConstantBuffers(1, 2, cb);
@@ -1664,7 +1763,10 @@ static bool newest_only() { return tune.sync == 3 && !free_run(); }
 // original (20% of the interval) as if it were a later moment: the motion went forward and back every pair (replay of a PS5 recording,
 // 2x: 1788 of 1800 steps off by over 4 ms, p95 18 ms; VFG, which makes any moment: 19). These show every picture evenly.
 static bool middle_only() { const int f = engine_family(); return f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3; }
-static bool even_mode() { return tune.pace == 1 || middle_only(); }
+// 1.1.2 (12-04, overlay over a 60 fps test game, click to screen): "even" made RIFE 4.6 42 ms and 86 shown fps, "latency first" 20 ms
+// and 120 (VFG 31 / 26 ms). Over a PC game the latency counts most: there the rhythm is always "latency first".
+static bool pace_even() { return tune.pace == 1 && !overlay_active(); }
+static bool even_mode() { return pace_even() || middle_only(); }
 static volatile bool multi2_off; // 12-03: no memory for the 2x pictures of a long pair
 static bool multi2_family(int f) { return f == FAMILY_VFG || f == FAMILY_RIFE; }
 static bool multi2_wanted() { static const bool off = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_TWO", e, 4) && e[0] == L'0'; }(); return !off && !multi2_off && multi2_family(engine_family()); } // PKAPP_TWO=0: tests
@@ -1867,7 +1969,7 @@ static double share_ms()
     }
     // without V-Sync a picture shown for less than a refresh may never be seen (composed) or only in part (variable refresh)
     if (no_line() && hz_ms > 0 && src_ms > 1.9 * hz_ms && base < hz_ms + 0.1) base = std::min(hz_ms + 0.1, src_ms * 0.5);
-    return base;
+    return vrr_slot(base, 2); // 12-05
 }
 // Where between the two originals a made picture lies. Shown at even spacing that is i / m; but the pictures are shown closer
 // together than that (the generated frame time), so a made picture shown `before` ms ahead of the original shows the moment
@@ -1889,7 +1991,7 @@ static float steady_phase(const Job &j, float p)
     if (force > 0) return (float)force;
     // only hard pairs while blends are found. (12-02: doing it always, "balanced", had fewer pixels outside both originals - 9.4% at
     // 0.5, 7.7% at 0.75 - but the motion it made uneven showed the double pictures more strongly on the screen: removed)
-    if (off || tune.pace != 1 || !j.hard || qpc() > blend_until || (f != FAMILY_RIFE && f != FAMILY_VFG) || video_tune) return p;
+    if (off || !pace_even() || !j.hard || qpc() > blend_until || (f != FAMILY_RIFE && f != FAMILY_VFG) || video_tune) return p;
     return 1.f - (1.f - p) * 0.5f;
 }
 static float phase_before(double before, float even)
@@ -1899,6 +2001,28 @@ static float phase_before(double before, float even)
     return (float)std::min(0.95, std::max(0.05, 1.0 - before / src_ms));
 }
 static double refresh_ms() { return num.hz_mhz > 0 ? 1000000.0 / num.hz_mhz : 0; }
+// 12-05 (user: "with G-SYNC on the screen flickers badly", latency first, now the recommendation for VFG and RIFE): with G-SYNC
+// following this program every refresh lasts as long as its picture, and the panel's brightness follows that length. Latency first
+// put the made pictures a refresh apart right before the original and left the original up for the rest (30 fps 4x at 160 Hz:
+// 6.35, 6.35, 6.35, 14.3 ms): the whole screen pulsed 30 times a second. Now the interval is cut into equal slots, as many as fit
+// at least a refresh apart (30 fps at 160 Hz: 5 of 6.67 ms); the made pictures take one slot each right before the original, as
+// before, and the original is shown again at the start of each slot it stays (the again list): every refresh 6.67 ms, about the
+// same latency. Where only m slots fit (60 fps 2x) that is even spacing. PKAPP_VRR_UNEVEN=1 (tests): as before.
+static bool vrr_slots()
+{
+    static const bool off = GetEnvironmentVariableW(L"PKAPP_VRR_UNEVEN", nullptr, 0) > 0;
+    return !off && !even_mode() && num.vrr == 2 && num.composed != 1 && (tune.sync == 1 || tune.sync == 3) && !video_tune && refresh_ms() > 0;
+}
+static volatile double slot_ms; // the slot in use (0: none), for the presenter
+static double vrr_slot(double want, int m)
+{
+    if (!vrr_slots() || src_ms <= 0 || want <= 0) { slot_ms = 0; return want; }
+    const int most = (int)(src_ms / (refresh_ms() + 0.1));
+    if (most < m) { slot_ms = 0; return want; }
+    const int n = std::max(m, std::min(most, (int)(src_ms / want))); // never shorter than wanted (nor than the time to make one)
+    slot_ms = src_ms / n;
+    return slot_ms;
+}
 // How long before the original a made picture is really on the screen. With V-Sync every picture takes whole refreshes:
 // the made one stays at least one refresh, whatever the schedule says.
 static double shown_before(double scheduled)
@@ -2065,6 +2189,30 @@ static bool alt_paused()
 }
 static double stage_sum[3]; static int stage_calls; // engine stages (copy in, model, copy out), PKAPP_STATS
 static float phase_now = 0.5f; // where the last made picture lies (DLSS 5 blends the originals with it)
+// 12-05 (user: "the latency shown looks wrong", VFG 4x: 1.3 ms beside "gen 9.9"): 3x / 4x engines make all the pictures of a pair
+// in the first call and hand the others out at once, so the average of the calls was a third of one picture's time. There the
+// pair's engine time over its pictures is counted instead (after the loop).
+static bool per_pair_picture;
+// 1.1.1 (12-05, user: "show only the real work"): the time from the call to its end also held the waits around the engine: the
+// copy of the originals in (with an early start it waits for the original still coming in), the other GPU work of the moment.
+// So "ultra low latency" showed more than "quality" with the same model. Now only the engine's own stages count (model and copy
+// out; DLSS FG and AMD FSR FG from GPU time stamps), VFG's pictures made ahead in the background are not counted as calls (their
+// time is the first call's), and the shown value is the low quarter of the last 48 pictures: the work without the GPU shared.
+static double pair_work; static int pair_calls;
+static void picture_add(double ms)
+{
+    static float ring[48]; static int count, at;
+    ring[at] = (float)ms; at = (at + 1) % 48; if (count < 48) count++;
+    float s[48];
+    for (int k = 0; k < count; k++) s[k] = ring[k];
+    std::nth_element(s, s + count / 4, s + count);
+    num.picture.add(s[count / 4]);
+}
+static void pair_work_start() { pair_work = 0; pair_calls = 0; }
+static void pair_work_end(int made) // made pictures of the pair
+{
+    if (pair_calls > 0) picture_add(engine_family() == FAMILY_DLSSG || use_alt ? pair_work / std::max(1, made) : pair_work / pair_calls);
+}
 static int engine_call(int a, uint64_t ida, int b, uint64_t idb, int out, float t)
 {
     phase_now = t;
@@ -2088,7 +2236,14 @@ static int engine_call(int a, uint64_t ida, int b, uint64_t idb, int out, float 
     if (!use_alt) d0 = qpc();
     int r = e.generate(a, ida, b, idb, out, t);
     if (!use_alt && !r && alt_ok) dlssg_took(ms_of(qpc() - d0));
-    if (!r) num.picture.add(ms_of(qpc() - g0)); // 1.0.4: one picture in the engine, the "latency" shown (as other programs show it)
+    if (!r)
+    {
+        const double wall = ms_of(qpc() - g0), model = e.stage_ms(1), in = e.stage_ms(0), out_ms = e.stage_ms(2);
+        const bool ahead = !use_alt && engine_family() == FAMILY_VFG && in == 0 && out_ms == 0; // made in the background before
+        const double work = model >= 0 ? model + std::max(0.0, out_ms) : wall;
+        if (per_pair_picture) { if (!ahead) { pair_work += work; pair_calls++; } }
+        else { picture_add(work); num.picture_wall.add(wall); }
+    }
     for (int k = 0; k < 3; k++) stage_sum[k] += e.stage_ms(k);
     stage_calls++;
     return r;
@@ -2246,6 +2401,7 @@ static DWORD WINAPI worker_main(void *)
                     // a picture is posted when it is made: spaced closer than they take to make, they bunch up again
                     double per = num.generate.get() / (j.m - 1);
                     if (per > each) each = std::min(per * 1.05, src_ms / j.m);
+                    each = vrr_slot(each, j.m); // 12-05: G-SYNC, latency first: equal slots
                     // 1.0.5: started early (3x, 4x): the first made picture now, from the picture as far as it is here (the rest guessed);
                     // the others after the last lines, from the whole picture, while the first one is on the screen. All of them before
                     // the last lines made the first one later than not starting early at all (10 ms of making, 5 ms of lines left).
@@ -2257,6 +2413,8 @@ static DWORD WINAPI worker_main(void *)
                     // then shown was as even, but 8 ms later.
                     float phase1 = 0;
                     double making = 0; // ms in the engine
+                    per_pair_picture = true; // 12-05
+                    pair_work_start();
                     if (j.early)
                     {
                         if (even_mode()) flip_gap(engine_ms + 0.3); // 1.0.5
@@ -2331,6 +2489,9 @@ static DWORD WINAPI worker_main(void *)
                             tot = mk_sum = gaps = 0; pairs = 0; stage_sum[0] = stage_sum[1] = stage_sum[2] = 0; stage_calls = 0;
                         }
                     }
+                    per_pair_picture = false;
+                    if (making > 0 && mk > 1) num.picture_wall.add(making / (mk - 1));
+                    if (making > 0 && mk > 1) pair_work_end(mk - 1); // 12-05: one picture's time, as shown
                     if (making > 0) engine_ms = 0.9 * engine_ms + 0.1 * std::min(50.0, making / (mk - 1)); // 1.0.5: one picture's time (early start)
                     if (n == mk - 1)
                     {
@@ -3065,7 +3226,7 @@ static DWORD WINAPI present_main(void *)
         return SUCCEEDED(hr);
     };
     uint64_t drawn = 0; // order of the picture that is already in the back buffer
-    LONGLONG last_present = 0, made_at = 0, again[4] = {}; // again: when the same picture is presented once more, see below
+    LONGLONG last_present = 0, made_at = 0, again[8] = {}; // again: when the same picture is presented once more, see below
     int again_n = 0;
     // 1.0.4: on game time, while a late game frame is awaited (a missed frame: the pictures that could not be on time are left out),
     // the last picture is shown again every step. With G-SYNC the panel then keeps refreshing every 8.3 ms instead of holding one
@@ -3075,12 +3236,12 @@ static DWORD WINAPI present_main(void *)
     auto keep_step = [&]() -> double { return keep_on && even_mode() && free_run() && num.composed != 1 && !video_tune ? ct_step_ms : 0; };
     LONGLONG keep_at = 0; // when the last picture is shown once more if nothing has come (only after ct_expect: the game is late)
     auto repeat = [&](LONGLONG due) { // shows the last picture again when it is time; true: look at the queue again
-        while (again_n && qpc() - again[0] > ticks_of(2)) { memmove(again, again + 1, sizeof(LONGLONG) * 3); --again_n; } // missed
-        if (!again_n || (due && due < again[0] + ticks_of(std::max(6.6, refresh_ms() + 0.1)))) return false; // a scan takes a refresh: nothing may be in the way of the next picture
+        while (again_n && qpc() - again[0] > ticks_of(2)) { memmove(again, again + 1, sizeof(LONGLONG) * 7); --again_n; } // missed
+        if (!again_n || (due && due < again[0] + ticks_of(refresh_ms() > 0 ? refresh_ms() + 0.1 : 6.6))) return false; // a scan takes a refresh: nothing may be in the way of the next picture
         LONGLONG left = again[0] - qpc();
         if (left > ticks_of(1.2) && !due) { WaitForSingleObject(item_wake, (DWORD)std::max(1.0, ms_of(left) - 1.0)); return true; }
         wait_until(again[0]);
-        memmove(again, again + 1, sizeof(LONGLONG) * 3);
+        memmove(again, again + 1, sizeof(LONGLONG) * 7);
         --again_n;
         if (last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made); present(); }
         return true;
@@ -3285,6 +3446,13 @@ static DWORD WINAPI present_main(void *)
         // second showing of the made picture. Shown again here, in the long gap after the original, the rate stays above that.
         again_n = 0;
         if (it.made) { if (!follows) made_at = last_present; }
+        else if (vrr_slots() && slot_ms > 0 && made_at && src_ms > 0) // 12-05: the original again at the start of each of its slots
+        {
+            const double slot = slot_ms, span = ms_of(made_at + ticks_of(src_ms) - last_present);
+            int n = std::min(7, (int)std::lround(span / slot) - 1);
+            while (n > 0 && span / (n + 1) < refresh_ms() + 0.1) --n;
+            for (int i = 1; i <= n; i++) again[again_n++] = last_present + ticks_of(span * i / (n + 1));
+        }
         else if (num.vrr == 2 && num.composed != 1 && (tune.sync == 1 || tune.sync == 3) && src_ms > 24 && src_ms < 60 && made_at && !video_tune)
         {
             LONGLONG next = made_at + ticks_of(src_ms);

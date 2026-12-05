@@ -8,6 +8,7 @@
 #include "rec.h"
 #include "nr.h"
 #include "screen.h"
+#include "overlay.h"
 #include <algorithm>
 #include <thread>
 #include <shellapi.h>
@@ -71,7 +72,7 @@ static void dump_picture(const uint8_t *d, size_t n, const VideoFormat &f)
 }
 static struct Sink : CaptureSink
 {
-    void on_video(const uint8_t *d, size_t n, const VideoFormat &f, LONGLONG arrival, double) override { video_on_picture(d, n, f, arrival); dump_picture(d, n, f); }
+    void on_video(const uint8_t *d, size_t n, const VideoFormat &f, LONGLONG arrival, double device_ms) override { video_on_picture(d, n, f, arrival, device_ms < 0); dump_picture(d, n, f); } // -1: a monitor (screen.cpp)
     void on_buffer(uint8_t *d, size_t n, const VideoFormat &f) override { video_buffer(d, n, f); }
     void on_stop() override { video_buffers_gone(); }
     void on_texture(ID3D11Texture2D *t, const D3D11_BOX &b, const VideoFormat &f, LONGLONG arrival) override { video_on_texture(t, b, f, arrival); }
@@ -86,9 +87,62 @@ struct Entry { const wchar_t *key; volatile LONG *v; int min, max; };
 static const Entry entries[] = {
     {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3},
     {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1},
-    {L"range", &tune.range, 0, 2}, {L"fit", &tune.fit, 0, 1}, {L"osd", &tune.osd, 0, 3}, {L"corner", &tune.corner, 0, 3}, {L"volume", &audio_volume, 0, 100}, {L"mute", &audio_mute, 0, 1}, {L"audio_delay", &audio_delay, 0, 300}, {L"rec_codec", &rec_codec_pref, 0, 2}, {L"rec_quality", &rec_quality, 0, 2}, {L"rec_sound", &rec_sound, 0, 1}, {L"rec_made", &rec_made, 0, 1}, {L"on", &tune.on, 0, 1}, {L"cards", &app.cards, 0, 0x7ff},
+    {L"range", &tune.range, 0, 2}, {L"fit", &tune.fit, 0, 1}, {L"osd", &tune.osd, 0, 3}, {L"corner", &tune.corner, 0, 3}, {L"volume", &audio_volume, 0, 100}, {L"mute", &audio_mute, 0, 1}, {L"audio_delay", &audio_delay, 0, 300}, {L"rec_codec", &rec_codec_pref, 0, 2}, {L"rec_quality", &rec_quality, 0, 2}, {L"rec_sound", &rec_sound, 0, 1}, {L"rec_made", &rec_made, 0, 1}, {L"on", &tune.on, 0, 1}, {L"cards", &app.cards, 0, 0xfff},
     {L"mine_hue", &mine_hue, 0, 359}, {L"mine_sat", &mine_sat, 0, 100}, {L"mine_base", &mine_base, 0, 359}, {L"mine_dark", &mine_dark, 0, 40}, {L"mine_glow", &mine_glow, 0, 120}};
 static LONG first[sizeof entries / sizeof entries[0]];
+// 1.1.1 (12-04): HUD protection, text protection and the face / motion fix are kept per model. The same switch helps one model
+// and hurts another (VFG: text protection made the picture beside subtitles break; RIFE 4.6 without it: subtitles unreadable).
+// A model never set by the user starts from its recommendation (protect_recommended, from the 12-04 night tests). The global keys
+// hud / text / repair stay what the model in use has (older versions and the test runs read and write those).
+// PKAPP_GLOBAL_PROTECT=1 (tests): only the global keys, as before.
+static bool global_protect() { static const bool g = GetEnvironmentVariableW(L"PKAPP_GLOBAL_PROTECT", nullptr, 0) > 0; return g; }
+static LONG protect_model = -1;
+static void protect_load(LONG model)
+{
+    protect_model = model;
+    if (global_protect()) return;
+    int hud, text, repair;
+    protect_recommended((int)model, hud, text, repair);
+    wchar_t k[32];
+    swprintf(k, 32, L"hud_m%ld", model); InterlockedExchange(&tune.hud, ini_int(k, hud) ? 1 : 0);
+    swprintf(k, 32, L"text_m%ld", model); InterlockedExchange(&tune.text, ini_int(k, text) ? 1 : 0);
+    swprintf(k, 32, L"repair_m%ld", model); InterlockedExchange(&tune.repair, ini_int(k, repair) ? 1 : 0);
+    int pace, early; // 1.1.1 (12-05): the frame rhythm and start early too
+    latency_recommended((int)model, pace, early);
+    swprintf(k, 32, L"pace_m%ld", model); InterlockedExchange(&tune.pace, ini_int(k, pace) ? 1 : 0);
+    swprintf(k, 32, L"early_m%ld", model); InterlockedExchange(&tune.early, [&] { int v = ini_int(k, early); return v < 0 || v > 2 ? early : v; }());
+    int share, margin; // 12-05: the generated frame time and margin as well (the home presets)
+    latency_recommended_more((int)model, share, margin);
+    swprintf(k, 32, L"share_m%ld", model); InterlockedExchange(&tune.share, [&] { int v = ini_int(k, share); return v < 20 || v > 50 ? share : v; }());
+    swprintf(k, 32, L"margin_m%ld", model); InterlockedExchange(&tune.margin_x10, [&] { int v = ini_int(k, margin); return v < 0 || v > 30 ? margin : v; }());
+}
+static void protect_save()
+{
+    if (global_protect()) return;
+    if (tune.model != protect_model) { protect_load(tune.model); return; } // the model was changed: its own values
+    wchar_t k[32];
+    swprintf(k, 32, L"hud_m%ld", (long)tune.model); ini_set(k, (int)tune.hud);
+    swprintf(k, 32, L"text_m%ld", (long)tune.model); ini_set(k, (int)tune.text);
+    swprintf(k, 32, L"repair_m%ld", (long)tune.model); ini_set(k, (int)tune.repair);
+    swprintf(k, 32, L"pace_m%ld", (long)tune.model); ini_set(k, (int)tune.pace);
+    swprintf(k, 32, L"early_m%ld", (long)tune.model); ini_set(k, (int)tune.early);
+    swprintf(k, 32, L"share_m%ld", (long)tune.model); ini_set(k, (int)tune.share);
+    swprintf(k, 32, L"margin_m%ld", (long)tune.model); ini_set(k, (int)tune.margin_x10);
+}
+static void protect_reset() // back to the recommendation of the model in use
+{
+    if (global_protect()) return;
+    int hud, text, repair;
+    protect_recommended((int)tune.model, hud, text, repair);
+    tune.hud = hud; tune.text = text; tune.repair = repair;
+    int pace, early;
+    latency_recommended((int)tune.model, pace, early);
+    tune.pace = pace; tune.early = early;
+    int share, margin;
+    latency_recommended_more((int)tune.model, share, margin);
+    tune.share = share; tune.margin_x10 = margin;
+    protect_model = tune.model;
+}
 void tuning_load()
 {
     for (size_t i = 0; i < sizeof first / sizeof first[0]; i++) first[i] = *entries[i].v;
@@ -101,6 +155,41 @@ void tuning_load()
     if (tune.pace >= 2) tune.pace = 1; // "balanced" / "auto" of 12-02 test builds: even
     tune.model = model_by_id(tune.model)->id;
     if (tune.model == 100) tune.model = default_model(); // no longer offered
+    // 12-05: every model saved its switches as soon as it was used, so a changed recommendation never reached anyone. Once: the
+    // per-model values of the listed models start again from today's recommendation.
+    // rec_ver 3 (12-05): the generated frame time and margin joined; values saved since rec_ver 2 are kept.
+    // rec_ver 4 (12-05, user): the frame rhythm starts even for every model again
+    const int was = global_protect() ? 4 : ini_int(L"rec_ver", 0);
+    if (was < 4)
+    {
+        for (int m : {9, 0, 11, 12, 5, 18})
+        {
+            int hud, text, repair, pace, early, share, margin;
+            protect_recommended(m, hud, text, repair);
+            latency_recommended(m, pace, early);
+            latency_recommended_more(m, share, margin);
+            wchar_t k[32];
+            swprintf(k, 32, L"pace_m%d", m); ini_set(k, pace);
+            if (was >= 3) continue;
+            swprintf(k, 32, L"share_m%d", m); ini_set(k, share);
+            swprintf(k, 32, L"margin_m%d", m); ini_set(k, margin);
+            if (was >= 2) continue;
+            swprintf(k, 32, L"hud_m%d", m); ini_set(k, hud);
+            swprintf(k, 32, L"text_m%d", m); ini_set(k, text);
+            swprintf(k, 32, L"repair_m%d", m); ini_set(k, repair);
+            swprintf(k, 32, L"pace_m%d", m); ini_set(k, pace);
+            swprintf(k, 32, L"early_m%d", m); ini_set(k, early);
+        }
+        ini_set(L"rec_ver", 4);
+    }
+    // 1.1.1 (12-05, user): the making time got its own card (bit 11) beside latency; it shows where latency was shown
+    if (!ini_int(L"cards_v2", 0))
+    {
+        if (app.cards >> 1 & 1) app.cards = app.cards | 1 << 11;
+        ini_set(L"cards", (int)app.cards);
+        ini_set(L"cards_v2", 1);
+    }
+    protect_load(tune.model);
     themes_load();
     if (ini_int(L"nr_steps", 0) != 2) // before 0.7.4 the strength meant whole layers
     {
@@ -128,6 +217,7 @@ void tuning_load()
     app.awake = ini_int(L"awake", 1) != 0;
     app.topmost = ini_int(L"topmost", 0) != 0;
     app.see_through = ini_int(L"see_through", 1) != 0;
+    app.overlay = ini_int(L"overlay", 0) != 0;
 }
 void tuning_reset_keys(std::initializer_list<const wchar_t *> keys)
 {
@@ -135,6 +225,7 @@ void tuning_reset_keys(std::initializer_list<const wchar_t *> keys)
         for (size_t i = 0; i < sizeof first / sizeof first[0]; i++)
             if (!wcscmp(entries[i].key, k)) InterlockedExchange(entries[i].v, first[i]);
     for (auto k : keys) if (!wcscmp(k, L"model")) tune.model = default_model();
+    for (auto k : keys) if (!wcscmp(k, L"text")) { protect_reset(); break; }
     tuning_save();
 }
 void tuning_reset()
@@ -143,6 +234,7 @@ void tuning_reset()
     for (size_t i = 0; i < sizeof first / sizeof first[0]; i++) InterlockedExchange(entries[i].v, first[i]);
     tune.on = on;
     tune.model = default_model();
+    protect_reset();
     app.want = VideoFormat();
     app.sound = app.awake = app.see_through = app.show_panel = app.show_data = true;
     app.topmost = false;
@@ -207,6 +299,7 @@ static void watch_above()
 void tuning_save()
 {
     if (bench_running) return; // the benchmark borrows the settings
+    protect_save();
     for (auto &e : entries) ini_set(e.key, (int)*e.v);
     ini_set(L"device", app.device);
     ini_set(L"sound_in", app.sound_in);
@@ -225,6 +318,7 @@ void tuning_save()
     ini_set(L"awake", app.awake);
     ini_set(L"topmost", app.topmost);
     ini_set(L"see_through", app.see_through);
+    ini_set(L"overlay", app.overlay);
     if (!GetEnvironmentVariableW(L"PKAPP_LANG", nullptr, 0)) ini_set(L"language", (int)app_language);
 }
 
@@ -243,6 +337,7 @@ void app_refresh_devices()
             if (name != d.name) ini_set(L"device_name", d.name);
         }
     if (known || app.devices.empty() || app.device.rfind(L"window:", 0) == 0) return; // a taken window is not in the list
+    if (screen_path(app.device)) { logf("app: chosen input not found: %ls", app.device.c_str()); for (auto &d : app.devices) if (screen_path(d.path) && d.path.rfind(L"window:", 0) != 0) logf("app:   have %ls", d.path.c_str()); }
     if (!app.device.empty() && !name.empty()) // the chosen card is unplugged: only the same one at another socket takes its place
     {
         for (auto &d : app.devices)
@@ -336,6 +431,8 @@ void app_hotkey()
     RegisterHotKey(app.window, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'R'); // recording
     UnregisterHotKey(app.window, 3);
     RegisterHotKey(app.window, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P'); // recording: pause / go on
+    UnregisterHotKey(app.window, 4);
+    RegisterHotKey(app.window, 4, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'O'); // 1.1.2: overlay mode on / off
 }
 // Recording the picture on or off; why it could not start is shown on the recording card.
 void app_video_record(bool on)
@@ -489,7 +586,7 @@ static void update_label()
         text = line;
         if (tune.osd >= 2)
         {
-            if (latency_is_gen()) swprintf(line, 200, tr(L"\n지연 %.1f ms · 입력→화면 %.1f ms", L"\nlatency %.1f ms · arrival→screen %.1f ms"), num.picture.get(), num.latency.get());
+            if (latency_is_gen()) swprintf(line, 200, tr(L"\n지연 %.1f ms · 생성 %.1f ms (%d장)", L"\nlatency %.1f ms · making %.1f ms (%d)"), num.latency.get(), latency_shown(), made_per_pair());
             else swprintf(line, 200, tr(L"\n지연 %.1f ms (입력→출력)", L"\nlatency %.1f ms (arrival→screen)"), num.latency.get());
             text += line;
             // how the picture reaches the screen: G-SYNC follows the pictures only when Windows does not compose them
@@ -540,6 +637,8 @@ static void watch()
     made = num.made_count;
     if (should && now - dead > 4000) { dead = now; video_engine_restart(); }
 }
+// 1.1.2: the overlay follows the game window (also on the 66 ms timer, so it keeps up while the window is moved)
+static void overlay_step() { RECT none{}; overlay_tick(app.overlay && screen.running(), screen.running() ? screen.area() : none); }
 static void tick()
 {
     count_rates();
@@ -551,6 +650,7 @@ static void tick()
     static ULONGLONG silent;
     bench_check();
     bool open = capture.running() || screen.running();
+    overlay_step();
     if (!screen.running()) screen_exclude_own(false);
     else
     {
@@ -608,6 +708,7 @@ static void tick()
     {
         said = GetTickCount64();
         logf("stats screen=%.2f %s", num.on_screen.get(), nr_stats().c_str());
+        logf("stats gen_shown=%.2f picture=%.2f picture_wall=%.2f made=%d", latency_shown(), num.picture.get(), num.picture_wall.get(), made_per_pair());
         logf("stats src=%.1f shown=%.1f lat=%.2f copy=%.2f ready=%.2f gen=%.2f hud=%.2f made=%.2f share=%.2f early=%.0f%% ahead=%.0f%% every=%.1f | sources=%lld made=%lld skipped=%lld dropped=%lld late=%lld cuts=%lld flow=%ld audio=%.0fms gaps=%lld gpu=%.0f%% vrr=%ld composed=%ld dwm=%.0f slow=%d",
              source_fps, shown_fps, num.latency.get(), num.copy.get(), num.ready.get(), num.generate.get(), num.hud.get(), num.made.get(), num.share.get(), num.early.get(), num.ahead.get(), num.interval.get(), (long long)num.sources, (long long)num.made_count,
              (long long)num.skipped, (long long)num.dropped, (long long)num.late, (long long)num.cuts, num.flow, audio_buffer_ms(), (long long)audio_gaps, (double)sys_live().gpu, (long)num.vrr, (long)num.composed, app_compose_hz(), (int)app_compose_slow());
@@ -662,6 +763,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b)
     case WM_HOTKEY:
         if (a == 2) app_video_record(!rec_on());
         else if (a == 3) { rec_pause(!rec_paused()); InvalidateRect(app.window, nullptr, FALSE); }
+        else if (a == 4) { app.overlay = !app.overlay; tuning_save(); InvalidateRect(app.window, nullptr, FALSE); }
         else app_generation(!tune.on);
         return 0;
     case WM_KEYDOWN:
@@ -676,7 +778,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b)
         return 0;
     case WM_SYSCHAR: if (a == VK_RETURN) return 0; break;
     case WM_TIMER:
-        if (a == 2) { ui_animate(); return 0; }
+        if (a == 2) { ui_animate(); overlay_step(); return 0; }
         tick();
         if (app.fullscreen && !ui_open() && GetTickCount64() - moved > 2000 && GetForegroundWindow() == w) SetCursor(nullptr);
         return 0;

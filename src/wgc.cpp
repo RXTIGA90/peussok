@@ -12,6 +12,7 @@
 #include <algorithm>
 
 // tests (PKAPP_SCRTIME): how long each step of a screen picture takes
+static bool wgc_stats_on() { static const bool on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) > 0; return on; }
 struct StepTimes
 {
     double sum[5] = {}; int n = 0; const char *name;
@@ -34,6 +35,7 @@ static const GUID IID_Item = {0x79C3F95B, 0x31F7, 0x4EC2, {0xA4, 0x64, 0x63, 0x2
 static const GUID IID_PoolStatics2 = {0x589B103F, 0x6BBC, 0x5DF5, {0xA9, 0x91, 0x02, 0xE2, 0x8B, 0x3B, 0x66, 0xD5}};
 static const GUID IID_Session2 = {0x2C39AE40, 0x7D2E, 0x5044, {0x80, 0x4E, 0x8B, 0x67, 0x99, 0xD4, 0xCF, 0x9E}};
 static const GUID IID_Session3 = {0xF2CDD966, 0x22AE, 0x5EA1, {0x95, 0x96, 0x3A, 0x28, 0x93, 0x44, 0xC3, 0xBE}};
+static const GUID IID_Session5 = {0x67C0EA62, 0x1F85, 0x5061, {0x92, 0x5A, 0x23, 0x9B, 0xE0, 0xAC, 0x09, 0xCB}}; // MinUpdateInterval (Windows 11 24H2)
 static const GUID IID_Access = {0xA9B3D012, 0x3DF2, 0x4EE3, {0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1}};
 static const GUID IID_Closable = {0x30D5A829, 0x7FA4, 0x4026, {0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E}};
 static const GUID IID_Handler = {0x51A947F7, 0x79CF, 0x5A3E, {0xA3, 0xA5, 0x12, 0x89, 0xCF, 0xA6, 0xDF, 0xE8}}; // TypedEventHandler<Direct3D11CaptureFramePool, Object>
@@ -67,6 +69,11 @@ struct Session3 : IInspectable
 {
     virtual HRESULT STDMETHODCALLTYPE get_IsBorderRequired(boolean *v) = 0;
     virtual HRESULT STDMETHODCALLTYPE put_IsBorderRequired(boolean v) = 0;
+};
+struct Session5 : IInspectable
+{
+    virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(int64_t *v) = 0; // TimeSpan, 100 ns
+    virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(int64_t v) = 0;
 };
 struct Pool : IInspectable
 {
@@ -191,6 +198,19 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
             if (SUCCEEDED(session->QueryInterface(wgc::IID_Session2, (void **)&s2))) { s2->put_IsCursorCaptureEnabled(false); s2->Release(); }
             wgc::Session3 *s3 = nullptr;
             if (SUCCEEDED(session->QueryInterface(wgc::IID_Session3, (void **)&s3))) { s3->put_IsBorderRequired(false); s3->Release(); } // no yellow frame
+            // 1.1.2: a game window at 60 fps gave only about 53 frames a second (12-04, lat_game): Windows keeps a minimum time between
+            // captured frames. Asked to be as short as it allows (1 ms), so every frame of the game arrives.
+            wgc::Session5 *s5 = nullptr;
+            if (SUCCEEDED(session->QueryInterface(wgc::IID_Session5, (void **)&s5)))
+            {
+                int64_t was = -1;
+                s5->get_MinUpdateInterval(&was);
+                wchar_t v[16] = L"";
+                const int64_t want = GetEnvironmentVariableW(L"PKAPP_WGC_MIN", v, 16) ? _wtoi64(v) : 10000;
+                const HRESULT h5 = s5->put_MinUpdateInterval(want);
+                logf("wgc: shortest time between frames %.2f -> %.2f ms (%08lx)", was / 1e4, want / 1e4, (unsigned long)h5);
+                s5->Release();
+            }
             hr = session->StartCapture();
         }
         if (FAILED(hr))
@@ -208,7 +228,14 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
                 if (!IsWindow(hw)) break;
                 WaitForSingleObject(ev, added ? 100 : 4);
                 wgc::Frame *f = nullptr;
-                for (wgc::Frame *g = nullptr; SUCCEEDED(pool->TryGetNextFrame(&g)) && g;) { out_(f); f = g; g = nullptr; } // all that waits: the newest
+                static int n_got, n_skip; static double age_sum; static LONGLONG said_at;
+                for (wgc::Frame *g = nullptr; SUCCEEDED(pool->TryGetNextFrame(&g)) && g;) { if (f) n_skip++; out_(f); f = g; g = nullptr; } // all that waits: the newest
+                if (f && wgc_stats_on())
+                {
+                    int64_t tt = 0; f->get_SystemRelativeTime(&tt); n_got++;
+                    age_sum += ms_of(qpc() - (LONGLONG)((double)tt * (double)qpc_freq / 1e7));
+                    if (ms_of(qpc() - said_at) > 2000) { logf("stats wgc frames=%d skipped=%d age=%.2f ms", n_got, n_skip, age_sum / n_got); n_got = n_skip = 0; age_sum = 0; said_at = qpc(); }
+                }
                 if (!f)
                 {
                     if (have && ms_of(qpc() - sent) > 250) { sink->on_alive(qpc()); sent = qpc(); } // nothing new (minimized, a still picture)

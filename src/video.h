@@ -47,6 +47,7 @@ extern Tuning tune;
 struct Numbers // for the window; all read without locks
 {
     Smooth ahead, early, copy, ready, generate, hud, made, share, latency, interval; // ms
+    Smooth picture_wall; // 12-05: the old way (the call from start to end), PKAPP_STATS only
     Smooth picture; // ms, 1.0.4: the time to make one picture (the engine), shown as the latency of generation as other programs show it
     Smooth on_screen; // ms, 1.0.4 tests: arrival of an original until the refresh that really showed it (DXGI frame statistics)
     volatile LONG flow = 0, w = 0, h = 0, engine_model = -1, engine_state = 0, engine_w = 0, engine_h = 0, too_slow = 0, monitor_h = 0, view_w = 0, view_h = 0, lat_peak = 0; // lat_peak: us, largest since the reader set it to 0
@@ -57,15 +58,15 @@ struct Numbers // for the window; all read without locks
     volatile LONG ring[256]{}, ring_next = 0; // how long each picture stayed on screen in us, bit 30 = made picture
 };
 extern Numbers num;
-// 1.0.4 (12-03): the latency people see is the time to make one picture, as other frame generation programs show it.
-// Arrival of an original until the screen (num.latency, more than that) is shown beside it. Without generation it is the only one.
+// 1.0.4 (12-03) showed the time to make one picture as the big number. 1.1.1 (12-05, user): the big number is the time to make
+// all the pictures of a pair (4x: 3, 3x: 2, 2x: 1); arrival of an original until the screen (num.latency) is shown small below it.
 inline bool latency_is_gen() { return tune.on && num.engine_state == 2 && num.picture.get() > 0; }
-inline double latency_shown() { return latency_is_gen() ? num.picture.get() : num.latency.get(); }
+double latency_shown(); // after video_mult_now below
 enum { RING_MADE = 1 << 30 };
 
 bool video_start(HWND window);
 void video_stop();
-void video_on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival); // capture thread
+void video_on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival, bool exact = false); // capture thread; exact: a monitor (digital, every pixel counts)
 void video_on_texture(ID3D11Texture2D *src, const D3D11_BOX &box, const VideoFormat &f, LONGLONG arrival); // the same, the picture already on the card
 void video_alive(LONGLONG arrival); // nothing new came, but the input is there
 ID3D11Device *video_device();      // the frame device (protected for use from several threads)
@@ -77,6 +78,13 @@ std::string video_engine_error();
 std::string video_nr_error(); // empty: ready or off
 IDXGIAdapter1 *video_adapter();
 int video_mult_now(); // 12-03: the multiplier really used, after lowering it to the monitor
+inline int made_per_pair() // pictures made between two originals (12-05)
+{
+    const ModelInfo *m = model_by_id((int)tune.model);
+    int n = (m && m->multi ? (tune.mult < video_mult_now() ? (int)tune.mult : video_mult_now()) : 2) - 1;
+    return n < 1 ? 1 : n;
+}
+inline double latency_shown() { return latency_is_gen() ? num.picture.get() * made_per_pair() : num.latency.get(); }
 void gpu_wake(const char *why); // gpuwake.cpp: a graphics card at a low clock while made pictures are slow
 extern void (*video_hook)(int made, int older, int newer); // tests: called after every made picture
 extern bool video_even;                                    // tests: even times

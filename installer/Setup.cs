@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// PEUSSOK installer (1.1.0). One file: the program is a zip inside this exe (resource "payload.zip").
+// PEUSSOK installer (1.1.1). One file: the program is a zip inside this exe (resource "payload.zip").
 // Per user, no administrator rights: %LOCALAPPDATA%\Programs\Peussok, Start menu + desktop shortcut, an entry in Windows' installed apps.
 // The NVIDIA VFG runtime (payload folder "nvidia-vfg") goes to %LOCALAPPDATA%\Peussok\nvidia-vfg, where the installed program looks for it.
 // Settings (%LOCALAPPDATA%\Peussok) are kept on update and on uninstall.
@@ -18,12 +18,12 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PEUSSOK Setup")]
 [assembly: AssemblyProduct("PEUSSOK")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 
 static class Setup
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.1.1";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Peussok";
     static string DefaultDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Peussok"); } }
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Peussok"); } }

@@ -29,6 +29,7 @@ struct AppState
     bool recording = false;      // numbers to a CSV file
     int start_on = 0, start_full = 0; // when the program starts: 0 as it was last, 1 on / full screen, 2 off / window
     bool awake = true, topmost = false, see_through = true; // keep the monitor on; the window above others; the desktop shines through
+    bool overlay = false;        // 1.1.2: with a window or monitor input, the picture over the game (overlay.cpp)
 };
 extern AppState app;
 void app_open();                     // (re)open the chosen device with the wanted format

@@ -47,6 +47,9 @@ private:
 };
 bool vfg_installed(); // NVIDIA's VFG runtime is on this PC
 int default_model();
+void protect_recommended(int model, int &hud, int &text, int &repair); // 1.1.1: per model, from the 12-04 night tests
+void latency_recommended(int model, int &pace, int &early); // 1.1.1: frame rhythm (1 even, 0 latency first) and start early, per model
+void latency_recommended_more(int model, int &share, int &margin_x10); // and the generated frame time and margin: one of the home presets
 int nvidia_rtx(); // 0 no, 1 unknown generation, 20, 30, 40, 50
 std::wstring dlssg_folder(); // engines\dlssg
 void vfg_ampere_prepare(); // NVIDIA VFG on RTX 30 (vfg_ampere.cpp)
