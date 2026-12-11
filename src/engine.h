@@ -14,6 +14,9 @@ struct ModelInfo
 extern const ModelInfo models[];
 extern const int model_count;
 const ModelInfo *model_by_id(int id);
+// 1.1.2 dual GPU: the card the pictures are made on (video.cpp picks it). The Vulkan engines (RIFE, FSR 3) number the cards
+// their own way, so open() tries them until the engine's card is this one.
+void engine_want_gpu(const uint8_t *luid8);
 enum { FAMILY_RIFE = 0, FAMILY_FSR3 = 3, FAMILY_VFG = 4, FAMILY_DLSSG = 5, FAMILY_AMDFG = 6, FAMILY_EXTRA = 100 }; // EXTRA: no engine, see extra.h
 
 class Engine

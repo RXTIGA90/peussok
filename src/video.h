@@ -21,10 +21,13 @@ struct Tuning
     volatile LONG share = 25;      // % of an original interval a made picture stays on screen (20-50)
     volatile LONG margin_x10 = 1;  // ms x10 before a made picture is shown
     volatile LONG flow = 0;        // RIFE motion size: 0 automatic, 1 half, 2 quarter, 3 eighth
+    volatile LONG vfg_q = 3;       // NVIDIA VFG quality (PK_VFG_MODE): 0 low, 1 medium, 2 high (4K: 1.3 / 2.9 / 11.2 ms a picture), 3 automatic
+                                   // (1.1.7, user: high where the card keeps up, else low; video.cpp vfg_quality_now)
     volatile LONG sharpen = 0;     // 0 off, 1-100
     volatile LONG sharpen_made = 0;
     volatile LONG cut = 40;        // scene cut threshold on the luma difference, 0 off
     volatile LONG hud = 1;         // HUD protection
+    volatile LONG overlay = 0;     // 12-11: see-through HUD protection (the Orin NX rule), off unless asked
     volatile LONG repair = 0;      // trial: motion check of made pictures (faces)
     volatile LONG early = 0;       // start before the last lines are there: 0 no, 1 up to 20%, 2 up to 32% of the picture is guessed
     volatile LONG nr = 0, nr_style = 0, nr_power = 100, nr_size = 1, nr_layers = 2, nr_detail = 100, nr_tone = 100, nr_keep = 0, nr_skin = 50, nr_steady = 90, nr_fast = 1, nr_order = 0; // trial: DLSS 5; style 0 its own, 1 natural, 2 cinematic; strength %; size 0 720, 1 1080 lines, 2 as the picture
@@ -53,6 +56,7 @@ struct Numbers // for the window; all read without locks
     volatile LONG flow = 0, w = 0, h = 0, engine_model = -1, engine_state = 0, engine_w = 0, engine_h = 0, too_slow = 0, monitor_h = 0, view_w = 0, view_h = 0, lat_peak = 0; // lat_peak: us, largest since the reader set it to 0
     // state 0 none, 1 loading, 2 ready, -1 failed
     volatile LONG64 captured = 0, sources = 0, made_count = 0, skipped = 0, dropped = 0, late = 0, shown = 0, cuts = 0, last_arrival = 0;
+    volatile LONG gen_short = 0; // 12-11: GetTickCount64()/100 when pictures were last being lost often (the card does not keep up), shown as words
     volatile LONG vrr_known = 0; // 1.0.4: the driver has answered at least once
     volatile LONG hz_mhz = 0, tearing = 0, composed = -1, vrr = -1, hdr = 0, hdr_peak = 0, hdr_out = 0; // composed: 1 Windows composes the window (about 10 ms more), 0 straight to the screen
     volatile LONG ring[256]{}, ring_next = 0; // how long each picture stayed on screen in us, bit 30 = made picture
@@ -77,6 +81,13 @@ void video_no_signal();        // forget the last pictures (input changed)
 std::string video_engine_error();
 std::string video_nr_error(); // empty: ready or off
 IDXGIAdapter1 *video_adapter();
+// 1.1.2 dual GPU: the graphics cards (not the software one) and how the one in use was picked. ini gpu_name: empty = automatic
+// (the card the monitor of this window is on), else part of a card's name. Read once at start.
+std::vector<std::wstring> video_gpu_names();
+const wchar_t *video_gpu_how();
+bool video_overlay_even(); // 12-11 test PKAPP_OVERLAY_EVEN=1: "even" also over a game
+std::wstring video_vfg_heavy_note(); // 12-11: automatic kept high where it would have lowered (home screen text), empty: none
+const wchar_t *video_vfg_auto_now(); // VFG quality automatic: "high" or "low" now; nullptr when chosen by hand
 int video_mult_now(); // 12-03: the multiplier really used, after lowering it to the monitor
 inline int made_per_pair() // pictures made between two originals (12-05)
 {

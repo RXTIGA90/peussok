@@ -25,7 +25,7 @@ if ($LASTEXITCODE) { throw 'resources' }
 $libs = 'd3d11 dxgi d3dcompiler_47 dxguid strmiids ole32 oleaut32 uuid user32 gdi32 shell32 advapi32 avrt winmm ksuser pdh psapi d2d1 dwrite dwmapi mfuuid d3d12 wintrust crypt32 version comdlg32 windowscodecs'.Split(' ') | ForEach-Object { "-l$_" }
 $libs += '-lbcrypt'
 $srcs = (Get-ChildItem "$root\src\*.cpp").FullName
-& $Z c++ -s -target x86_64-windows-gnu -std=c++17 -O2 -municode '-Wl,--subsystem,windows' -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers @srcs "$b\app.res" -o "$b\Peussok.exe" @libs
+& $Z c++ -s -target x86_64-windows-gnu -std=c++17 -O2 -DPK_PUBLIC -municode '-Wl,--subsystem,windows' -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers @srcs "$b\app.res" -o "$b\Peussok.exe" @libs
 if ($LASTEXITCODE) { throw 'Peussok.exe' }
 "Peussok.exe {0} ({1:N0} bytes)" -f (Get-Item "$b\Peussok.exe").VersionInfo.FileVersion, (Get-Item "$b\Peussok.exe").Length
 
@@ -35,7 +35,7 @@ if (Test-Path (Join-Path $b 'stage')) { Remove-Item (Join-Path $b 'stage') -Recu
 New-Item -ItemType Directory -Force $stage | Out-Null
 foreach ($f in 'LICENSE', 'LICENSE-EXCEPTION.txt', 'README.txt', '설명서.txt', 'nvngx_dlssnr.dll') { Copy-Item (Join-Path $Runtime $f) $stage }
 robocopy (Join-Path $Runtime 'licenses') (Join-Path $stage 'licenses') /E /NFL /NDL /NJH /NJS /NP | Out-Null # MIT notices of the RTX 30 parts
-robocopy (Join-Path $Runtime 'engine') (Join-Path $stage 'engine') /E /NFL /NDL /NJH /NJS /NP /XD dlssg-rtx30 /XF *.log *.bak *.lite | Out-Null # RTX 30 uses engines\dlssg too
+robocopy (Join-Path $Runtime 'engine') (Join-Path $stage 'engine') /E /NFL /NDL /NJH /NJS /NP /XD dlssg-rtx30 /XF *.log *.bak *.bak-* *백업 *.lite | Out-Null # RTX 30 uses engines\dlssg too
 # 1.0.4 (12-04): the game pictures for the benchmark (bench\game-*.jpg) are not shipped; without them the benchmark draws its own picture.
 robocopy (Join-Path $Runtime 'data\Peussok\nvidia-vfg') (Join-Path $stage 'data\Peussok\nvidia-vfg') /E /NFL /NDL /NJH /NJS /NP | Out-Null
 Copy-Item "$b\Peussok.exe" $stage
@@ -75,7 +75,7 @@ $src = Join-Path $short "peussok-src-$V"
 # 1.0.4 (12-03): whole paths. A bare name also left out every folder of that name below (engine-src\engine: the engine's own
 # source; toolchain\zig\lib\std\Build in a kit zipped the same way, so zig could not build)
 $skip = 'toolchain', 'build', 'dist', 'engine', 'data', 'bench', 'engine-src\toolchain', 'engine-src\build' | ForEach-Object { Join-Path $root $_ }
-robocopy $root $src /E /NFL /NDL /NJH /NJS /NP /XD @skip /XF nvngx_dlssnr.dll | Out-Null # the runtime files beside the source stay out
+robocopy $root $src /E /NFL /NDL /NJH /NJS /NP /XD @skip /XF nvngx_dlssnr.dll *.bak *.bak-* *백업 | Out-Null # the runtime files beside the source stay out
 $srczip = Join-Path $Out "peussok-src-$V.zip"
 if (Test-Path $srczip) { Remove-Item $srczip }
 [IO.Compression.ZipFile]::CreateFromDirectory($src, $srczip, [IO.Compression.CompressionLevel]::Optimal, $true)

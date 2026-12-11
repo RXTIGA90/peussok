@@ -12,6 +12,8 @@
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
 #include "seq_engines.h"
 #include <vector>
+#include <cmath>
+#include <cwchar>
 #include <algorithm>
 #include <memory>
 #include <chrono>
@@ -62,14 +64,14 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
  // half-step stream A,M,B,M2,C... so its midpoints are the .25 (A,M) and .75 (M,B) pictures without a reset in between.
  // 3x has no midpoint form and stays refused. PK_TEST_FSR_NO_QUARTER=1 keeps 2x only.
  uint32_t vid=0,did=0;std::unique_ptr<SeqEngine> quarter;std::vector<uint8_t> mid;uint64_t midA=0,midB=0;bool quarterOff=false;
- bool noGame=false,ofHalf=false,renderHalf=false;Image colorHalf; // renderHalf (PK_TEST_FSR_RENDER_HALF=1): depth/game-vector passes at half size
+ bool noGame=false,ofHalf=false,renderHalf=false,ofZero=false;Image colorHalf; // renderHalf (PK_TEST_FSR_RENDER_HALF=1): depth/game-vector passes at half size
  // 2.2.7 (11-17 test, same 30->60 video, 698 pairs): zero motion vectors scored 36.21 dB (moving areas 25.72); the optical flow
  // fed as motion vectors 38.03 (27.83). A dense CPU flow reached 39.12, so the
  // gain is the motion itself, not its resolution (flow cut to 8x8 blocks: 39.01). The flow runs first, its block vectors
  // (ow x oh, integer pixels) are read back, converted to half floats and uploaded, and the game-vector passes run at that
  // block size (renderSize = ow x oh), so nothing is expanded per pixel. Vectors point from the current frame to the previous
  // one (prev = cur + mv); the opposite sign scored 35.0. PK_TEST_FSR_ZERO_MV=1 restores the zero vectors (A/B).
- bool flowMv=true;Buffer ofDown,mvUp;uint32_t ow=0,oh=0,ru=0,rh=0;int mvUpK=1;bool mvMed=false;std::vector<float> mvTmp;
+ bool flowMv=true;Buffer ofDown,mvUp;uint32_t ow=0,oh=0,ru=0,rh=0;int mvUpK=1;bool mvMed=false;std::vector<float> mvTmp,mvW;float mvEdgeT=0;int mvEdgeR=1;Image depSmall;Buffer depUp;float depD=6;std::vector<float> depX,depY;
  // 2.2.8: block vectors are expanded 4x bilinearly by default (PK_TEST_FSR_MV_UP=1 restores 2.2.7 blocks); 11-17: 37.91 -> 38.05 dB,
  // visible 8x8 block edges on fast arms/shields gone, +2.8 ms on RTX 5080. Original note: PK_TEST_FSR_MV_UP=2|4 expands the 8x8 block vectors bilinearly (ru x rh = ow*k x oh*k) so block edges do not
  // show as steps; PK_TEST_FSR_MV_MED=1 first applies a 3x3 median on the block grid.
@@ -92,9 +94,12 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
 
  // GPU path: host D3D11 textures imported as Vulkan images (GENERAL layout).
  struct GSlot{VkImage img=VK_NULL_HANDLE;VkDeviceMemory mem=VK_NULL_HANDLE;};GSlot gslot[8];int gslots=0;VkImage gIn=VK_NULL_HANDLE,gOut=VK_NULL_HANDLE;
+ // 12-07 night 2: slots 5 and 6 (R16G16 float, R32 float, frame size) are the application's motion vectors (pixels, current ->
+ // previous) and its depth from the motion, as for AMD FSR FG. When there, they replace the optical flow read back below.
+ VkImage appMv=VK_NULL_HANDLE,appDep=VK_NULL_HANDLE;
  void gblit(VkImage from,VkImageLayout fl,VkImage to,VkImageLayout tl){VkImageBlit b{};b.srcSubresource=b.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
   b.srcOffsets[1]=b.dstOffsets[1]={w,h,1};vkCmdBlitImage(cb,from,fl,to,tl,1,&b,VK_FILTER_NEAREST);}
- void gfree(){for(int i=0;i<gslots;i++){if(gslot[i].img)vkDestroyImage(dev,gslot[i].img,nullptr);if(gslot[i].mem)vkFreeMemory(dev,gslot[i].mem,nullptr);gslot[i]=GSlot{};}gslots=0;}
+ void gfree(){appMv=appDep=VK_NULL_HANDLE;for(int i=0;i<gslots;i++){if(gslot[i].img)vkDestroyImage(dev,gslot[i].img,nullptr);if(gslot[i].mem)vkFreeMemory(dev,gslot[i].mem,nullptr);gslot[i]=GSlot{};}gslots=0;}
  bool blitFormat(VkFormat f){VkFormatProperties p;vkGetPhysicalDeviceFormatProperties(phys,f,&p);
   const VkFormatFeatureFlags need=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
   return (p.optimalTilingFeatures&need)==need;}
@@ -131,7 +136,7 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
  void release(){
   if(qp){vkDestroyQueryPool(dev,qp,nullptr);qp=VK_NULL_HANDLE;}if(csPassPool){vkDestroyQueryPool(dev,csPassPool,nullptr);csPassPool=VK_NULL_HANDLE;}
   if(contexts){ffxFrameInterpolationContextDestroy(&fi);ffxOpticalflowContextDestroy(&of);for(auto r:{ofVec,ofScd,dilD,dilMV,recD})shared.fpDestroyResource(&shared,r,sharedId);contexts=false;}
-  for(Image* im:{&color,&out,&depth,&mv,&inBgra,&outBgra,&colorHalf,&mvSmall})freeImage(*im);gpuSwap=false;freeBuffer(up);freeBuffer(down);freeBuffer(ofDown);freeBuffer(mvUp);ow=oh=0;w=h=0;last=0;}
+  for(Image* im:{&color,&out,&depth,&mv,&inBgra,&outBgra,&colorHalf,&mvSmall,&depSmall})freeImage(*im);freeBuffer(depUp);gpuSwap=false;freeBuffer(up);freeBuffer(down);freeBuffer(ofDown);freeBuffer(mvUp);ow=oh=0;w=h=0;last=0;}
  bool submit(){if(vkEndCommandBuffer(cb))return false;VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cb;
   return !vkQueueSubmit(queue,1,&si,fence)&&!vkWaitForFences(dev,1,&fence,VK_TRUE,UINT64_MAX)&&!vkResetFences(dev,1,&fence);}
  bool begin(){VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;return !vkBeginCommandBuffer(cb,&bi);}
@@ -140,7 +145,7 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
   // and zero game vectors, so these passes give the same output at half size and need no repeat (same hash, 11-08).
   // The PK_TEST_FSR_* variables still force each part on for A/B tests; OF_HALF stays test only (output changes).
   {bool fast=(pk_gpu_options_value()&4)!=0;release();w=fw;h=fh;noGame=fast||flag(L"PK_TEST_FSR_NO_PREPARE");ofHalf=flag(L"PK_TEST_FSR_OF_HALF");renderHalf=fast||flag(L"PK_TEST_FSR_RENDER_HALF");blendFallback=!flag(L"PK_TEST_FSR_NO_BLEND_FALLBACK");
-   flowMv=!flag(L"PK_TEST_FSR_ZERO_MV");if(flowMv){noGame=false;renderHalf=false;}}
+   flowMv=!flag(L"PK_TEST_FSR_ZERO_MV");ofZero=flag(L"PK_TEST_FSR_OF_ZERO");if(flowMv){noGame=false;renderHalf=false;}}
   FfxOpticalflowContextDescription od{};od.backendInterface=iface;od.resolution={(uint32_t)(ofHalf?w/2:w),(uint32_t)(ofHalf?h/2:h)};if(ffxOpticalflowContextCreate(&of,&od))return false;
   FfxFrameInterpolationContextDescription fd{};fd.backendInterface=iface;fd.maxRenderSize={(uint32_t)w,(uint32_t)h};fd.displaySize={(uint32_t)w,(uint32_t)h};
   fd.backBufferFormat=FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;fd.previousInterpolationSourceFormat=FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;if(ffxFrameInterpolationContextCreate(&fi,&fd)){ffxOpticalflowContextDestroy(&of);return false;}
@@ -154,10 +159,12 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
      !makeImage(depth,VK_FORMAT_R32_SFLOAT,L"pk_depth",FFX_RESOURCE_USAGE_READ_ONLY)||!makeImage(mv,VK_FORMAT_R16G16_SFLOAT,L"pk_motion",FFX_RESOURCE_USAGE_READ_ONLY)||
      !makeBuffer(up,bytes)||!makeBuffer(down,bytes,true))return false;
   if(flowMv){ow=ofr.opticalFlowVector.resourceDescription.width;oh=ofr.opticalFlowVector.resourceDescription.height;
-   {wchar_t v[4];mvUpK=GetEnvironmentVariableW(L"PK_TEST_FSR_MV_UP",v,4)==1&&v[0]>=L'1'&&v[0]<=L'8'?v[0]-L'0':4;}mvMed=flag(L"PK_TEST_FSR_MV_MED"); // 2.4.4: expanded 4x again, on the GPU (a linear blit): 2.4.3 had left it out, the numbers were the same but block edges showed as square pieces beside arms and heads
+   {wchar_t v[4];mvUpK=GetEnvironmentVariableW(L"PK_TEST_FSR_MV_UP",v,4)==1&&v[0]>=L'1'&&v[0]<=L'8'?v[0]-L'0':4;}mvMed=flag(L"PK_TEST_FSR_MV_MED");{wchar_t e[32];if(GetEnvironmentVariableW(L"PK_TEST_FSR_MV_EDGE",e,32)){float t=12;int r=1;swscanf(e,L"%f %d",&t,&r);mvEdgeT=t;mvEdgeR=std::max(0,std::min(r,4));}} // 2.4.4: expanded 4x again, on the GPU (a linear blit): 2.4.3 had left it out, the numbers were the same but block edges showed as square pieces beside arms and heads
    ru=std::min<uint32_t>(ow*mvUpK,w);rh=std::min<uint32_t>(oh*mvUpK,h);
    if(mvUpK>1&&!makeImage(mvSmall,VK_FORMAT_R16G16_SFLOAT,L"pk_motion_blocks",FFX_RESOURCE_USAGE_READ_ONLY,(int)ow,(int)oh))return false;
-   if(!ow||!oh||ow>(uint32_t)w||oh>(uint32_t)h||!makeBuffer(ofDown,(size_t)ow*oh*4,true)||!makeBuffer(mvUp,(size_t)ru*rh*4))return false;}
+   if(!ow||!oh||ow>(uint32_t)w||oh>(uint32_t)h||!makeBuffer(ofDown,(size_t)ow*oh*4,true)||!makeBuffer(mvUp,(size_t)ru*rh*4))return false;
+   {wchar_t e[16];depD=GetEnvironmentVariableW(L"PK_TEST_FSR_DEPTH",e,16)?(float)_wtof(e):6.f;}
+   if(depD>0&&(!makeImage(depSmall,VK_FORMAT_R32_SFLOAT,L"pk_depth_blocks",FFX_RESOURCE_USAGE_READ_ONLY,(int)ow,(int)oh)||!makeBuffer(depUp,(size_t)ow*oh*4)))return false;}
   if(ofHalf&&!makeImage(colorHalf,VK_FORMAT_R8G8B8A8_UNORM,L"pk_color_half",FFX_RESOURCE_USAGE_READ_ONLY,w/2,h/2))return false;
   {wchar_t v[4];bool cpu=GetEnvironmentVariableW(L"PK_TEST_FSR_CPU_SWAP",v,4)==1&&v[0]==L'1';
    gpuSwap=!cpu&&blitFormat(VK_FORMAT_B8G8R8A8_UNORM)&&blitFormat(VK_FORMAT_R8G8B8A8_UNORM)&&plainImage(inBgra,VK_FORMAT_B8G8R8A8_UNORM)&&plainImage(outBgra,VK_FORMAT_B8G8R8A8_UNORM);
@@ -186,7 +193,16 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
    barrier(cb,colorHalf.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);barrier(cb,color.img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);}
   else barrier(cb,color.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);mark(1);
   bool useMv=false,ofDone=false;FfxOpticalflowDispatchDescription o{};
-  if(flowMv&&!reset){
+  if(appMv&&flowMv&&!reset&&gIn){ // the application's motion: refined per pixel, the uncovered background filled (extra.cpp)
+   VkImageBlit mb{};mb.srcSubresource=mb.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};mb.srcOffsets[1]={w,h,1};mb.dstOffsets[1]={(int)ru,(int)rh,1};
+   barrier(cb,mv.img,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdBlitImage(cb,appMv,VK_IMAGE_LAYOUT_GENERAL,mv.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&mb,VK_FILTER_LINEAR);
+   barrier(cb,mv.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+   if(appDep){barrier(cb,depth.img,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdBlitImage(cb,appDep,VK_IMAGE_LAYOUT_GENERAL,depth.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&mb,VK_FILTER_NEAREST);
+    barrier(cb,depth.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);}
+   useMv=true;}
+  else if(flowMv&&!reset){
    o.commandList=ffxGetCommandListVK(cb);o.color=ofHalf?colorHalf.res:color.res;o.opticalFlowVector=shared.fpGetResource(&shared,ofVec);o.opticalFlowSCD=shared.fpGetResource(&shared,ofScd);
    o.reset=false;o.backbufferTransferFunction=FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;o.minMaxLuminance={0,1};if(ffxOpticalflowContextDispatch(&of,&o))return false;ofDone=true;
    VkImage flow=(VkImage)o.opticalFlowVector.resource;VkBufferImageCopy fc{};fc.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};fc.imageExtent={ow,oh,1};
@@ -194,7 +210,22 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
    barrier(cb,flow,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);
    if(!submit()||!begin())return false;
    const int16_t* v=(const int16_t*)ofDown.map;uint16_t* m=(uint16_t*)mvUp.map;const float k=ofHalf?2.f:1.f; // flow vectors are in flow-image pixels
-   if(!mvMed)for(size_t i=0,n=(size_t)ow*oh*2;i<n;i++)m[i]=toHalf(v[i]*k);
+   // 12-07 evening: off by default (mvEdgeT=0): with the depth below the edges come out right and the fade only took motion away.
+   // 12-07 (user's sample video, recorded off the screen): with these vectors the place in front of a turning head broke into
+   // square pieces, with none fed (zero) FSR barely moved anything (fair score 0.226, a plain blend 0.242, the vectors 0.168).
+   // So the vectors stay, but where the blocks around disagree (the edge of something moving) they fade to zero: FSR blends
+   // there softly instead of copying pieces of the wrong layer. PK_TEST_FSR_MV_EDGE="T R": fade from T px of disagreement
+   // (full at 2T), R blocks around; "0" off.
+   if(mvEdgeT>0&&!mvMed){mvTmp.resize((size_t)ow*oh*2);for(size_t i=0;i<mvTmp.size();i++)mvTmp[i]=v[i]*k;
+    mvW.assign((size_t)ow*oh,0.f);
+    for(int y=0;y<(int)oh;y++)for(int x=0;x<(int)ow;x++){const float* a=&mvTmp[((size_t)y*ow+x)*2];float d=0;
+      for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){int yy=y+dy,xx=x+dx;if(yy<0||xx<0||yy>=(int)oh||xx>=(int)ow)continue;
+       const float* b=&mvTmp[((size_t)yy*ow+xx)*2];d=std::max(d,std::fabs(a[0]-b[0])+std::fabs(a[1]-b[1]));}
+      mvW[(size_t)y*ow+x]=std::min(1.f,std::max(0.f,(d-mvEdgeT)/mvEdgeT));}
+    for(int y=0;y<(int)oh;y++)for(int x=0;x<(int)ow;x++){float w=0;
+      for(int dy=-mvEdgeR;dy<=mvEdgeR;dy++)for(int dx=-mvEdgeR;dx<=mvEdgeR;dx++){int yy=y+dy,xx=x+dx;if(yy<0||xx<0||yy>=(int)oh||xx>=(int)ow)continue;w=std::max(w,mvW[(size_t)yy*ow+xx]);}
+      const size_t i=((size_t)y*ow+x)*2;m[i]=toHalf(mvTmp[i]*(1-w));m[i+1]=toHalf(mvTmp[i+1]*(1-w));}}
+   else if(!mvMed)for(size_t i=0,n=(size_t)ow*oh*2;i<n;i++)m[i]=toHalf(v[i]*k);
    else{mvTmp.resize((size_t)ow*oh*2);for(size_t i=0;i<mvTmp.size();i++)mvTmp[i]=v[i]*k;
     for(int y=0;y<(int)oh;y++)for(int x=0;x<(int)ow;x++)for(int c=0;c<2;c++){float t[9];int n=0;
       for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){int yy=std::min(std::max(y+dy,0),(int)oh-1),xx=std::min(std::max(x+dx,0),(int)ow-1);t[n++]=mvTmp[((size_t)yy*ow+xx)*2+c];}
@@ -206,7 +237,22 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
     VkImageBlit mb{};mb.srcSubresource=mb.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};mb.srcOffsets[1]={(int)ow,(int)oh,1};mb.dstOffsets[1]={(int)ru,(int)rh,1};
     vkCmdBlitImage(cb,mvSmall.img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,mv.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&mb,VK_FILTER_LINEAR);}
    else{barrier(cb,mv.img,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);vkCmdCopyBufferToImage(cb,mvUp.buf,mv.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&fc);}
-   barrier(cb,mv.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);useMv=true;}
+   barrier(cb,mv.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);useMv=true;
+   // 12-07 (user's sample, camera passing a pillar; compared with another program's FSR 3.1 off the screen): the depth was one
+   // far plane everywhere, so at the edge of anything moving FSR could not tell what is in front: the pillar's edge came out in
+   // square pieces and the background behind it twice. Now a depth from the motion: what moves like most of the picture (the
+   // camera) is far, what moves differently from it is near, by how much (full near at depD px). FSR then keeps the front
+   // layer's motion at edges (its dilation takes the nearest) and finds what was uncovered. PK_TEST_FSR_DEPTH=D, 0 = flat.
+   if(depD>0){const size_t n=(size_t)ow*oh;depX.resize(n);depY.resize(n);
+    for(size_t i=0;i<n;i++){depX[i]=v[i*2]*k;depY[i]=v[i*2+1]*k;}
+    std::vector<float> sx(depX),sy(depY);std::nth_element(sx.begin(),sx.begin()+n/2,sx.end());std::nth_element(sy.begin(),sy.begin()+n/2,sy.end());
+    const float gx=sx[n/2],gy=sy[n/2];float* dp=(float*)depUp.map;
+    for(size_t i=0;i<n;i++){float d=std::sqrt((depX[i]-gx)*(depX[i]-gx)+(depY[i]-gy)*(depY[i]-gy));dp[i]=1.f-0.8f*std::min(1.f,d/depD);}
+    barrier(cb,depSmall.img,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);vkCmdCopyBufferToImage(cb,depUp.buf,depSmall.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&fc);
+    barrier(cb,depSmall.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);barrier(cb,depth.img,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit db{};db.srcSubresource=db.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};db.srcOffsets[1]={(int)ow,(int)oh,1};db.dstOffsets[1]={(int)ru,(int)rh,1};
+    vkCmdBlitImage(cb,depSmall.img,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,depth.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&db,VK_FILTER_NEAREST);
+    barrier(cb,depth.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);}}
   FfxCommandList cl=ffxGetCommandListVK(cb);++frameId;
   FfxFrameInterpolationPrepareDescription pd{};pd.commandList=cl;pd.renderSize=flowMv?FfxDimensions2D{ru,rh}:FfxDimensions2D{(uint32_t)(renderHalf?w/2:w),(uint32_t)(renderHalf?h/2:h)};
   pd.motionVectorScale=useMv?FfxFloatCoords2D{(float)ru/w,(float)rh/h}:FfxFloatCoords2D{0,0}; // scale/renderSize = 1/displaySize
@@ -215,7 +261,11 @@ FfxOpticalflowContext of{};FfxFrameInterpolationContext fi{};FfxOpticalflowShare
   pd.dilatedDepth=shared.fpGetResource(&shared,dilD);pd.dilatedMotionVectors=shared.fpGetResource(&shared,dilMV);pd.reconstructedPrevDepth=shared.fpGetResource(&shared,recD);
   if((!noGame||reset)&&ffxFrameInterpolationPrepare(&fi,&pd))return false;mark(2);
   if(!ofDone){o.commandList=cl;o.color=ofHalf?colorHalf.res:color.res;o.opticalFlowVector=shared.fpGetResource(&shared,ofVec);o.opticalFlowSCD=shared.fpGetResource(&shared,ofScd);
-  o.reset=reset;o.backbufferTransferFunction=FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;o.minMaxLuminance={0,1};if(ffxOpticalflowContextDispatch(&of,&o))return false;}mark(3);
+  o.reset=reset;o.backbufferTransferFunction=FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;o.minMaxLuminance={0,1};if(ffxOpticalflowContextDispatch(&of,&o))return false;
+   // 12-09 night (test, PK_TEST_FSR_OF_ZERO=1): with the application's motion, FSR's own block flow wiped to zero after it ran
+   // (its scene change stays): is the railing broken into squares by that flow?
+   if(ofZero&&useMv){VkImage fl=(VkImage)o.opticalFlowVector.resource;VkClearColorValue z{};VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    barrier(cb,fl,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);vkCmdClearColorImage(cb,fl,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&z,1,&rr);barrier(cb,fl,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL);}}mark(3);
   FfxFrameInterpolationDispatchDescription d{};d.commandList=cl;d.displaySize={(uint32_t)w,(uint32_t)h};d.renderSize=pd.renderSize;d.currentBackBuffer=color.res;d.output=out.res;d.interpolationRect={0,0,w,h};
   d.opticalFlowVector=o.opticalFlowVector;d.opticalFlowSceneChangeDetection=o.opticalFlowSCD;d.opticalFlowBlockSize=8;d.opticalFlowScale=ofHalf?FfxFloatCoords2D{2.f/w,2.f/h}:FfxFloatCoords2D{1.f/w,1.f/h};
   d.opticalFlowBufferSize={ofr.opticalFlowVector.resourceDescription.width,ofr.opticalFlowVector.resourceDescription.height};d.cameraNear=0.1f;d.cameraFar=1000.f;d.cameraFovAngleVertical=1.0f;
@@ -324,7 +374,7 @@ extern "C" __declspec(dllexport) int pk_fsr3_gpu_ctx_import(void* p,HANDLE handl
  auto* f=static_cast<Fsr3*>(p);if(!f||f->gslots>=8)return -1;auto& s=f->gslot[f->gslots];
  auto props=(PFN_vkGetMemoryWin32HandlePropertiesKHR)vkGetDeviceProcAddr(f->dev,"vkGetMemoryWin32HandlePropertiesKHR");
  VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};ext.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
- VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ic.pNext=&ext;ic.imageType=VK_IMAGE_TYPE_2D;ic.format=VK_FORMAT_B8G8R8A8_UNORM;ic.extent={(uint32_t)f->w,(uint32_t)f->h,1};
+ VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ic.pNext=&ext;ic.imageType=VK_IMAGE_TYPE_2D;ic.format=f->gslots==5?VK_FORMAT_R16G16_SFLOAT:f->gslots==6?VK_FORMAT_R32_SFLOAT:VK_FORMAT_B8G8R8A8_UNORM;ic.extent={(uint32_t)f->w,(uint32_t)f->h,1};
  ic.mipLevels=1;ic.arrayLayers=1;ic.samples=VK_SAMPLE_COUNT_1_BIT;ic.tiling=VK_IMAGE_TILING_OPTIMAL;ic.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;ic.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
  if(vkCreateImage(f->dev,&ic,nullptr,&s.img)){fsr_gpu_err="vkCreateImage";return -2;}
  VkMemoryRequirements mr;vkGetImageMemoryRequirements(f->dev,s.img,&mr);VkMemoryWin32HandlePropertiesKHR hp{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
@@ -335,6 +385,7 @@ extern "C" __declspec(dllexport) int pk_fsr3_gpu_ctx_import(void* p,HANDLE handl
  VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.pNext=&imp;ma.allocationSize=mr.size;ma.memoryTypeIndex=type;
  if(vkAllocateMemory(f->dev,&ma,nullptr,&s.mem)||vkBindImageMemory(f->dev,s.img,s.mem,0)){fsr_gpu_err="import memory";return -5;}
  if(!f->begin())return -6;barrier(f->cb,s.img,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL);if(!f->submit()){fsr_gpu_err="layout";return -7;}
+ if(f->gslots==5)f->appMv=s.img;if(f->gslots==6)f->appDep=s.img;
  return f->gslots++;
 }
 extern "C" __declspec(dllexport) int pk_fsr3_gpu_ctx_generate(void* p,int a,uint64_t aid,int b,uint64_t bid,int out,float t,double* ms3){

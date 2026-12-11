@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "audio.h"
+#include "video.h"
 #include <algorithm>
 #include <audioclient.h>
 #include <avrt.h>
@@ -130,6 +131,26 @@ static bool render_once()
             LONG64 w = wpos;
             static LONG delay_now = -1;
             double target_ms = base_ms + (double)std::min(300L, std::max(0L, (LONG)audio_delay));
+            // 12-10 (test, PKAPP_AUDIO_FOLLOW=1): the sound follows the picture's delay (num.latency: an original's arrival until its
+            // refresh), which changes with the model, 2x / 4x, the automatic quality and game time (VFG 4x at 30 fps about 48 ms,
+            // off a few ms): with a fixed delay of 0 the sound came 30-40 ms before the picture. The slider is then added on top
+            // (the monitor's own delay, a slow headset the other way cannot be seen here). Followed slowly: the picture's delay
+            // smoothed over seconds, a step only past 4 ms, and reached by playing up to 0.5% faster or slower (as the drift is),
+            // never by starting over.
+            static const bool follow = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_AUDIO_FOLLOW", e, 4) && e[0] == L'1'; }();
+            static double pic_ms = 0, follow_ms = 0;
+            if (follow)
+            {
+                const double lat = num.latency.get();
+                if (lat > 1 && lat < 300) pic_ms = pic_ms > 0 ? 0.995 * pic_ms + 0.005 * lat : lat;
+                if (std::fabs(pic_ms - follow_ms) > 4.0)
+                {
+                    static ULONGLONG said;
+                    follow_ms = pic_ms;
+                    if (GetTickCount64() - said > 5000) { said = GetTickCount64(); logf("audio: following the picture, %.0f ms", follow_ms); }
+                }
+                target_ms = std::max(base_ms, follow_ms) + (double)std::min(300L, std::max(0L, (LONG)audio_delay));
+            }
             if (delay_now != audio_delay) { delay_now = audio_delay; running = false; } // a new delay: start again from it, not by drifting there
             double have = 1000.0 * ((double)w - pos) / in_rate;
             if (!running && have >= target_ms) { running = true; pos = (double)w - target_ms * in_rate / 1000.0; fill = target_ms; }

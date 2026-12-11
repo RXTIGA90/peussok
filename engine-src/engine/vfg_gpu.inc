@@ -40,13 +40,29 @@ struct VfgGpu {
  NvVFX_Handle fx2 = nullptr; CUstream s2 = nullptr; NvCVImage dst2{}, tmp2{}, lin2{};
  bool ahead = false; uint64_t aheadA = 0, aheadB = 0; float aheadT = 0; int aheadKa = -1, aheadKb = -1;
  uint64_t lastA = 0, lastB = 0; float lastT = 0;
+ // 12-10 (test, PK_VFG_SIDE=0/1): 3x / 4x with two models. The middle picture of a pair (t near 1/2: the farthest from both
+ // originals, where the high model's gain is largest) is made by the chosen model on the second effect; the pictures beside
+ // it (1/4, 3/4: nearer an original) by the faster SIDE model on the first. 4K 4x: high every picture did not keep up (auto
+ // went low), high + 2 medium is about 15 ms a pair.
+ bool mix = false; unsigned hiMode = 2;
+ // PK_VFG_HALF=1 (with SIDE): the middle picture first, then each side one halfway between an original and that middle one
+ // (1/4 = half of original A -> middle, 3/4 = half of middle -> B): half the motion for the faster model, one input already clean.
+ // 12-11 (test, PK_VFG_FIRST=1, user: VFG 4x latency 46-55 ms): with HALF the 1/4 waited for the high middle one (first made
+ // picture 16-17 ms after B arrived). FIRST: 1/4 straight from A and B on the side model while the middle one runs beside it
+ // (the =1 way for 1/4 only), 3/4 still from the middle one.
+ bool first = false;
+ bool half = false; uint64_t midA = 0, midB = 0; float midT = 0.5f; // the high picture kept in dst2 (4x: 1/2, 3x: 1/3)
+ // half: 3/4 is started on the first effect's stream as soon as 1/4 is out, while the application shows 1/4 and 2/4
+ NvCVImage lin3{}; bool pend3 = false; uint64_t p3A = 0, p3B = 0; float p3T = 0;
+ // 1/2 (2x, 4x) and 1/3 (3x; 2/3 goes to the side model: two high pictures per pair did not keep up, 4K 3x 30 fps on a 5080)
+ static bool middle(float t) { return std::fabs(t - 0.5f) < 0.05f || std::fabs(t - 1.f / 3.f) < 0.03f; }
  bool setup2() {
-  wchar_t e[4]; if (GetEnvironmentVariableW(L"PK_VFG_PAR", e, 4) == 1 && e[0] == L'0') return false;
+  wchar_t e[4]; if (!mix && GetEnvironmentVariableW(L"PK_VFG_PAR", e, 4) == 1 && e[0] == L'0') return false;
   Api& a = v->api;
   if (a.streamCreate(&s2)) { s2 = nullptr; return false; }
   if (a.imgAlloc(&dst2, w, h, NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 32) || a.imgAlloc(&lin2, w, h, NVCV_BGRA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 256)) return false;
   if (a.create("VideoFrameGeneration", &fx2)) { fx2 = nullptr; return false; }
-  if (a.setStream(fx2, "CudaStream", s2) || a.setU32(fx2, "InputWidth", w) || a.setU32(fx2, "InputHeight", h) || a.setU32(fx2, "Mode", v->mode) ||
+  if (a.setStream(fx2, "CudaStream", s2) || a.setU32(fx2, "InputWidth", w) || a.setU32(fx2, "InputHeight", h) || a.setU32(fx2, "Mode", mix ? hiMode : v->mode) ||
       a.setU32(fx2, "AutomaticShotChangeDetectionEnabled", Vfg::shot_detection()) || a.load(fx2) || a.setImage(fx2, "DstImage0", &dst2) || a.setU32(fx2, "FrameMultiplier", 0)) {
    a.destroy(fx2); fx2 = nullptr; return false;
   }
@@ -56,6 +72,8 @@ struct VfgGpu {
  void startAhead(int ka, int kb, uint64_t aid, uint64_t bid, float t) {
   Api& a = v->api;
   if (!fx2 || t > 0.97f || t <= 0.f) return;
+  if (mix && !middle(t)) return; // the side pictures: on the first effect when asked
+  if (ahead) return;               // already one on the way (mix: the middle one, started before the side one)
   if (a.setImage(fx2, "SrcImage0", &v->src[ka]) || a.setImage(fx2, "SrcImage1", &v->src[kb]) || a.setU32(fx2, "ShotChange", 0) ||
       a.setF32(fx2, "Timestep", t) || a.run(fx2, 0) || a.imgTransfer(&dst2, &lin2, 1.f, s2, &tmp2)) { cu.sync(s2); return; }
   ahead = true; aheadA = aid; aheadB = bid; aheadT = t; aheadKa = ka; aheadKb = kb;
@@ -64,6 +82,7 @@ struct VfgGpu {
   if (ctx) cu.push(ctx);
   if (s2) cu.sync(s2);
   if (fx2) v->api.destroy(fx2);
+  if (v && lin3.pixels) v->api.imgDealloc(&lin3);
   if (v) { if (dst2.pixels) v->api.imgDealloc(&dst2); if (tmp2.pixels) v->api.imgDealloc(&tmp2); if (lin2.pixels) v->api.imgDealloc(&lin2); }
   if (s2 && v && v->api.streamDestroy) v->api.streamDestroy(s2);
   for (int i = 0; i < 5; i++) { if (lin[i].pixels && v) v->api.imgDealloc(&lin[i]); if (mip[i]) cu.mipDestroy(mip[i]); if (mem[i]) cu.destroyMem(mem[i]); }
@@ -88,9 +107,14 @@ extern "C" __declspec(dllexport) void* pk_vfg_gpu_ctx_create(int w, int h, uint8
  if (g->cu.deviceGet(&dev, 0) || g->cu.getLuid(luid, &mask, dev) || g->cu.primaryRetain(&g->ctx, dev)) { g_vfgGpuError = "CUDA device 0 unavailable"; return nullptr; }
  if (luidOut) memcpy(luidOut, luid, 8);
  g->cu.push(g->ctx);
+ { wchar_t e[4]; if (GetEnvironmentVariableW(L"PK_VFG_SIDE", e, 4) == 1 && e[0] >= L'0' && e[0] <= L'2' && (unsigned)(e[0] - L'0') != g->v->mode) { g->mix = true; g->hiMode = g->v->mode; g->v->mode = e[0] - L'0'; }
+   g->half = GetEnvironmentVariableW(L"PK_VFG_HALF", e, 4) == 1 && e[0] == L'1';
+   g->first = g->half && GetEnvironmentVariableW(L"PK_VFG_FIRST", e, 4) == 1 && e[0] == L'1'; }
  bool ok = g->v->setup(w, h);
  for (int i = 0; ok && i < 5; i++) ok = g->v->api.imgAlloc(&g->lin[i], w, h, NVCV_BGRA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 256) == 0;
- if (ok && !g->setup2()) vfgLog("pk_vfg_gpu_ctx_create: no second effect (one picture at a time)");
+ if (ok && !g->setup2()) { vfgLog("pk_vfg_gpu_ctx_create: no second effect (one picture at a time)"); if (g->mix) { g->mix = false; g->v->mode = g->hiMode; ok = g->v->setup(w, h); } }
+ if (ok && g->mix && g->half && g->v->api.imgAlloc(&g->lin3, w, h, NVCV_BGRA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 256)) g->lin3.pixels = nullptr;
+ if (g->mix) vfgLog("pk_vfg_gpu_ctx_create: two models, middle " + std::to_string(g->hiMode) + " / side " + std::to_string(g->v->mode));
  CUcontext c; g->cu.pop(&c);
  if (!ok) { g_vfgGpuError = "VFG setup / staging alloc failed"; return nullptr; }
  vfgLog("pk_vfg_gpu_ctx_create " + std::to_string(w) + "x" + std::to_string(h) + " mode=" + std::to_string(g->v->mode));
@@ -127,13 +151,24 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
   auto t1 = now();
   float step = t - g->lastT;
   g->lastA = aid; g->lastB = bid; g->lastT = t;
+  if (!rc && g->half && VfgGpu::middle(t)) { g->midA = aid; g->midB = bid; g->midT = t; } // FIRST: the middle one came ahead, dst2 keeps it for 3/4
   if (!rc) g->startAhead(g->aheadKa, g->aheadKb, aid, bid, t + step);
   CUcontext c; g->cu.pop(&c);
   if (ms) { ms[0] = 0; ms[1] = d(t0, t1); ms[2] = 0; }
   if (rc) g_vfgGpuError = "vfg gpu generate rc=" + std::to_string(rc);
   return rc;
  }
+ if (g->pend3 && aid && aid == g->p3A && bid == g->p3B && std::fabs(t - g->p3T) < 0.015f) { // 3/4 made ahead (half)
+  g->pend3 = false;
+  if (!g->copyArr(g->arr[out], g->lin3, true) || g->cu.sync(v->stream)) rc = -6;
+  auto t1 = now();
+  CUcontext c; g->cu.pop(&c);
+  if (ms) { ms[0] = 0; ms[1] = d(t0, t1); ms[2] = 0; }
+  if (rc) g_vfgGpuError = "vfg gpu generate rc=" + std::to_string(rc);
+  return rc;
+ }
  g->settle();
+ bool launch3 = false;
  auto slotFor = [&](int s, uint64_t id, int avoid) -> int {
   for (int k = 0; k < 2; k++) if (g->idOf[k] == id && g->slotOf[k] == s) return k;
   int k = avoid >= 0 ? 1 - avoid : (g->idOf[0] == bid ? 1 : 0);
@@ -144,6 +179,36 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
  int ka = slotFor(a, aid, -1), kb = ka < 0 ? -1 : slotFor(b, bid, ka);
  auto t1 = now();
  if (ka < 0 || kb < 0 || ka == kb) rc = -2;
+ else if (g->mix && g->fx2 && VfgGpu::middle(t)) { // (tried 12-10: half, 3x, 1/3 and 2/3 both from a high 1/2 -- no doubled head,
+  // but 4K 30 fps 80-88 of 90 shown, 33-64 skipped: 1/3 is due before high + medium are done) // the middle picture on the chosen model (second effect, its own stream)
+  auto& a = v->api;
+  if (g->cu.sync(v->stream) || a.setImage(g->fx2, "SrcImage0", &v->src[ka]) || a.setImage(g->fx2, "SrcImage1", &v->src[kb]) || a.setU32(g->fx2, "ShotChange", 0) ||
+      a.setF32(g->fx2, "Timestep", t) || a.run(g->fx2, 0)) rc = -3;
+  auto tm = now();
+  if (!rc && (a.imgTransfer(&g->dst2, &g->lin[out], 1.f, g->s2, &g->tmp2) || !g->copyArr(g->arr[out], g->lin[out], true, g->s2))) rc = -4;
+  if (g->cu.sync(g->s2) && !rc) rc = -5;
+  auto te = now();
+  if (!rc && aid && bid) { g->lastA = aid; g->lastB = bid; g->lastT = t; if (g->half) { g->midA = aid; g->midB = bid; g->midT = t; } }
+  CUcontext c; g->cu.pop(&c);
+  if (ms) { ms[0] = d(t0, t1); ms[1] = d(t1, tm); ms[2] = d(tm, te); }
+  if (rc) g_vfgGpuError = "vfg gpu generate rc=" + std::to_string(rc);
+  return rc;
+ }
+ else if (g->mix && g->half && g->fx2 && aid && bid && !(g->first && t < 0.5f && !(g->midA == aid && g->midB == bid))) { // side picture from the middle one (see half)
+  auto& a = v->api; bool haveM = g->midA == aid && g->midB == bid;
+  if (!haveM && t < 0.5f) {
+   if (g->cu.sync(v->stream) || a.setImage(g->fx2, "SrcImage0", &v->src[ka]) || a.setImage(g->fx2, "SrcImage1", &v->src[kb]) || a.setU32(g->fx2, "ShotChange", 0) ||
+       a.setF32(g->fx2, "Timestep", 0.5f) || a.run(g->fx2, 0) || a.imgTransfer(&g->dst2, &g->lin2, 1.f, g->s2, &g->tmp2) || g->cu.sync(g->s2)) rc = -3;
+   else { g->midA = aid; g->midB = bid; g->midT = 0.5f; haveM = true; g->ahead = true; g->aheadA = aid; g->aheadB = bid; g->aheadT = 0.5f; g->aheadKa = ka; g->aheadKb = kb; }
+  }
+  if (!rc) {
+   const float m = g->midT; const bool left = t < m; const float tt = haveM ? (left ? t / m : (t - m) / (1.f - m)) : t;
+   NvCVImage* s0 = haveM && !left ? &g->dst2 : &v->src[ka]; NvCVImage* s1 = haveM && left ? &g->dst2 : &v->src[kb];
+   if (a.setImage(v->fx, "SrcImage0", s0) || a.setImage(v->fx, "SrcImage1", s1) || a.setU32(v->fx, "ShotChange", 0) || a.setF32(v->fx, "Timestep", tt) || a.run(v->fx, 0)) rc = -3;
+   else launch3 = haveM && left && g->midT == 0.5f && g->lin3.pixels;
+  }
+ }
+ else if (g->mix && g->fx2 && t < 0.5f && aid && bid && (g->cu.sync(v->stream), g->startAhead(ka, kb, aid, bid, 2.f * t), false)) rc = -3; // mix, 4x 1/4: the middle one starts first, beside this one
  else if (v->api.setImage(v->fx, "SrcImage0", &v->src[ka]) || v->api.setImage(v->fx, "SrcImage1", &v->src[kb]) || v->api.setU32(v->fx, "ShotChange", 0) ||
           v->api.setF32(v->fx, "Timestep", t) || v->api.run(v->fx, 0)) rc = -3;
  auto t2 = now();
@@ -156,6 +221,11 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
   float step = same ? t - g->lastT : t <= 0.42f ? t : 1.f;
   g->lastA = aid; g->lastB = bid; g->lastT = t;
   g->startAhead(ka, kb, aid, bid, t + step);
+ }
+ if (!rc && launch3) { // half: the mirror picture (1 - t) from the middle one and B, left running on this stream
+  auto& a = v->api; const float tm = 1.f - t;
+  if (!(a.setImage(v->fx, "SrcImage0", &g->dst2) || a.setImage(v->fx, "SrcImage1", &v->src[kb]) || a.setU32(v->fx, "ShotChange", 0) ||
+        a.setF32(v->fx, "Timestep", (tm - 0.5f) / 0.5f) || a.run(v->fx, 0) || a.imgTransfer(&v->dst, &g->lin3, 1.f, v->stream, &v->tmp))) { g->pend3 = true; g->p3A = aid; g->p3B = bid; g->p3T = tm; }
  }
  CUcontext c; g->cu.pop(&c);
  if (ms) { ms[0] = d(t0, t1); ms[1] = d(t1, t2); ms[2] = d(t2, t3); }

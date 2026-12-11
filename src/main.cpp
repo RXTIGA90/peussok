@@ -85,8 +85,8 @@ void replay_stop();
 // ---- settings ----
 struct Entry { const wchar_t *key; volatile LONG *v; int min, max; };
 static const Entry entries[] = {
-    {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3},
-    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1},
+    {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3}, {L"vfg_quality", &tune.vfg_q, 0, 3},
+    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"overlay", &tune.overlay, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1},
     {L"range", &tune.range, 0, 2}, {L"fit", &tune.fit, 0, 1}, {L"osd", &tune.osd, 0, 3}, {L"corner", &tune.corner, 0, 3}, {L"volume", &audio_volume, 0, 100}, {L"mute", &audio_mute, 0, 1}, {L"audio_delay", &audio_delay, 0, 300}, {L"rec_codec", &rec_codec_pref, 0, 2}, {L"rec_quality", &rec_quality, 0, 2}, {L"rec_sound", &rec_sound, 0, 1}, {L"rec_made", &rec_made, 0, 1}, {L"on", &tune.on, 0, 1}, {L"cards", &app.cards, 0, 0xfff},
     {L"mine_hue", &mine_hue, 0, 359}, {L"mine_sat", &mine_sat, 0, 100}, {L"mine_base", &mine_base, 0, 359}, {L"mine_dark", &mine_dark, 0, 40}, {L"mine_glow", &mine_glow, 0, 120}};
 static LONG first[sizeof entries / sizeof entries[0]];
@@ -107,6 +107,7 @@ static void protect_load(LONG model)
     swprintf(k, 32, L"hud_m%ld", model); InterlockedExchange(&tune.hud, ini_int(k, hud) ? 1 : 0);
     swprintf(k, 32, L"text_m%ld", model); InterlockedExchange(&tune.text, ini_int(k, text) ? 1 : 0);
     swprintf(k, 32, L"repair_m%ld", model); InterlockedExchange(&tune.repair, ini_int(k, repair) ? 1 : 0);
+    swprintf(k, 32, L"overlay_m%ld", model); InterlockedExchange(&tune.overlay, ini_int(k, 0) ? 1 : 0); // 12-11: off for every model unless turned on
     int pace, early; // 1.1.1 (12-05): the frame rhythm and start early too
     latency_recommended((int)model, pace, early);
     swprintf(k, 32, L"pace_m%ld", model); InterlockedExchange(&tune.pace, ini_int(k, pace) ? 1 : 0);
@@ -124,6 +125,7 @@ static void protect_save()
     swprintf(k, 32, L"hud_m%ld", (long)tune.model); ini_set(k, (int)tune.hud);
     swprintf(k, 32, L"text_m%ld", (long)tune.model); ini_set(k, (int)tune.text);
     swprintf(k, 32, L"repair_m%ld", (long)tune.model); ini_set(k, (int)tune.repair);
+    swprintf(k, 32, L"overlay_m%ld", (long)tune.model); ini_set(k, (int)tune.overlay);
     swprintf(k, 32, L"pace_m%ld", (long)tune.model); ini_set(k, (int)tune.pace);
     swprintf(k, 32, L"early_m%ld", (long)tune.model); ini_set(k, (int)tune.early);
     swprintf(k, 32, L"share_m%ld", (long)tune.model); ini_set(k, (int)tune.share);
@@ -134,7 +136,7 @@ static void protect_reset() // back to the recommendation of the model in use
     if (global_protect()) return;
     int hud, text, repair;
     protect_recommended((int)tune.model, hud, text, repair);
-    tune.hud = hud; tune.text = text; tune.repair = repair;
+    tune.hud = hud; tune.text = text; tune.repair = repair; tune.overlay = 0;
     int pace, early;
     latency_recommended((int)tune.model, pace, early);
     tune.pace = pace; tune.early = early;
@@ -181,6 +183,13 @@ void tuning_load()
             swprintf(k, 32, L"early_m%d", m); ini_set(k, early);
         }
         ini_set(L"rec_ver", 4);
+    }
+    // 1.1.7 (12-09, user): VFG medium (the old default) blends two pictures where the motion is large (scooter in three, railings
+    // twisted); low and high do not. The old default becomes automatic once; low or high chosen by hand stay.
+    if (!global_protect() && !ini_int(L"vfgq_v2", 0))
+    {
+        if (tune.vfg_q == 1) InterlockedExchange(&tune.vfg_q, 3);
+        ini_set(L"vfgq_v2", 1);
     }
     // 1.1.1 (12-05, user): the making time got its own card (bit 11) beside latency; it shows where latency was shown
     if (!ini_int(L"cards_v2", 0))
@@ -578,7 +587,8 @@ static void update_label()
     std::wstring text;
     wchar_t line[200];
     std::wstring notice = guard_notice();
-    if (bench_running) text = std::wstring(tr(L"벤치마크 ", L"Benchmark ")) + (bench_model_now >= 0 ? models[bench_model_now].name : L"") + L" · " + bench_size_name(bench_size_now);
+    // 12-11 (user: "이게 뜨지 않게 해줘"): "generation too slow" is no longer written over the picture; the home screen still shows it (ui.cpp)
+    if (bench_running) text = std::wstring(tr(L"벤치마크 ", L"Benchmark ")) + (bench_model_now >= 0 ? models[bench_model_now].name : bench_model_now == -2 ? L"DLSS 5" : L"") + L" · " + bench_size_name(bench_size_now);
     else if (!app.problem.empty() || !app.signal) text = app_status_line() + (app.signal ? L"" : tr(L"\nF1: 설정", L"\nF1: settings"));
     else if (tune.osd)
     {
@@ -803,8 +813,27 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b)
     return DefWindowProcW(w, m, a, b);
 }
 
+// 12-11 (user: "이런 내부 스위치는 공개 버전 만들 때 빼야 한다"): the public build (Build-Release.ps1, -DPK_PUBLIC) drops every
+// PKAPP_* / PK_* variable it was started with, so no test switch can change it; the program sets its own PK_* ones later
+// (PK_VFG_MODE, PK_GPU_LUID ...), after this. The guard's child gets the cleaned set too.
+#ifdef PK_PUBLIC
+static void drop_test_switches()
+{
+    std::vector<std::wstring> names;
+    if (wchar_t *e = GetEnvironmentStringsW())
+    {
+        for (wchar_t *p = e; *p; p += wcslen(p) + 1)
+            if (!wcsncmp(p, L"PKAPP_", 6) || !wcsncmp(p, L"PK_", 3)) { const wchar_t *q = wcschr(p, L'='); if (q) names.emplace_back(p, (size_t)(q - p)); }
+        FreeEnvironmentStringsW(e);
+    }
+    for (auto &n : names) { SetEnvironmentVariableW(n.c_str(), nullptr); _wputenv_s(n.c_str(), L""); }
+}
+#endif
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
 {
+#ifdef PK_PUBLIC
+    drop_test_switches();
+#endif
     portable_setup();
     if (!wcsstr(cmd, L"--child") && !GetEnvironmentVariableW(L"PKAPP_NO_GUARD", nullptr, 0)) return guard_main(cmd);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

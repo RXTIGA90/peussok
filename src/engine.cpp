@@ -4,8 +4,8 @@
 const ModelInfo models[] = {
     {9, FAMILY_VFG, L"NVIDIA VFG", L"", 4, 5, true, true},
     {12, FAMILY_DLSSG, L"NVIDIA DLSS FG", L"engines\\dlssg", 5, 4, true, true},
-    {18, FAMILY_AMDFG, L"AMD FSR FG", L"engines\\amdfg", 5, 1, false, false},
-    {5, FAMILY_FSR3, L"FSR 3", L"engines\\fsr3", 5, 3, false, false},
+    {18, FAMILY_AMDFG, L"AMD FSR 3.1 FG", L"engines\\amdfg", 5, 1, false, false},
+    {5, FAMILY_FSR3, L"FSR 3.1", L"engines\\fsr3", 5, 3, false, false},
     {0, FAMILY_RIFE, L"RIFE 4.6", L"model", 4, 4, false, true},
     {11, FAMILY_RIFE, L"RIFE 4.15 lite", L"rife415lite", 2, 4, false, true},
     {100, FAMILY_EXTRA, tr(L"저지연 외삽 (시험)", L"Extrapolation (trial)"), L"", 5, 2, false, true},
@@ -42,6 +42,14 @@ template <class F> static bool get(F &f, const std::string &name)
     return f != nullptr;
 }
 
+static uint8_t want_luid[8];
+static bool want_set;
+void engine_want_gpu(const uint8_t *luid8)
+{
+    want_set = luid8 != nullptr;
+    if (luid8) memcpy(want_luid, luid8, 8);
+}
+
 std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
 {
     close();
@@ -62,17 +70,42 @@ std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
     {
         // 4K: a half-size flow saves 1.2 ms; the full one (flow: 1) leaves less of a ghost beside heads and arms.
         if (!GetEnvironmentVariableW(L"PKAPP_FSR_OF", nullptr, 0)) SetEnvironmentVariableW(L"PK_TEST_FSR_OF_HALF", h >= 2000 && !flow ? L"1" : nullptr);
+        // 12-07 (user's sample video, recorded off the screen): the optical flow fed as game motion vectors broke the background
+        // behind a turning head into square pieces. Fed zero they were gone, but FSR then hardly moved anything (fair score on
+        // the sample at 15 fps, the dropped real pictures as truth: vectors 0.166, zero 0.224, a plain blend 0.242). Now the engine
+        // keeps the vectors and fades them where neighbouring blocks disagree (fsr3_engine.cpp, PK_TEST_FSR_MV_EDGE).
+        // PKAPP_FSR_ZERO=1 feeds zero (tests).
+        SetEnvironmentVariableW(L"PK_TEST_FSR_ZERO_MV", GetEnvironmentVariableW(L"PKAPP_FSR_ZERO", nullptr, 0) ? L"1" : nullptr);
     }
     LONGLONG t0 = qpc();
     std::string reason;
     if (m.family == FAMILY_RIFE || m.family == FAMILY_FSR3)
     {
         wchar_t gpu[8]; // tests: another graphics card
-        engine = create(dir.c_str(), GetEnvironmentVariableW(L"PKAPP_GPU", gpu, 8) ? _wtoi(gpu) : -1);
-        if (!engine) return std::string("pk_create: ") + last();
-        if (m.family == FAMILY_RIFE) floor(engine, flow <= 1 ? 0 : flow);
+        const bool fixed = GetEnvironmentVariableW(L"PKAPP_GPU", gpu, 8);
         void *(*c)(void *, int, int, uint8_t *) = nullptr;
-        if (get(c, prefix + "_ctx_create")) ctx = c(engine, w, h, id);
+        get(c, prefix + "_ctx_create");
+        // the engine's own choice first; with two cards and another one picked, Vulkan cards 0-7 in turn
+        for (int g = fixed ? _wtoi(gpu) : -1; g < 8; g++)
+        {
+            engine = create(dir.c_str(), g);
+            if (!engine) { if (g < 0 || fixed) return std::string("pk_create: ") + last(); break; }
+            if (m.family == FAMILY_RIFE) floor(engine, flow <= 1 ? 0 : flow);
+            if (c) ctx = c(engine, w, h, id);
+            if (fixed || !want_set || !ctx || !memcmp(id, want_luid, 8)) break;
+            logf("engine: Vulkan card %d is another graphics card, trying the next", g);
+            if (fn_ctx_destroy) fn_ctx_destroy(ctx);
+            ctx = nullptr;
+            fn_destroy(engine);
+            engine = nullptr;
+        }
+        if (!engine) // none of them: as before (video.cpp then says the engine uses another card)
+        {
+            engine = create(dir.c_str(), -1);
+            if (!engine) return std::string("pk_create: ") + last();
+            if (m.family == FAMILY_RIFE) floor(engine, flow <= 1 ? 0 : flow);
+            if (c) ctx = c(engine, w, h, id);
+        }
     }
     else if (m.family == FAMILY_VFG)
     {

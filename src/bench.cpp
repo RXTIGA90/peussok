@@ -3,6 +3,7 @@
 #include <memory>
 #include "sys.h"
 #include "video.h"
+#include "nr.h"
 #include <algorithm>
 #include <avrt.h>
 #include <cmath>
@@ -10,11 +11,12 @@
 
 const int bench_w[BENCH_SIZES] = {1920, 2560, 3840}, bench_h[BENCH_SIZES] = {1080, 1440, 2160};
 BenchResult bench_result;
+volatile LONG bench_nr;
 volatile LONG bench_running, bench_done, bench_steps, bench_model_now = -1, bench_size_now;
 static volatile LONG cancel;
 static HANDLE thread;
 static bool full_run;
-static struct { LONG model, mult, flow, on; } kept;
+static struct { LONG model, mult, flow, on, nr; } kept;
 
 const wchar_t *bench_size_name(int i) { return i == 0 ? L"1080p" : i == 1 ? L"1440p" : L"4K"; }
 
@@ -215,10 +217,11 @@ static float pick(std::vector<float> v, double q)
 }
 // Feeds pictures for a while; returns false when cancelled.
 static int feed_at, feed_step = 1;
+static double feed_hz = 60; // 12-11: the DLSS 5 part also feeds a 30 fps game
 static LONGLONG feed_next;
 static void feed_one(const VideoFormat &f)
 {
-    LONGLONG step = ticks_of(1000.0 / 60), now = qpc();
+    LONGLONG step = ticks_of(1000.0 / feed_hz), now = qpc();
     if (feed_next < now - 3 * step || feed_next > now + 3 * step) feed_next = now;
     wait_until(feed_next);
     feed_next += step;
@@ -309,6 +312,68 @@ static void conclude(BenchResult &r)
         int cap = r.monitor_hz > 0 ? std::max(2, r.monitor_hz / 60) : 4;
         r.best_mult = std::min(r.cell[r.best_model][r.best_size].mult60, cap);
     }
+}
+
+bool bench_nr_possible() { return nr_built() && nr_there() > 0 && nvidia_rtx(); }
+// 12-11 (user): DLSS 5 on the real path with the model in use (or the best one measured here) and the DLSS 5 settings in use.
+static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
+{
+    BenchNr &n = r.nr[s];
+    int mi = -1;
+    for (int m = 0; m < r.models; m++)
+        if (r.model_id[m] == kept.model && r.cell[m][s].state == 1) mi = m;
+    for (int m = 0; m < r.models && mi < 0; m++)
+        if (r.model_id[m] == 9 && r.cell[m][s].state == 1) mi = m;
+    for (int m = 0; m < r.models; m++)
+        if (mi < 0 && r.cell[m][s].state == 1) mi = m;
+    if (mi < 0) { n.state = 2; return; }
+    r.nr_model = models[mi].id;
+    r.nr_size = (int)tune.nr_size;
+    r.nr_layers = (int)tune.nr_layers;
+    tune.model = models[mi].id;
+    tune.flow = models[mi].family == FAMILY_RIFE ? r.cell[mi][s].flow : 0;
+    tune.mult = 2;
+    tune.nr = 1;
+    InterlockedExchange(&bench_nr, 1);
+    ULONGLONG begin = GetTickCount64(), ready_at = 0;
+    bool ok = false;
+    while (!cancel && GetTickCount64() - begin < 30000)
+    {
+        feed_one(f);
+        const bool there = num.engine_state == 2 && num.engine_model == models[mi].id && num.engine_w == f.w && num.engine_h == f.h && nr_ms() > 0;
+        if (!there) { ready_at = 0; continue; }
+        if (!ready_at) ready_at = GetTickCount64();
+        if (GetTickCount64() - ready_at > 1500) { ok = true; break; } // its times settle
+        if (!video_nr_error().empty() && GetTickCount64() - begin > 3000) break;
+    }
+    if (!ok) logf("bench: DLSS 5 %dx%d not possible: %s", f.w, f.h, video_nr_error().c_str());
+    for (int fps : {30, 60})
+    {
+        if (!ok || cancel) break;
+        f.fps = fps;
+        feed_hz = fps;
+        const int top = !models[mi].multi ? 2 : std::max(2, std::min(4, r.monitor_hz > 0 ? r.monitor_hz / fps : 4));
+        int best = 1;
+        for (int x = top; x >= 2 && !cancel; x--)
+        {
+            tune.mult = x;
+            for (int i = 0; i < fps * 2 && !cancel; i++) feed_one(f); // the made pictures of this multiplier settle
+            BenchCell t;
+            const LONG64 dropped = num.dropped;
+            if (!measure(f, std::max(frames, fps * 4), t)) break;
+            const int lost = (int)(num.dropped - dropped);
+            const bool kept_up = t.state == 1 && t.skipped * 12 <= t.frames && lost * 12 <= t.frames * (x - 1) && video_mult_now() >= x;
+            logf("bench: DLSS 5 %ls %dx%d %d fps %dx: nr %.2f ms gen=%.2f/%.2f skipped=%d dropped=%d of %d -> %s", models[mi].name, f.w, f.h, fps, x, nr_ms(), t.gen, t.gen95, t.skipped, lost, t.frames, kept_up ? "kept up" : "not");
+            if (kept_up) { best = x; break; }
+        }
+        (fps == 30 ? n.mult30 : n.mult60) = best;
+    }
+    n.ms = (float)nr_ms();
+    n.state = ok && !cancel ? 1 : 2;
+    tune.nr = kept.nr;
+    InterlockedExchange(&bench_nr, 0);
+    tune.mult = 2;
+    feed_hz = 60;
 }
 
 static std::unique_ptr<BenchResult> finished;
@@ -403,6 +468,16 @@ static DWORD WINAPI bench_main(void *)
             bench_result.cell[m][s] = c; // shown while it runs
             InterlockedIncrement(&bench_done);
         }
+        if (bench_nr_possible() && (full_run || s == 2) && !cancel) // quick: 4K only
+        {
+            InterlockedExchange(&bench_model_now, -2);
+            nr_test(r, s, f, frames);
+            bench_result.nr[s] = r.nr[s];
+            bench_result.nr_model = r.nr_model;
+            bench_result.nr_size = r.nr_size;
+            bench_result.nr_layers = r.nr_layers;
+            InterlockedIncrement(&bench_done);
+        }
     }
     for (auto &p : picture) std::vector<uint8_t>().swap(p);
     if (!cancel)
@@ -424,7 +499,7 @@ static DWORD WINAPI bench_main(void *)
         out = _wfopen((data_dir() + L"\\benchmark.bin").c_str(), L"wb");
         if (out)
         {
-            int head[8] = {3, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
+            int head[8] = {4, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
             fwrite(head, sizeof head, 1, out);
             fwrite(r.model_id, sizeof r.model_id, 1, out);
             int mon[2] = {r.monitor_hz, r.monitor_h};
@@ -437,6 +512,9 @@ static DWORD WINAPI bench_main(void *)
             put(r.cpu);
             put(r.ram);
             for (auto &x : r.reason) put(x);
+            int nh[3] = {r.nr_model, r.nr_size, r.nr_layers}; // 12-11: version 4
+            fwrite(nh, sizeof nh, 1, out);
+            fwrite(r.nr, sizeof r.nr, 1, out);
             fclose(out);
         }
     }
@@ -445,6 +523,9 @@ static DWORD WINAPI bench_main(void *)
     tune.mult = kept.mult;
     tune.flow = kept.flow;
     tune.on = kept.on;
+    tune.nr = kept.nr;
+    InterlockedExchange(&bench_nr, 0);
+    feed_hz = 60;
     InterlockedExchange(&bench_running, 0);
     return 0;
 }
@@ -454,7 +535,7 @@ void bench_load()
     if (!in) return;
     BenchResult r;
     int head[8] = {}, mon[2] = {};
-    bool ok = fread(head, sizeof head, 1, in) == 1 && head[0] == 3 && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
+    bool ok = fread(head, sizeof head, 1, in) == 1 && (head[0] == 3 || head[0] == 4) && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
     auto take = [&](std::wstring &s) {
         int n = 0;
         ok = ok && fread(&n, sizeof n, 1, in) == 1 && n >= 0 && n < 500;
@@ -468,6 +549,12 @@ void bench_load()
     take(r.cpu);
     take(r.ram);
     for (auto &x : r.reason) take(x);
+    if (ok && head[0] == 4)
+    {
+        int nh[3] = {};
+        if (fread(nh, sizeof nh, 1, in) == 1 && fread(r.nr, sizeof r.nr, 1, in) == 1) { r.nr_model = nh[0]; r.nr_size = nh[1]; r.nr_layers = nh[2]; }
+        else for (auto &x : r.nr) x = BenchNr();
+    }
     fclose(in);
     if (!ok) return;
     r.models = head[1];
@@ -506,14 +593,14 @@ void bench_fake(int w, int h)
 void bench_start(bool full)
 {
     if (bench_running) return;
-    kept = {tune.model, tune.mult, tune.flow, tune.on};
+    kept = {tune.model, tune.mult, tune.flow, tune.on, tune.nr};
     full_run = full;
     cancel = 0;
     bench_result = BenchResult();
     bench_result.models = model_count;
     for (int m = 0; m < model_count; m++) bench_result.model_id[m] = models[m].id;
     bench_done = 0;
-    bench_steps = model_count * BENCH_SIZES;
+    bench_steps = model_count * BENCH_SIZES + (bench_nr_possible() ? (full ? BENCH_SIZES : 1) : 0);
     bench_model_now = -1;
     bench_size_now = 0;
     InterlockedExchange(&bench_running, 1);
@@ -554,6 +641,14 @@ std::wstring bench_text(const BenchResult &r)
             else
                 add(L"%-16ls %ls\r\n", model_by_id(r.model_id[m])->name, r.reason[m].empty() ? tr(L"안 됨", L"Not possible") : r.reason[m].c_str());
         }
+        o += L"\r\n";
+    }
+    if (r.nr_model >= 0)
+    {
+        add(tr(L"[DLSS 5]  %ls · 처리 해상도 %ls · 강도 %d\r\n", L"[DLSS 5]  %ls · processing %ls · strength %d\r\n"), model_by_id(r.nr_model) ? model_by_id(r.nr_model)->name : L"?", r.nr_size == 0 ? tr(L"빠름", L"fast") : r.nr_size == 1 ? tr(L"보통", L"normal") : tr(L"원본", L"full"), r.nr_layers);
+        for (int s = 0; s < BENCH_SIZES; s++)
+            if (r.nr[s].state == 1) add(tr(L"%-8ls DLSS 5 %.2f ms · 30fps %d배 · 60fps %d배\r\n", L"%-8ls DLSS 5 %.2f ms · 30 fps %dx · 60 fps %dx\r\n"), bench_size_name(s), (double)r.nr[s].ms, r.nr[s].mult30, r.nr[s].mult60);
+            else if (r.nr[s].state == 2) add(tr(L"%-8ls DLSS 5 안 됨\r\n", L"%-8ls DLSS 5 not possible\r\n"), bench_size_name(s));
         o += L"\r\n";
     }
     if (r.best_model >= 0)
