@@ -342,6 +342,7 @@ static std::string engine_reason;
 static Lock reason_lock;
 static int engine_w, engine_h, engine_model = -1;
 static bool engine_multi, engine_fine; // fine: FSR 3 at 4K with the full flow
+static bool engine_two;               // 12-11: opened with two VFG models (high in the middle); part of what opens it again
 static int engine_vfgq = -1;          // VFG quality the engine (or the VFG beside DLSS FG) was opened with
 // 1.1.7 (12-09, user): VFG quality automatic = high where the card keeps up, else low (medium blends two pictures where the motion
 // is large: 15 fps sample, scooter in three, railings twisted; high: least error 0.103 and sharp, low: lightest and clean).
@@ -464,6 +465,10 @@ static double soft_m = 4;
 static int mult_cap(int m, int family)
 {
     static int asked_m, asked_family = -1;
+    static bool benching;
+    const bool bench_now = bench_running != 0;
+    if (benching && !bench_now) asked_family = -2; // 12-11: what the benchmark found too slow is not kept for the game after it
+    benching = bench_now;
     if (m != asked_m || family != asked_family) { asked_m = m; asked_family = family; slow_cap = 4; soft_m = 4; }
     if ((slow_cap < 4 || soft_m < 4) && src_ms > 0 && 1000.0 / src_ms < 0.85 * slow_rate) { slow_cap = 4; soft_m = 4; logf("video: the game is slower, more pictures per original tried again"); }
     // 1.0.4 (12-03): the multiplier chosen is made even above the monitor (60 fps 3x and 4x on 160 Hz: 180 and 240 fps), as the
@@ -3289,7 +3294,10 @@ static DWORD WINAPI setup_main(void *)
         bool fine = info->family == FAMILY_FSR3 && h >= 2000 && tune.early < 2; // not where every millisecond counts
         const int vfgq = info->family == FAMILY_VFG ? vfg_quality_now() : info->family == FAMILY_DLSSG ? (tune.vfg_q == 3 ? vfg_quality_now() : std::min(1, (int)tune.vfg_q)) : -1; // a change opens VFG again;
         // the VFG beside DLSS FG at most medium: high (12 ms a picture at 4K) dropped 4x to 57 fps with 506 pictures lost in 30 s (12-07)
-        if (engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_vfgq == vfgq && num.engine_state == 2) continue;
+        // 12-11 (user: 120 fps at 4x, after the benchmark only 3x until restarted): the benchmark ended on 2x with high, and back on
+        // 4x nothing opened VFG again, so high stayed alone (no medium beside) and was too slow for 4x
+        const bool two_now = vfg_mix() && vfgq == 2 && tune.vfg_q == 3 && tune.mult >= 3 && info->family == FAMILY_VFG;
+        if (engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_vfgq == vfgq && engine_two == two_now && num.engine_state == 2) continue;
         if (num.engine_state == -1 && failed_model == want && failed_h == h) continue;
         InterlockedExchange(&num.engine_state, 1);
         AcquireSRWLockExclusive(&engine_lock.l);
@@ -3323,6 +3331,7 @@ static DWORD WINAPI setup_main(void *)
         std::string why = engine.open(*info, w, h, info->family == FAMILY_FSR3 ? fine : flow_level);
         engine_fine = fine;
         engine_vfgq = vfgq;
+        engine_two = two_now;
         vfg_opened = GetTickCount64();
         if (why.empty() && info->family != FAMILY_EXTRA)
         {
