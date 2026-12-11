@@ -16,7 +16,7 @@ volatile LONG bench_running, bench_done, bench_steps, bench_model_now = -1, benc
 static volatile LONG cancel;
 static HANDLE thread;
 static bool full_run;
-static struct { LONG model, mult, flow, on, nr; } kept;
+static struct { LONG model, mult, flow, on, nr, vfg_q; } kept;
 
 const wchar_t *bench_size_name(int i) { return i == 0 ? L"1080p" : i == 1 ? L"1440p" : L"4K"; }
 
@@ -314,6 +314,11 @@ static void conclude(BenchResult &r)
     }
 }
 
+// 12-11 (user: VFG and DLSS FG showed "not possible" at 18 ms everywhere): VFG measured as it is used, not at high alone.
+// High is a fixed-size model (about 10 ms a picture at any size on a 5080) and waits more in a window that Windows composes
+// (the benchmark page), so 2x showed half the originals skipped. 2x and the VFG beside DLSS FG: medium; VFG 3x/4x: automatic
+// (high in the middle, medium beside).
+static void vfg_for(int model, int mult) { InterlockedExchange(&tune.vfg_q, model == 9 && mult >= 3 ? 3 : 1); }
 bool bench_nr_possible() { return nr_built() && nr_there() > 0 && nvidia_rtx(); }
 // 12-11 (user): DLSS 5 on the real path with the model in use (or the best one measured here) and the DLSS 5 settings in use.
 static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
@@ -333,6 +338,7 @@ static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
     tune.model = models[mi].id;
     tune.flow = models[mi].family == FAMILY_RIFE ? r.cell[mi][s].flow : 0;
     tune.mult = 2;
+    vfg_for(tune.model, 2);
     tune.nr = 1;
     InterlockedExchange(&bench_nr, 1);
     ULONGLONG begin = GetTickCount64(), ready_at = 0;
@@ -357,6 +363,7 @@ static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
         for (int x = top; x >= 2 && !cancel; x--)
         {
             tune.mult = x;
+            vfg_for(tune.model, x);
             for (int i = 0; i < fps * 2 && !cancel; i++) feed_one(f); // the made pictures of this multiplier settle
             BenchCell t;
             const LONG64 dropped = num.dropped;
@@ -428,6 +435,7 @@ static DWORD WINAPI bench_main(void *)
             tune.mult = 2;
             tune.flow = rife ? first : 0;
             tune.model = models[m].id;
+            vfg_for(tune.model, 2);
             ULONGLONG begin = GetTickCount64();
             bool ok = false;
             while (!cancel && GetTickCount64() - begin < 25000)
@@ -457,12 +465,14 @@ static DWORD WINAPI bench_main(void *)
                 {
                     BenchCell t = c;
                     tune.mult = x;
+                    vfg_for(tune.model, x);
                     for (int i = 0; i < 60 && !cancel; i++) feed_one(f); // the made pictures of the larger multiplier settle
                     if (!measure(f, std::max(frames, 120), t)) break;
                     logf("bench: %ls %dx%d %dx: gen=%.2f/%.2f skipped=%d/%d", models[m].name, f.w, f.h, x, t.gen, t.gen95, t.skipped, t.frames);
                     if (t.skipped * 12 <= t.frames && video_mult_now() >= x) { c.tried = x; c.gen_multi = t.gen95; break; }
                 }
             tune.mult = 2;
+            vfg_for(tune.model, 2);
             derive(models[m], c);
             logf("bench: %ls %dx%d state=%d ready=%.2f gen=%.2f/%.2f made=%.2f/%.2f missed=%d/%d flow=%d x60=%d x30=%d x120=%d", models[m].name, f.w, f.h, c.state, c.ready, c.gen, c.gen95, c.made, c.made95, c.missed, c.frames, c.flow, c.mult60, c.mult30, c.mult120);
             bench_result.cell[m][s] = c; // shown while it runs
@@ -524,6 +534,7 @@ static DWORD WINAPI bench_main(void *)
     tune.flow = kept.flow;
     tune.on = kept.on;
     tune.nr = kept.nr;
+    tune.vfg_q = kept.vfg_q;
     InterlockedExchange(&bench_nr, 0);
     feed_hz = 60;
     InterlockedExchange(&bench_running, 0);
@@ -593,7 +604,7 @@ void bench_fake(int w, int h)
 void bench_start(bool full)
 {
     if (bench_running) return;
-    kept = {tune.model, tune.mult, tune.flow, tune.on, tune.nr};
+    kept = {tune.model, tune.mult, tune.flow, tune.on, tune.nr, tune.vfg_q};
     full_run = full;
     cancel = 0;
     bench_result = BenchResult();
@@ -651,6 +662,7 @@ std::wstring bench_text(const BenchResult &r)
             else if (r.nr[s].state == 2) add(tr(L"%-8ls DLSS 5 안 됨\r\n", L"%-8ls DLSS 5 not possible\r\n"), bench_size_name(s));
         o += L"\r\n";
     }
+    add(tr(L"NVIDIA VFG 화질  2배 보통 · 3·4배 가운데만 높음\r\n\r\n", L"NVIDIA VFG quality  medium at 2x · high in the middle at 3x and 4x\r\n\r\n"));
     if (r.best_model >= 0)
         add(tr(L"추천  %ls · %ls · %d배\r\n", L"Recommended  %ls · %ls · %dx\r\n"), model_by_id(r.model_id[r.best_model])->name, bench_size_name(r.best_size), r.best_mult);
     if (r.fast_model >= 0) add(tr(L"지연 최소  %ls\r\n", L"Lowest latency  %ls\r\n"), model_by_id(r.model_id[r.fast_model])->name);

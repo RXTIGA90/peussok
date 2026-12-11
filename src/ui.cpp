@@ -2065,7 +2065,7 @@ static void draw_bench(float W, float H)
         }
         text(F_BOLD, best >= 0 ? TEXT : DIM, nx + nw + 3 * colw, ry, lw, rh, A_LEFT, best >= 0 ? bench_size_name(best) : r.valid && r.nr_model >= 0 && bench_fps != 120 ? tr(L"없음", L"None") : L"—");
     }
-    text(F_SMALL, SOFT, x + 18, y + head + (float)rows * rh + 4, w - 36, 26, A_LEFT, nr_row5 ? tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. DLSS 5 줄은 지금 쓰는 모델·DLSS 5 설정으로 실제로 돌려 따라간 배수예요.", L"1/4 and 1/8: RIFE with a smaller motion size. The DLSS 5 row: the multiplier that really kept up with the model and DLSS 5 settings in use.") : tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. 배수는 상위 95% 생성 시간 기준이고, 모니터 주사율을 넘는 배수는 표시하지 않아요.", L"1/4 and 1/8: RIFE with a smaller motion size. Multipliers use the 95% time. Rates above the monitor refresh are not visible."));
+    text(F_SMALL, SOFT, x + 18, y + head + (float)rows * rh + 4, w - 36, 26, A_LEFT, nr_row5 ? tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. DLSS 5 줄은 지금 쓰는 모델·DLSS 5 설정으로 실제로 돌려 따라간 배수예요. NVIDIA VFG는 2배 보통, 3·4배 가운데만 높음으로 재요.", L"1/4 and 1/8: RIFE with a smaller motion size. The DLSS 5 row: the multiplier that really kept up with the model and DLSS 5 settings in use. NVIDIA VFG: medium at 2x, high in the middle at 3x and 4x.") : tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. 배수는 상위 95% 생성 시간 기준이에요. NVIDIA VFG는 2배 보통, 3·4배 가운데만 높음으로 재요.", L"1/4 and 1/8: RIFE with a smaller motion size. Multipliers use the 95% time. NVIDIA VFG: medium at 2x, high in the middle at 3x and 4x."));
 }
 
 // ---- program window ----
