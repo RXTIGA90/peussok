@@ -575,6 +575,7 @@ static float gauge, gauge_target; // 0: the original's frame rate reaches the sc
 static Area ring_area;
 static ULONGLONG ring_seen;
 // The round switch: shows what is going on and turns generation on and off.
+std::wstring video_vfg_floor_home();
 static void power(Col &c, float r)
 {
     float cx = c.x + c.w / 2, cy = c.y + r + 18;
@@ -616,7 +617,7 @@ static void power(Col &c, float r)
     }
     // 12-12 (user): the multiplier and DLSS 5 are kept where the card cannot keep up: said here (not over the picture)
     if (app.signal && tune.on)
-        for (const std::wstring &n : {video_mult_note(true), video_nr_note()})
+        for (const std::wstring &n : {video_mult_note(true), video_nr_note(), video_vfg_floor_home()})
             if (!n.empty()) { text(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, A_CENTER, n); c.y += 28; }
 }
 static void multiplier(Col &c)
@@ -1953,7 +1954,7 @@ static void draw_bench(float W, float H)
     else
     {
         const bool nr5 = bench_nr_possible(); // 12-11: DLSS 5 is measured too (4K in the quick run, every size in the full one)
-        if (main_button(bx - 186, y + 10, 186, 42, nr5 ? tr(L"전체 (약 3~6분)", L"Full (3-6 min)") : tr(L"전체 (약 2~4분)", L"Full (2-4 min)"), L"\xE768")) { app_bench(true); app_screen_changed(); return; }
+        if (main_button(bx - 186, y + 10, 186, 42, nr5 ? tr(L"전체 (약 3~7분)", L"Full (3-7 min)") : tr(L"전체 (약 2~4분)", L"Full (2-4 min)"), L"\xE768")) { app_bench(true); app_screen_changed(); return; }
         if (button(bx - 346, y + 10, 152, 42, nr5 ? tr(L"빠르게 (약 1~3분)", L"Quick (1-3 min)") : tr(L"빠르게 (약 1~2분)", L"Quick (1-2 min)"))) { app_bench(false); app_screen_changed(); return; }
     }
     y += 70;

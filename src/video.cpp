@@ -413,6 +413,15 @@ static void vfg_heavy(const char *what, long long late, long long of)
     vfg_heavy_at = GetTickCount64();
     logf("engine: VFG quality automatic: kept high (%s; lowering is off, PKAPP_VFG_AUTO_LOWER=1 turns it on)", what);
 }
+// 12-12 (3070 19th: "홈 화면에서 VFG 화질 설명 줄이 안 보여"): the home screen has no VFG row; the step down is said there too,
+// for 10 minutes (12-11 decision: told on the home screen, not over the picture)
+std::wstring video_vfg_floor_home()
+{
+    if (tune.vfg_q != 3 || !vfg_floor_at || vfg_low_h != H || GetTickCount64() - vfg_floor_at > 600000) return {};
+    const bool low = !(vfg_mix() && !vfg_mix_low);
+    return low ? tr(L"그래픽카드가 VFG 높음·보통을 따라가지 못해 낮음으로 만들고 있어요", L"The card could not keep up with VFG High or Medium: Low is used")
+               : tr(L"그래픽카드가 VFG 높음을 따라가지 못해 보통으로 만들고 있어요", L"The card could not keep up with VFG High: Medium is used");
+}
 std::wstring video_vfg_heavy_note()
 {
     if (tune.vfg_q != 3) return {};
@@ -472,7 +481,8 @@ int video_mult_now() { return mult_now; } // the multiplier really used (lowered
 // 12-12 (user, after "설정에서도 3, 2배로 내리면서": "게임하다가 중간에 갑자기 내려가는데 ... 배수를 내리는게 아니고", then "배수는 안 내림"):
 // the multiplier is not lowered at all, neither the setting nor the pictures made (slow_cap, 1.0.4-12-12): the home screen and the
 // multiplier row say the card cannot keep up with it. What does not keep up at all ends in "too slow, originals only" as at 2x.
-// PKAPP_MULT_LOWER=1: fewer pictures made as before (tests).
+// PKAPP_MULT_LOWER=1: fewer pictures made as before (tests). 12-12 (user, 3070 19th): where making would stop altogether ("too slow,
+// originals only") one picture fewer is made after all (see speed_check).
 static bool mult_lower() { static const bool r = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_MULT_LOWER", v, 4) && v[0] == L'1'; }(); return r || bench_running; } // the benchmark as before
 volatile ULONGLONG nr_short_at; // 12-12: DLSS 5 could not keep up (home screen)
 static bool nr_size_lower() { static const bool r = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_NR_SIZE_LOWER", v, 4) && v[0] == L'1'; }(); return r; }
@@ -485,6 +495,7 @@ std::wstring video_nr_note()
     swprintf(t, 160, tr(L"DLSS 5가 따라가지 못해요 (%llu초 전) · 처리 해상도를 낮춰 보세요", L"DLSS 5 cannot keep up (%llu s ago): try a smaller processing size"), ago);
     return t;
 }
+static volatile int slow_cap = 4; // the most pictures per original (see below)
 static volatile LONG mult_short_m;
 static volatile ULONGLONG mult_short_at;
 static void mult_short(int m) { if (bench_running) return; if (!mult_short_at || mult_short_m != m) logf("video: %dx does not keep up (the multiplier is kept, told on the home screen)", m); mult_short_m = m; mult_short_at = GetTickCount64(); }
@@ -492,6 +503,12 @@ bool video_mult_take_save() { return false; }
 std::wstring video_mult_note(bool home)
 {
     if (!mult_short_at || tune.mult != mult_short_m || !tune.on) return {};
+    if (slow_cap < tune.mult && mult_now > 0 && mult_now < tune.mult) // 12-12: fewer made instead of originals only: said while it lasts
+    {
+        wchar_t t[160];
+        swprintf(t, 160, tr(L"그래픽카드가 %ld배를 따라가지 못해 %d배로 만들고 있어요 · 배수를 낮춰 보세요", L"The graphics card cannot keep up with %ldx: %dx is made · try a lower multiplier"), mult_short_m, (int)mult_now);
+        return t;
+    }
     const ULONGLONG ago = (GetTickCount64() - mult_short_at) / 1000;
     if (ago > (home ? 120u : 600u)) return {};
     wchar_t t[160];
@@ -507,7 +524,7 @@ std::wstring video_mult_note(bool home)
 // shown), so it went to originals only, a try on the now idle card was fast (6.6 ms), back to 3x, too slow again: every 2-3 s,
 // 77 fps shown instead of 99 at 2x, 560 dropped. Too slow with more than the fewest pictures now means one picture fewer per
 // original, not originals only; it is tried again when the game gets slower (15%) or another multiplier or model is chosen.
-static volatile int slow_cap = 4;
+// slow_cap: declared above (video_mult_note)
 static double slow_rate;
 // 12-11 (user: "왜 3배로 뚝 떨어져 ... 천천히 떨어지게"; test PKAPP_SOFT_MULT=1): a card that does not keep up lowers the average
 // pictures per original by a quarter at a time (4 -> 3.75 -> 3.5 ...: pairs of 4 and 3 mixed), not 4 -> 3 at once (a 26 fps game
@@ -2297,6 +2314,26 @@ static void game_time(const Job &j, int mk, LONGLONG now, LONGLONG last_due, LON
     ct_lone = lone;
     { static int on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) ? 1 : 0; static LONGLONG said; static int every = GetEnvironmentVariableW(L"PKAPP_GTLOG", nullptr, 0) ? 1 : 0; if (on && (every || ms_of(now - said) > 2000)) { said = now; logf("gametime: pair %.1f mk %d need %.1f D %.1f extra %.1f below %d lone %d made %.1f", pair, mk, need, ct_d, ct_extra, (int)ct_below, (int)lone, ms_of(now - j.arrival)); } }
     ct_d = lone ? from : need > from ? need : std::max(need, from - (often ? 0.05 : ct_below ? 0.25 : lone_mode == 3 ? 2.0 : lone_mode == 4 ? 0.5 : 1.0));
+    // 12-12 (user: "DLSS 5 끄면 더 좋아야 하는데 반대야"): 4K 30 fps VFG 4x, the first made picture (VFG high in the middle) was ready
+    // 13-23 ms after the original. D came down 1 ms a pair to the quick ones, and every slow one then was a "jump" (6 ms over D):
+    // D stayed, the pictures of that pair that were late were left out (12 pairs in 18 s with one made picture: a 25 ms stop). With
+    // DLSS 5 its pass made D longer and that did not happen (long gaps 5 instead of 32). D now comes down no lower than the slow
+    // tenth of the last 32 pairs needed. PKAPP_CT_TAIL=0: as before.
+    {
+        static const bool tail = [] { wchar_t e[4] = {}; return !(GetEnvironmentVariableW(L"PKAPP_CT_TAIL", e, 4) && e[0] == L'0'); }();
+        static double needs[32]; static int nn, at;
+        if (tail)
+        {
+            needs[at] = need; at = (at + 1) % 32; if (nn < 32) nn++;
+            if (nn >= 8 && !lone && ct_d < need + 1e9)
+            {
+                double v[32]; for (int i = 0; i < nn; i++) v[i] = needs[i];
+                std::sort(v, v + nn);
+                const double slow = v[std::min(nn - 1, nn * 9 / 10)];
+                if (ct_d < slow && slow < from + 6.0) ct_d = std::max(ct_d, std::min(slow, from + 1.5)); // up as a lateness would, 1.5 ms a pair at most
+            }
+        }
+    }
     first = ct_prev + ticks_of(part + ct_d);
     step = ticks_of(part);
     // A change of D is spread over the pair's pictures (live: D 1 ms lower at once made the first picture of every pair 7.3 ms after
@@ -2557,7 +2594,11 @@ static void speed_check(double took)
                     m_win = 0; slow_count = 0; vfg_grace = GetTickCount64() + 4000;
                     // 12-12: a quarter of the originals or more skipped for 6 s is not a heavy moment (4K 60 fps 2x, high: 40% skipped, 69 fps
                     // shown, kept high all along): one step down, the home screen says so
-                    if (from_high && !vfg_auto_lower() && vfg_auto_floor() && k2 * 4 > s2 && vfg_step_down("a quarter of the originals skipped", 0.0, src_ms)) return;
+                    // 12-12 (user, 4K 30 fps 4x in a game: "120 유지 안되고 프레임 떨어짐"): high in the middle took 13 ms there (10 on the
+                    // clip), 10-25% of the originals were skipped for minutes (94-102 fps shown, 1% low 43) and it was kept as "heavy".
+                    // One in ten skipped for 6 s in a row is not keeping up: one step down. PKAPP_VFG_SKIP_QUARTER=1: a quarter, as before.
+                    static const bool quarter = GetEnvironmentVariableW(L"PKAPP_VFG_SKIP_QUARTER", nullptr, 0) != 0;
+                    if (from_high && !vfg_auto_lower() && vfg_auto_floor() && (!quarter || k2 * 4 > s2) && vfg_step_down(quarter ? "a quarter of the originals skipped" : "one original in ten or more skipped for 6 s", 0.0, src_ms)) return;
                     if (from_high && !vfg_auto_lower()) { vfg_heavy("originals came while the engine was busy", k2, s2); return; }
                     if (from_high)
                     {
@@ -2639,6 +2680,19 @@ static void speed_check(double took)
                 return;
             }
         }
+    }
+    // 12-12 (3070 19th: 4K 30 fps VFG medium 4x + DLSS 5 took 65.6 ms for 33.4 and went to originals only, 30 fps to the end; 117s
+    // made 3 then 2 and showed 60). User: "그때만 장수 줄여줘": only where making would stop altogether, one picture fewer per original
+    // is made instead (the setting is kept, the multiplier row and the home screen say so). PKAPP_ORIG_ONLY=1: originals only as before.
+    static const bool orig_only = GetEnvironmentVariableW(L"PKAPP_ORIG_ONLY", nullptr, 0) != 0;
+    if (!num.too_slow && slow_count >= (smaller ? 900 : 30) && !orig_only && !soft_mult() && !extra && !no_slow && mult_now > fewest)
+    {
+        slow_cap = mult_now - 1;
+        slow_rate = 1000.0 / src_ms;
+        slow_count = 0;
+        mult_short(tune.mult);
+        logf("video: %d pictures per original at most, not originals only (made pictures too slow: %.1f ms for %.1f; the setting is kept)", (int)slow_cap, took, src_ms);
+        return;
     }
     if (num.too_slow ? again < (extra ? 0.5 : 0.95) * src_ms : slow_count >= (smaller ? 900 : 30))
     {
