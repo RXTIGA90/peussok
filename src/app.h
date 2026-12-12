@@ -73,3 +73,4 @@ bool ui_needs_numbers();              // something on the screen shows computer 
 extern HWND ui_window;
 
 void video_set_label(const std::wstring &text, int px);
+extern bool app_first_run; // 12-11 (user): the first start on this PC (no settings yet): the guide opens once by itself

@@ -72,10 +72,12 @@ static void dump_picture(const uint8_t *d, size_t n, const VideoFormat &f)
 }
 static struct Sink : CaptureSink
 {
-    void on_video(const uint8_t *d, size_t n, const VideoFormat &f, LONGLONG arrival, double device_ms) override { video_on_picture(d, n, f, arrival, device_ms < 0); dump_picture(d, n, f); } // -1: a monitor (screen.cpp)
+    // 12-12 (5080 slowed to a 3070, a game on the capture card): the benchmark's own pictures and the game's both went to the engine
+    // (4K VFG medium 17-19 ms, 6.3 in a 4K replay; the 3070 had no signal, 5.07). The game waits while the benchmark runs.
+    void on_video(const uint8_t *d, size_t n, const VideoFormat &f, LONGLONG arrival, double device_ms) override { if (bench_running) return; video_on_picture(d, n, f, arrival, device_ms < 0); dump_picture(d, n, f); } // -1: a monitor (screen.cpp)
     void on_buffer(uint8_t *d, size_t n, const VideoFormat &f) override { video_buffer(d, n, f); }
     void on_stop() override { video_buffers_gone(); }
-    void on_texture(ID3D11Texture2D *t, const D3D11_BOX &b, const VideoFormat &f, LONGLONG arrival) override { video_on_texture(t, b, f, arrival); }
+    void on_texture(ID3D11Texture2D *t, const D3D11_BOX &b, const VideoFormat &f, LONGLONG arrival) override { if (bench_running) return; video_on_texture(t, b, f, arrival); }
     void on_alive(LONGLONG arrival) override { video_alive(arrival); }
     void on_audio(const uint8_t *d, size_t n, const AudioFormat &f) override { if (app.sound && !screen.running()) audio_push(d, n, f); rec_audio(d, n, f, qpc()); }
 } sink;
@@ -695,6 +697,7 @@ static void tick()
     }
     SetThreadExecutionState(signal && app.awake ? ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED : ES_CONTINUOUS);
     update_label();
+    if (video_mult_take_save()) tuning_save(); // 12-12: the multiplier lowered by itself (video.cpp)
     sys_want(ui_needs_numbers() || tune.osd == 3 || app.recording || bench_running);
     static ULONGLONG second;
     if (GetTickCount64() - second >= 1000) { second = GetTickCount64(); record_line(); }
@@ -829,6 +832,7 @@ static void drop_test_switches()
     for (auto &n : names) { SetEnvironmentVariableW(n.c_str(), nullptr); _wputenv_s(n.c_str(), L""); }
 }
 #endif
+bool app_first_run;
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
 {
 #ifdef PK_PUBLIC
@@ -857,6 +861,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     guard_child_begin(cmd);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     timeBeginPeriod(1);
+    app_first_run = ini_int(L"model", -1) < 0 && !ini_int(L"guide_seen", 0); // nothing saved yet (an update keeps its settings)
     tuning_load();
     WNDCLASSW c{};
     c.lpfnWndProc = proc;

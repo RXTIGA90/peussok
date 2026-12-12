@@ -186,9 +186,15 @@ static void note(Col &c, const std::wstring &s, int lines = 1, Ink col = SOFT)
 static float card_top, card_more; // the top of the last card_row (its returned y moves down when the description wraps)
 static float row_right; // room the next row keeps at the right of its title (a field, a switch, buttons); the title never runs under it
 static bool card_wide; // 12-11: the description takes the whole width (the control goes on a line of its own below it)
+// 12-12 (user: "통일성 있게 ... 지금 상태를 위쪽에 초록색으로 표시하고 설명을 간략하면서 명확하게"): what is set now, in green at the top
+// right of the card, as the sliders show their value; set before card_row (segment_row: the chosen name unless given)
+static std::wstring row_value;
 static float card_row(Col &c, const wchar_t *icon, const std::wstring &t, const std::wstring &d, float h = 60)
 {
     float y = c.y, more = 0;
+    const std::wstring value = row_value;
+    row_value.clear();
+    if (!value.empty()) row_right = std::max(row_right, std::ceil(d_width(F_BOLD, value)) + 24);
     const float dw = card_wide ? c.w - 64 : c.w - 120;
     card_wide = false;
     if (!d.empty()) more = std::max(0.f, std::ceil(d_height(F_SMALL, d, dw)) - 21.f); // room for a switch or a value at the right
@@ -200,6 +206,7 @@ static float card_row(Col &c, const wchar_t *icon, const std::wstring &t, const 
     text(F_BOLD, TEXT, c.x + 50, d.empty() ? y : y + 9, c.w - 64 - row_right, th, A_LEFT, t);
     row_right = 0;
     if (!d.empty()) text(F_SMALL, SOFT, c.x + 50, y + 31, dw, 20 + more, A_WRAP, d);
+    if (!value.empty()) text(F_BOLD, ACCENT_HI, c.x + c.w / 3, d.empty() ? y : y + 9, c.w * 2 / 3 - 14, th, A_RIGHT, value);
     c.y += h + more + 6;
     return y + more;
 }
@@ -211,15 +218,15 @@ static void switch_row(Col &c, const wchar_t *icon, const std::wstring &t, const
 }
 static void slider_row(Col &c, const wchar_t *icon, int id, const std::wstring &t, const std::wstring &value, const std::wstring &d, volatile LONG &v, int lo, int hi, int def)
 {
-    row_right = d_width(F_BOLD, value) + 24;
+    row_value = value; // drawn by card_row, as on every other row
     float y = card_row(c, icon, t, d, d.empty() ? 80 : 88);
-    text(F_BOLD, ACCENT_HI, c.x + c.w - 190, card_top + 9, 176, 24, A_RIGHT, value);
     int n = slider(id, c.x + 44, y + (d.empty() ? 46.f : 55.f), c.w - 58, lo, hi, def, v);
     if (gui.changed) InterlockedExchange(&v, n);
     if (gui.released) tuning_save();
 }
-static int segment_row(Col &c, const wchar_t *icon, const std::wstring &t, const std::wstring &d, const std::vector<std::wstring> &names, int now, int enabled = 1 << 30)
+static int segment_row(Col &c, const wchar_t *icon, const std::wstring &t, const std::wstring &d, const std::vector<std::wstring> &names, int now, int enabled = 1 << 30, const std::wstring &value = {})
 {
+    row_value = !value.empty() ? value : now >= 0 && now < (int)names.size() ? names[(size_t)now] : std::wstring();
     float y = card_row(c, icon, t, d, 102);
     return segments(c.x + 14, y + 58, c.w - 28, 34, names, now, enabled);
 }
@@ -307,14 +314,14 @@ static bool rough(const ModelInfo &m) { return m.quality <= 3; }
 static std::wstring rhythm_desc()
 {
     const int f = model_by_id(tune.model)->family;
-    if (overlay_active() && !video_overlay_even() && !(f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3)) return tr(L"게임 위에 겹쳐 보는 동안은 지연이 가장 짧은 '지연 우선'으로 보여 줘요", L"While shown over a game, frames use Latency first (lowest latency)");
-    if (!tune.pace && (f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3)) return tr(L"이 모델은 원본 사이 한가운데 프레임만 만들어서 '고르게'처럼 같은 간격으로 보여 줘요", L"This model only makes the middle frame, so frames are spaced evenly as with Even");
-    return tune.pace ? tr(L"모든 프레임을 같은 간격으로 · 가장 부드럽지만 빠른 곳에 잔상이 생길 수 있어요", L"Same spacing for every frame: smoothest, may ghost at fast motion")
-                     : tr(L"생성 프레임을 원본 바로 앞에 짧게 · 지연이 짧아요 · G-SYNC에선 깜빡이지 않게 간격을 맞춰요", L"Made frames just before the source frame: lowest latency; with G-SYNC spaced so it does not flicker");
+    if (overlay_active() && !video_overlay_even() && !(f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3)) return tr(L"게임 위에 겹쳐 볼 때는 '지연 우선'으로 보여 줘요", L"Over a game, Latency first is used");
+    if (!tune.pace && (f == FAMILY_DLSSG || f == FAMILY_AMDFG || f == FAMILY_FSR3)) return tr(L"이 모델은 가운데 프레임만 만들어 '고르게'와 같아요", L"This model makes the middle frame only: the same as Even");
+    return tune.pace ? tr(L"모든 프레임을 같은 간격으로 · 가장 부드러워요", L"Every frame evenly spaced: smoothest")
+                     : tr(L"생성 프레임을 원본 바로 앞에 · 지연이 가장 짧아요", L"Made frames right before the source frame: lowest latency");
 }
 static std::wstring sync_desc()
 {
-    return tune.sync == 3 ? tr(L"고른 간격으로 바로 보내요 · 모드가 바뀌지 않아 깜빡임이 적어요 (권장)", L"Sent at once, evenly; never switches mode, so less flicker")
+    return tune.sync == 3 ? tr(L"고른 간격으로 바로 보내요 · 깜빡임이 적어요 · 권장", L"Sent at once, evenly: less flicker · recommended")
          : tune.sync == 0 ? tr(L"찢어짐 없음 · 대기열만큼 지연이 늘어요", L"No tearing, latency grows with the queue")
          : tune.sync == 1 ? tr(L"G-SYNC가 프레임마다 따라와요 · 지연이 짧아요", L"G-SYNC follows every frame, low latency")
                           : tr(L"기다리지 않아요 · 화면이 찢어질 수 있어요", L"Never waits, the picture may tear");
@@ -323,26 +330,25 @@ static std::wstring rec_pace()
 {
     int pace, early;
     latency_recommended((int)tune.model, pace, early);
-    return pace ? tr(L" · 이 모델 권장: 고르게", L" · recommended for this model: even") : tr(L" · 이 모델 권장: 지연 우선", L" · recommended for this model: latency first");
+    return pace ? tr(L" · 권장: 고르게", L" · recommended: Even") : tr(L" · 권장: 지연 우선", L" · recommended: Latency first");
 }
 static std::wstring rec_early()
 {
     int pace, early;
     latency_recommended((int)tune.model, pace, early);
-    return early == 2 ? tr(L" · 이 모델 권장: 강", L" · recommended for this model: high") : early ? tr(L" · 이 모델 권장: 약", L" · recommended for this model: low") : tr(L" · 이 모델 권장: 끔", L" · recommended for this model: off");
+    return early == 2 ? tr(L" · 권장: 강", L" · recommended: High") : early ? tr(L" · 권장: 약", L" · recommended: Low") : tr(L" · 권장: 끔", L" · recommended: Off");
 }
 static std::wstring rec_preset()
 {
     int share, margin;
     latency_recommended_more((int)tune.model, share, margin);
-    return share == 20 ? tr(L" · 이 모델 권장: 초저지연", L" · recommended for this model: Instant") : tr(L" · 이 모델 권장: 균형", L" · recommended for this model: Balanced");
+    return share == 20 ? tr(L" · 권장: 초저지연", L" · recommended: Instant") : tr(L" · 권장: 균형", L" · recommended: Balanced");
 }
 static std::wstring early_desc()
 {
-    std::wstring d = tune.early == 0 ? tr(L"원본이 다 들어온 뒤 만들어요 · 가장 정확해요", L"Starts after the whole frame arrived: most exact")
-                   : tune.early == 1 ? tr(L"마지막 일부를 예측해서 먼저 시작해요 · 지연이 조금 줄어요", L"Guesses the last lines and starts earlier: a little less latency")
-                                     : tr(L"더 많이 예측해서 먼저 시작해요 · 지연이 가장 짧고 화면 아래쪽은 덜 정확해요", L"Guesses more and starts earliest: lowest latency, bottom less exact");
-    if (tune.early && num.ahead.get() > 50) d += tr(L" · 작동 중", L" (active)");
+    std::wstring d = tune.early == 0 ? tr(L"원본이 다 들어온 뒤 만들어요 · 가장 정확해요", L"After the whole frame arrived: most exact")
+                   : tune.early == 1 ? tr(L"끝부분을 예측해 먼저 시작해요 · 지연이 조금 줄어요", L"Guesses the last lines: a little less latency")
+                                     : tr(L"더 많이 예측해 가장 먼저 시작해요 · 화면 아래쪽은 덜 정확해요", L"Guesses more, starts earliest: bottom less exact");
     return d + rec_early();
 }
 static int preset_now()
@@ -453,10 +459,16 @@ static void render_card(Col &c, bool numbers)
     else if (alone) hint = tr(L"다른 프로그램은 켜져 있어서 전체 화면이나 알림 때 화면이 까매질 수 있어요. 켜 보세요", L"On in other programs: the screen may go black in full screen or on notifications");
     else if (want && !active && !changed) hint = allowed == 1 ? app.fullscreen ? L"" : tr(L"준비됐어요. 전체 화면에서 작동해요", L"Ready. It works in full screen") : tr(L"아직 작동하지 않아요. NVIDIA 제어판 > G-SYNC 설정도 확인해 주세요", L"Not active yet. Check NVIDIA Control Panel > Set up G-SYNC");
     int rows = numbers ? 4 : 3;
-    float h = 46 + 26 /* 1.0.5: what the chosen sync does */ + (float)rows * 44 + (hint.empty() ? 0.f : 44.f) + (changed ? 44.f : 0.f) + ((ask && step != ALLOW_BUSY) || alone ? 44.f : 0.f), y = c.y;
+    const std::wstring sd = sync_desc(); // 12-12: wraps (it was cut off with "...")
+    const float sdh = std::max(24.f, std::ceil(d_height(F_SMALL, sd, c.w - 32)));
+    float h = 46 + sdh + 2 /* 1.0.5: what the chosen sync does */ + (float)rows * 44 + (hint.empty() ? 0.f : 44.f) + (changed ? 44.f : 0.f) + ((ask && step != ALLOW_BUSY) || alone ? 44.f : 0.f), y = c.y;
     box(c.x, y, c.w, h, 10, CARD, EDGE);
     text(F_ICON, ACCENT, c.x + 14, y + 4, 24, 40, A_CENTER, L"\xE7F4");
     text(F_BOLD, TEXT, c.x + 50, y + 4, c.w - 64, 40, A_LEFT, tr(L"렌더링", L"Rendering"));
+    { // 12-12 (user): the chosen display sync in green at the top, as on every other card
+        const wchar_t *sn[4] = {tr(L"자동", L"Auto"), tr(L"수직", L"V-Sync"), tr(L"가변", L"VRR"), tr(L"끔", L"Off")};
+        text(F_BOLD, ACCENT_HI, c.x + c.w / 3, y + 4, c.w * 2 / 3 - 14, 40, A_RIGHT, std::wstring(tr(L"동기화 ", L"Sync ")) + sn[tune.sync == 3 ? 0 : std::min(3L, (LONG)tune.sync + 1)]);
+    }
     y += 46;
     float lw = c.w * 0.36f, cx = c.x + 16 + lw, cw = c.w - lw - 30;
     auto name = [&](const wchar_t *t) { text(F_BODY, TEXT, c.x + 16, y, c.w * 0.5f, 36, A_LEFT, t); };
@@ -467,8 +479,8 @@ static void render_card(Col &c, bool numbers)
     int s = segments(cx, y + 2, cw, 32, {tr(L"자동", L"Auto"), tr(L"수직", L"V-Sync"), tr(L"가변", L"VRR"), tr(L"끔", L"Off")}, shown_sync);
     if (s >= 0) set(tune.sync, sync_of[s]);
     y += 40;
-    text(F_SMALL, SOFT, c.x + 16, y, c.w - 32, 24, A_LEFT, sync_desc()); // the whole width: beside the buttons it was cut off
-    y += 30;
+    text(F_SMALL, SOFT, c.x + 16, y, c.w - 32, sdh, A_WRAP, sd); // the whole width: beside the buttons it was cut off
+    y += sdh + 6;
     name(tr(L"최대 프레임 대기", L"Frame queue"));
     float qx = c.x + c.w - 14 - 118;
     box(qx, y + 2, 118, 32, 9, ink(0, 0, 0, 70), EDGE);
@@ -602,14 +614,18 @@ static void power(Col &c, float r)
         text(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, A_CENTER, tr(L"생성 성능 부족 · 배수나 DLSS 5를 낮춰 보세요", L"Generation too slow: try a lower multiplier or DLSS 5 setting"));
         c.y += 28;
     }
+    // 12-12 (user): the multiplier and DLSS 5 are kept where the card cannot keep up: said here (not over the picture)
+    if (app.signal && tune.on)
+        for (const std::wstring &n : {video_mult_note(true), video_nr_note()})
+            if (!n.empty()) { text(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, A_CENTER, n); c.y += 28; }
 }
 static void multiplier(Col &c)
 {
     const ModelInfo *info = model_by_id(tune.model);
     int target = (int)(1000.0 / std::max(5.0, num.interval.get()) + 0.5) * (int)tune.mult;
     bool over = info->multi && tune.mult > 2 && num.hz_mhz && target > num.hz_mhz / 1000 + 5;
-    int m = segment_row(c, L"\xE916", tr(L"배수", L"Multiplier"), !info->multi ? std::wstring(tr(L"이 모델은 2배만 돼요", L"This model supports 2x only")) : tune.on && info->multi && tune.mult > 2 && video_mult_now() > 0 && video_mult_now() < tune.mult ? fmt(tr(L"그래픽카드가 따라가지 못해 %d배로 만들어요", L"The graphics card cannot keep up: %dx is made"), video_mult_now()) : over ? fmt(tr(L"%d fps로 만들어요 (모니터 %ld Hz보다 많은 만큼은 화면에 다 나오지 않아요)", L"%d fps is made (the monitor shows %ld Hz of it)"), target, num.hz_mhz / 1000) : info->family == FAMILY_VFG && tune.nr && nr_there() > 0 ? std::wstring(tune.mult == 4 ? tr(L"DLSS 5와 함께면 3배 권장 · 4배는 만든 장면이 가끔 빠져요", L"With DLSS 5, 3x is recommended: 4x leaves out a made picture now and then") : tr(L"원본 프레임을 몇 배로 늘릴지 · DLSS 5와 함께면 3배 권장", L"Frames shown per source frame. With DLSS 5, 3x is recommended"))
-                        : info->family == FAMILY_VFG ? std::wstring(tr(L"원본 프레임을 몇 배로 늘릴지 · 이 모델 권장: 4배", L"Frames shown per source frame. Recommended for this model: 4x")) : std::wstring(tr(L"원본 프레임을 몇 배로 늘릴지", L"Frames shown per source frame")) /* 12-11 combination tests (5080, 4K 30 fps): VFG 4x keeps up alone; with DLSS 5 3x */,
+    int m = segment_row(c, L"\xE916", tr(L"배수", L"Multiplier"), !info->multi ? std::wstring(tr(L"이 모델은 2배만 돼요", L"This model supports 2x only")) : !video_mult_note(false).empty() ? video_mult_note(false) : tune.on && info->multi && tune.mult > 2 && video_mult_now() > 0 && video_mult_now() < tune.mult ? fmt(tr(L"그래픽카드가 따라가지 못해 %d배로 만들어요", L"The graphics card cannot keep up: %dx is made"), video_mult_now()) : over ? fmt(tr(L"%d fps로 만들어요 · 모니터 %ld Hz를 넘는 만큼은 다 보이지 않아요", L"%d fps made: the monitor shows %ld Hz of it"), target, num.hz_mhz / 1000) : info->family == FAMILY_VFG && tune.nr && nr_there() > 0 ? std::wstring(tune.mult == 4 ? tr(L"DLSS 5와 함께면 3배 권장 · 4배는 가끔 장면이 빠져요", L"With DLSS 5, 3x is recommended: 4x drops a frame now and then") : tr(L"원본 1장을 몇 장으로 늘릴지 · DLSS 5와 함께면 3배 권장", L"Frames per source frame. With DLSS 5, 3x is recommended"))
+                        : info->family == FAMILY_VFG ? std::wstring(tr(L"원본 1장을 몇 장으로 늘릴지 · 권장: 4배", L"Frames per source frame · recommended: 4x")) : std::wstring(tr(L"원본 1장을 몇 장으로 늘릴지", L"Frames per source frame")) /* 12-11 combination tests (5080, 4K 30 fps): VFG 4x keeps up alone; with DLSS 5 3x */,
                         {tr(L"2배", L"2x"), tr(L"3배", L"3x"), tr(L"4배", L"4x")}, info->multi ? (int)tune.mult - 2 : 0, info->multi ? 1 << 30 : 1);
     if (m >= 0) set(tune.mult, m + 2);
 }
@@ -646,7 +662,7 @@ static void volume_row(Col &c)
     int v = slider(1, c.x + 110, y + 19, c.w - 236, 0, 100, -1, audio_volume);
     if (gui.changed) InterlockedExchange(&audio_volume, v);
     if (gui.released) tuning_save();
-    text(F_BODY, TEXT, c.x + c.w - 124, y, 34, 60, A_RIGHT, fmt(L"%ld", audio_volume));
+    text(F_BOLD, audio_mute ? SOFT : ACCENT_HI, c.x + c.w - 124, y, 34, 60, A_RIGHT, fmt(L"%ld", audio_volume)); // 12-12: green, as every value
     if (button(c.x + c.w - 82, y + 14, 68, 32, tr(L"음소거", L"Mute"), audio_mute != 0)) set(audio_mute, !audio_mute);
 }
 // The switch of DLSS 5 and, when it is on, how strong; true: something was changed.
@@ -855,7 +871,7 @@ static void page_generate(Col &c)
     if (fam == FAMILY_RIFE)
     {
         heading(c, L"RIFE");
-        int f = segment_row(c, L"\xE7C2", tr(L"RIFE 모션 계산 해상도", L"RIFE motion size"), tr(L"낮을수록 빨라요. 자동은 PC 성능에 맞춰 정해요", L"Smaller is faster. Auto adapts to this PC"), {tr(L"자동", L"Auto"), L"1/2", L"1/4", L"1/8"}, tune.flow);
+        int f = segment_row(c, L"\xE7C2", tr(L"RIFE 모션 계산 해상도", L"RIFE motion size"), tr(L"낮을수록 빨라요 · 자동은 이 PC에 맞춰 정해요", L"Smaller is faster · Auto fits this PC"), {tr(L"자동", L"Auto"), L"1/2", L"1/4", L"1/8"}, tune.flow);
         if (f >= 0) set(tune.flow, f);
     }
     if (fam == FAMILY_VFG || fam == FAMILY_DLSSG) // DLSS FG uses VFG for the fast scenes (at most medium, video.cpp)
@@ -865,13 +881,15 @@ static void page_generate(Col &c)
         const wchar_t *now = video_vfg_auto_now();
         // 12-10 (user): automatic = high in the middle (3x / 4x: the other pictures from it on medium), medium, then low (video.cpp vfg_mix)
         // 12-11 (user): automatic no longer lowers by itself (video.cpp vfg_auto_lower); a heavy moment is told here, not over the picture
-        std::wstring d = tr(L"자동은 높음으로 만들어요(3·4배는 가운데 장면을 높음으로, 나머지는 그 장면에서 보통으로). 그래픽카드가 따라가지 못해도 스스로 낮추지 않고 여기에 알려 드려요. 보통은 빠른 움직임에서 두 장면이 겹쳐 보일 수 있어요",
-                            L"Automatic makes High (3x / 4x: the middle picture High, the others from it on Medium). If the graphics card falls behind it does not lower by itself but tells you here. Medium can show two pictures blended in fast motion");
-        if (now) d += !wcscmp(now, L"low") ? tr(L" · 지금: 낮음", L" · Now: Low") : !wcscmp(now, L"medium") ? tr(L" · 지금: 보통", L" · Now: Medium") : tr(L" · 지금: 높음", L" · Now: High");
-        if (fam == FAMILY_DLSSG) d = tr(L"DLSS FG가 빠른 장면에 같이 쓰는 VFG예요. 자동은 높음으로 만들고 따라가지 못하면 보통으로 바꿔요. 직접 고를 때는 보통까지예요", L"The VFG that DLSS FG uses for fast scenes. Automatic makes High and switches to Medium when the card cannot keep up. Chosen by hand, at most Medium") + (now ? std::wstring(!wcscmp(now, L"low") ? tr(L" · 지금: 낮음", L" · Now: Low") : !wcscmp(now, L"medium") ? tr(L" · 지금: 보통", L" · Now: Medium") : tr(L" · 지금: 높음", L" · Now: High")) : std::wstring());
+        // 12-12 (user): but where high cannot keep up at all it lowers to medium (video.cpp vfg_auto_floor), also told here
+        // 12-12 (user): what is used now goes in green at the top; the words say what automatic does, briefly
+        std::wstring d = fam == FAMILY_DLSSG ? tr(L"DLSS FG가 빠른 장면에 함께 쓰는 VFG · 자동은 높음, 못 따라가면 보통 → 낮음 · 직접 고르면 보통까지", L"The VFG DLSS FG uses for fast scenes · Auto: High, then Medium and Low if the card falls behind · by hand at most Medium")
+                                             : tr(L"자동은 높음으로 만들고, 못 따라가면 보통 → 낮음으로 낮춰요 · 보통·낮음은 빠른 움직임에서 겹쳐 보일 수 있어요", L"Auto makes High, then Medium and Low if the card falls behind · Medium and Low can blend two pictures in fast motion");
         d += video_vfg_heavy_note(); // 12-11: VFG and the VFG beside DLSS FG
+        const std::vector<std::wstring> qn = {tr(L"자동", L"Auto"), tr(L"낮음", L"Low"), tr(L"보통", L"Medium"), tr(L"높음", L"High")};
         const int shown = tune.vfg_q == 3 ? 0 : (int)tune.vfg_q + 1;
-        int q = segment_row(c, L"\xE7C2", tr(L"VFG 화질", L"VFG quality"), d, {tr(L"자동", L"Auto"), tr(L"낮음", L"Low"), tr(L"보통", L"Medium"), tr(L"높음", L"High")}, shown);
+        const std::wstring now_name = !now ? std::wstring() : !wcscmp(now, L"low") ? qn[1] : !wcscmp(now, L"medium") ? qn[2] : qn[3];
+        int q = segment_row(c, L"\xE7C2", tr(L"VFG 화질", L"VFG quality"), d, qn, shown, 1 << 30, tune.vfg_q == 3 && !now_name.empty() ? qn[0] + tr(L" · 지금 ", L" · now ") + now_name : std::wstring());
         if (q >= 0) set(tune.vfg_q, q == 0 ? 3 : q - 1);
     }
     { // 12-09 (1.1.2 dual GPU): only with two graphics cards or more; taken at the next start (video.cpp gpu_pick)
@@ -886,9 +904,10 @@ static void page_generate(Col &c)
             if (!chosen.empty() && now == 0) { now = (int)names.size(); names.push_back(chosen + tr(L" (없음)", L" (not there)")); }
             std::wstring used;
             if (IDXGIAdapter1 *a = video_adapter()) { DXGI_ADAPTER_DESC1 d; if (SUCCEEDED(a->GetDesc1(&d))) used = d.Description; }
+            for (const wchar_t *cut : {L"NVIDIA GeForce ", L"AMD Radeon ", L"Intel(R) ", L"NVIDIA ", L"AMD "}) if (used.rfind(cut, 0) == 0) { used = used.substr(wcslen(cut)); break; }
+            row_value = used; // 12-12: the card in use, in green
             int r = choice_row(c, L"\xE7F4", tr(L"생성할 그래픽카드", L"Card for frame generation"), names, now,
-                               tr(L"지금 쓰는 카드: ", L"In use now: ") + used + tr(L" · 바꾸면 프쑥을 다시 시작할 때 적용돼요. 게임은 Windows 그래픽 설정에서 다른 카드로 정하세요",
-                                                                           L" · A change takes effect at the next start. Set the game to the other card in Windows graphics settings"));
+                               tr(L"바꾸면 다음 실행부터 적용돼요 · 게임은 Windows 그래픽 설정에서 다른 카드로 정하세요", L"Takes effect at the next start · set the game to the other card in Windows graphics settings"));
             if (r >= 0 && r != now && r <= (int)cards.size()) { ini_set(L"gpu_name", r == 0 ? std::wstring() : cards[(size_t)r - 1]); repaint_all(); }
         }
     }
@@ -898,26 +917,27 @@ static void page_generate(Col &c)
     // below 30 fps without stops); latency first: the made pictures right before the original, for "Generated frame time"
     int p = segment_row(c, L"\xE916", tr(L"프레임 리듬", L"Frame rhythm"), rhythm_desc() + rec_pace(), {tr(L"고르게", L"Even"), tr(L"지연 우선", L"Latency first")}, tune.pace ? 0 : 1);
     if (p >= 0) set(tune.pace, p == 0 ? 1 : 0);
-    slider_row(c, L"\xE916", 10, tr(L"생성 프레임 표시 시간", L"Generated frame time"), tune.pace == 1 ? fmt(tr(L"고르게 · %.1f ms", L"even · %.1f ms"), share) : share > 0 ? fmt(L"%ld%% · %.1f ms%ls", tune.share, share, tune.sync && refresh > share ? tr(L" (<1주기)", L" (<1 refresh)") : L"") : fmt(L"%ld%%", tune.share), tr(L"짧으면 지연이 줄고 길면 움직임이 고르게 보여요", L"Shorter: less latency. Longer: smoother"), tune.share, 20, 50, 25);
-    slider_row(c, L"\xE81C", 11, tr(L"여유 시간", L"Safety margin"), fmt(L"%.1f ms", tune.margin_x10 / 10.0), tr(L"늘리면 끊김이 줄고, 줄이면 지연이 짧아져요", L"Higher: steadier. Lower: less latency"), tune.margin_x10, 0, 30, 1);
-    int e = segment_row(c, L"\xE945", tr(L"선행 생성", L"Start early"), early_desc(), {tr(L"끔", L"Off"), tr(L"약", L"Low"), tr(L"강", L"High")}, tune.early);
+    slider_row(c, L"\xE916", 10, tr(L"생성 프레임 표시 시간", L"Generated frame time"), tune.pace == 1 ? fmt(tr(L"고르게 · %.1f ms", L"even · %.1f ms"), share) : share > 0 ? fmt(L"%ld%% · %.1f ms%ls", tune.share, share, tune.sync && refresh > share ? tr(L" (<1주기)", L" (<1 refresh)") : L"") : fmt(L"%ld%%", tune.share), tr(L"짧으면 지연이 줄고, 길면 움직임이 고르게 보여요", L"Shorter: less latency · longer: smoother"), tune.share, 20, 50, 25);
+    slider_row(c, L"\xE81C", 11, tr(L"여유 시간", L"Safety margin"), fmt(L"%.1f ms", tune.margin_x10 / 10.0), tr(L"늘리면 끊김이 줄고, 줄이면 지연이 짧아져요", L"Higher: steadier · lower: less latency"), tune.margin_x10, 0, 30, 1);
+    const std::vector<std::wstring> early_names = {tr(L"끔", L"Off"), tr(L"약", L"Low"), tr(L"강", L"High")};
+    int e = segment_row(c, L"\xE945", tr(L"선행 생성", L"Start early"), early_desc(), early_names, tune.early, 1 << 30, early_names[(size_t)std::min(2L, std::max(0L, (LONG)tune.early))] + (tune.early && num.ahead.get() > 50 ? tr(L" · 작동 중", L" · active") : L""));
     if (e >= 0) set(tune.early, e);
     heading(c, tr(L"생성 프레임 보호 · 모델마다 따로 저장", L"Protecting made frames (kept per model)"));
     // 1.1.1: each model keeps its own switches; the line says what this model is recommended (12-04 night tests)
     int rh, rt, rr;
     protect_recommended((int)tune.model, rh, rt, rr);
-    auto rec = [](int on) { return std::wstring(on ? tr(L" · 이 모델 권장: 켬", L" · recommended for this model: on") : tr(L" · 이 모델 권장: 끔", L" · recommended for this model: off")); };
-    switch_row(c, L"\xE7B5", tr(L"HUD 보호", L"HUD protection"), tr(L"고정된 HUD가 일그러지지 않게 해요", L"Keeps fixed HUD steady") + rec(rh), tune.hud);
-    switch_row(c, L"\xE8D2", tr(L"글자 보호", L"Text protection"), tr(L"자막·안내 문구를 보호해요", L"Protects subtitles") + rec(rt), tune.text);
-    switch_row(c, L"\xE7B5", tr(L"반투명 HUD 보호 (실험)", L"See-through HUD protection (trial)"), tr(L"비쳐 보이는 미니맵·패널의 선이 끌려가지 않게 해요 · 켜고 몇 초 뒤부터", L"Keeps lines of see-through minimaps and panels in place, after a few seconds") + rec(0), tune.overlay);
-    switch_row(c, L"\xE77B", tr(L"얼굴·움직임 보정 (실험)", L"Face and motion fix (trial)"), tr(L"움직임이 어긋난 부분을 바로잡아요", L"Fixes areas off the motion") + rec(rr), tune.repair);
-    slider_row(c, L"\xE8B2", 12, tr(L"장면 전환 감지", L"Scene cut detection"), tune.cut ? fmt(L"%ld", tune.cut) : tr(L"끔", L"Off"), tr(L"장면이 바뀔 때 겹쳐 보이면 값을 낮추세요", L"Lower it if scene cuts look blended"), tune.cut, 0, 96, 40);
+    auto rec = [](int on) { return std::wstring(on ? tr(L" · 권장: 켬", L" · recommended: on") : tr(L" · 권장: 끔", L" · recommended: off")); };
+    switch_row(c, L"\xE7B5", tr(L"HUD 보호", L"HUD protection"), tr(L"조준선·고정 HUD가 일그러지지 않게 해요", L"Keeps crosshairs and fixed HUD steady") + rec(rh), tune.hud);
+    switch_row(c, L"\xE8D2", tr(L"글자 보호", L"Text protection"), tr(L"자막·안내 글자가 깨지지 않게 해요", L"Keeps subtitles and text clean") + rec(rt), tune.text);
+    switch_row(c, L"\xE7B5", tr(L"반투명 HUD 보호 (실험)", L"See-through HUD protection (trial)"), tr(L"비쳐 보이는 미니맵·패널의 선이 끌려가지 않게 해요 · 켜고 몇 초 뒤부터 동작", L"Keeps lines of see-through minimaps in place · works a few seconds after it is on") + rec(0), tune.overlay);
+    switch_row(c, L"\xE77B", tr(L"얼굴·움직임 보정 (실험)", L"Face and motion fix (trial)"), tr(L"움직임이 어긋나 깨진 부분을 바로잡아요", L"Fixes areas the motion got wrong") + rec(rr), tune.repair);
+    slider_row(c, L"\xE8B2", 12, tr(L"장면 전환 감지", L"Scene cut detection"), tune.cut ? fmt(L"%ld", tune.cut) : tr(L"끔", L"Off"), tr(L"장면이 바뀔 때 겹쳐 보이면 낮추세요", L"Lower it if scene cuts look blended"), tune.cut, 0, 96, 40);
 }
 static void page_picture(Col &c)
 {
     heading(c, tr(L"선명도", L"Sharpness"));
     slider_row(c, L"\xE7B3", 13, tr(L"선명도", L"Sharpness"), tune.sharpen ? fmt(L"%ld%%", tune.sharpen) : tr(L"끔", L"Off"), L"", tune.sharpen, 0, 100, -1);
-    switch_row(c, L"\xE7A9", tr(L"생성 프레임만 샤프닝", L"Sharpen generated frames only"), tr(L"원본 프레임은 그대로 두고 생성 프레임만 보정해요", L"Source frames stay untouched"), tune.sharpen_made);
+    switch_row(c, L"\xE7A9", tr(L"생성 프레임만 샤프닝", L"Sharpen generated frames only"), tr(L"원본은 그대로 두고 생성 프레임만 선명하게", L"Source frames stay untouched"), tune.sharpen_made);
     heading(c, tr(L"색", L"Color"));
     int f = segment_row(c, L"\xE790", tr(L"색 범위", L"Color range"), tr(L"검은색이 뜨거나 뭉개지면 바꿔 보세요", L"Change it if black looks gray or crushed"), {tr(L"자동", L"Automatic"), tr(L"제한", L"Limited"), tr(L"전체", L"Full")}, tune.range == 0 ? 0 : tune.range == 2 ? 1 : 2);
     if (f >= 0) set(tune.range, f == 0 ? 0 : f == 1 ? 2 : 1);
@@ -932,7 +952,7 @@ static void page_picture(Col &c)
             int look = -1;
             for (int i = 0; i < 4; i++)
                 if (tune.nr_layers == looks[i][0] && tune.nr_power == looks[i][1] && tune.nr_detail == looks[i][2] && tune.nr_tone == looks[i][3] && tune.nr_keep == looks[i][4] && tune.nr_style == looks[i][5]) look = i;
-            int k = segment_row(c, L"\xE735", tr(L"프리셋", L"Preset"), look < 0 ? tr(L"사용자 설정", L"Custom settings") : tr(L"아래에서 세부 조정할 수 있어요", L"Fine-tune it below"), {tr(L"약하게", L"Light"), tr(L"실사", L"Real"), tr(L"아주 실사", L"Strong"), tr(L"선명", L"Vivid")}, look);
+            int k = segment_row(c, L"\xE735", tr(L"프리셋", L"Preset"), tr(L"아래에서 세부 조정할 수 있어요", L"Fine-tune it below"), {tr(L"약하게", L"Light"), tr(L"실사", L"Real"), tr(L"아주 실사", L"Strong"), tr(L"선명", L"Vivid")}, look, 1 << 30, look < 0 ? std::wstring(tr(L"사용자 설정", L"Custom")) : std::wstring());
             if (k >= 0)
             {
                 tune.nr_layers = looks[k][0];
@@ -949,13 +969,13 @@ static void page_picture(Col &c)
             slider_row(c, L"\xE790", 17, tr(L"원래 색 유지", L"Keep original color"), fmt(L"%ld%%", tune.nr_keep), tr(L"색이 이상하면 늘리세요", L"Raise it if colors look wrong"), tune.nr_keep, 0, 100, 0);
             k = segment_row(c, L"\xE790", tr(L"스타일", L"Style"), L"", {tr(L"기본", L"Default"), tr(L"자연", L"Natural"), tr(L"영화", L"Cinematic")}, tune.nr_style);
             if (k >= 0) set(tune.nr_style, k);
-            k = segment_row(c, L"\xE7C2", tr(L"처리 해상도", L"Processing size"), tr(L"낮을수록 빨라요. 디테일은 원본 해상도로 살려요", L"Smaller is faster. Sharpness is kept"), {tr(L"빠름", L"Fast"), tr(L"보통", L"Normal"), tr(L"원본", L"Full")}, tune.nr_size);
+            k = segment_row(c, L"\xE7C2", tr(L"처리 해상도", L"Processing size"), tr(L"낮을수록 빨라요 · 디테일은 원본 해상도로 살려요", L"Smaller is faster · detail is kept"), {tr(L"빠름", L"Fast"), tr(L"보통", L"Normal"), tr(L"원본", L"Full")}, tune.nr_size);
             if (k >= 0) set(tune.nr_size, k);
-            k = segment_row(c, L"\xE8CB", tr(L"적용 순서", L"Order"), tune.nr_order ? tr(L"원본 프레임에 먼저 적용한 뒤 생성해요. 움직임이 크면 깜빡일 수 있어요", L"Applied to the originals, then frames are made from them. May flicker in fast motion")
-                                                                                     : tr(L"프레임을 먼저 생성한 뒤 적용해요. 깜빡임이 가장 적어요", L"Frames are made first and the change is laid over them. Least flicker"),
+            k = segment_row(c, L"\xE8CB", tr(L"적용 순서", L"Order"), tune.nr_order ? tr(L"원본에 먼저 적용하고 생성해요 · 빠른 움직임에서 깜빡일 수 있어요", L"Applied to the originals first · may flicker in fast motion")
+                                                                                     : tr(L"생성한 뒤 적용해요 · 깜빡임이 가장 적어요", L"Applied after the frames are made · least flicker"),
                             {tr(L"생성 뒤 (기본)", L"After (default)"), tr(L"생성 전", L"Before")}, tune.nr_order);
             if (k >= 0) set(tune.nr_order, k);
-            slider_row(c, L"\xE9F5", 22, tr(L"깜빡임 억제", L"Flicker reduction"), fmt(L"%ld%%", tune.nr_steady), tr(L"높을수록 질감 떨림이 줄어요. 너무 높으면 움직일 때 잔상이 생겨요", L"Higher: steadier texture. Too high: trails in motion"), tune.nr_steady, 0, 95, 90);
+            slider_row(c, L"\xE9F5", 22, tr(L"깜빡임 억제", L"Flicker reduction"), fmt(L"%ld%%", tune.nr_steady), tr(L"높을수록 질감 떨림이 줄어요 · 너무 높으면 잔상이 생겨요", L"Higher: steadier texture · too high: trails"), tune.nr_steady, 0, 95, 90);
         }
         note(c, tr(L"DLSS 5 파일은 프쏙 폴더에 들어 있어요. 켜면 선행 생성은 꺼져요. 고정된 HUD는 원래 색을 유지해요", L"The DLSS 5 file comes with PEUSSOK. Start early does not work with it. A fixed HUD keeps its colors"), 2);
         // how to get the file: NVIDIA's own file only, never a changed or downloaded copy
@@ -1281,7 +1301,7 @@ static void page_screen(Col &c)
     if (s >= 0) set(tune.fit, s);
     heading(c, tr(L"동기화", L"Sync"));
     render_card(c, false);
-    note(c, tr(L"자동이 가장 무난해요 (항상 기다리지 않고 바로 표시, G-SYNC 상태가 바뀌어도 방식이 그대로). 수직: 찢어짐 없음, 지연 약 3 ms 증가. 가변·끔: 지연이 짧아요. 최대 프레임 대기는 수직 동기화에서만 적용돼요", L"Auto suits most (always shown at once, the same way whatever G-SYNC does). V-Sync: no tearing, about 3 ms slower. VRR and Off: low latency. The frame queue is used with V-Sync only"), 2);
+    note(c, tr(L"자동이 가장 무난해요 · 수직은 찢어짐이 없지만 지연이 약 3 ms 늘어요 · 최대 프레임 대기는 수직일 때만 적용돼요", L"Auto suits most · V-Sync: no tearing, about 3 ms more latency · the frame queue applies with V-Sync only"), 2);
     if (num.hdr > 0)
     {
         heading(c, L"HDR");
@@ -1502,9 +1522,9 @@ static void page_record(Col &c)
     record_row(c);
     bool on = rec_on();
     if (on) note(c, tr(L"아래 설정은 다음 녹화부터 적용돼요", L"Changes below apply to the next recording"), 1, AMBER);
-    int k = segment_row(c, L"\xE7F4", tr(L"녹화 대상", L"What to record"), tr(L"보이는 그대로를 고르면 생성 프레임까지 녹화돼요", L"As shown includes the made frames"), {tr(L"보이는 그대로", L"As shown"), tr(L"원본만", L"Originals only")}, rec_made ? 0 : 1);
+    int k = segment_row(c, L"\xE7F4", tr(L"녹화 대상", L"What to record"), tr(L"보이는 그대로는 생성 프레임까지 녹화해요", L"As shown includes the made frames"), {tr(L"보이는 그대로", L"As shown"), tr(L"원본만", L"Originals only")}, rec_made ? 0 : 1);
     if (k >= 0) set(rec_made, k == 0);
-    k = segment_row(c, L"\xE790", tr(L"코덱", L"Codec"), tr(L"HEVC가 같은 크기에 더 깨끗해요. 안 열리는 곳이 있으면 H.264", L"HEVC is cleaner for its size; H.264 plays everywhere"), {tr(L"자동", L"Automatic"), L"HEVC", L"H.264"}, (int)rec_codec_pref);
+    k = segment_row(c, L"\xE790", tr(L"코덱", L"Codec"), tr(L"HEVC가 더 깨끗해요 · 안 열리는 곳이 있으면 H.264", L"HEVC is cleaner · H.264 plays everywhere"), {tr(L"자동", L"Automatic"), L"HEVC", L"H.264"}, (int)rec_codec_pref);
     if (k >= 0) set(rec_codec_pref, k);
     int mb4k[3] = {48, 80, 128};
     k = segment_row(c, L"\xE7B3", tr(L"화질", L"Quality"), fmt(tr(L"4K 60fps HEVC 기준 약 %d Mbps", L"About %d Mbps for 4K 60 HEVC"), mb4k[std::min(2L, std::max(0L, (LONG)rec_quality))]), {tr(L"작게", L"Smaller"), tr(L"보통", L"Normal"), tr(L"높게", L"High")}, (int)rec_quality);
@@ -1539,32 +1559,33 @@ static RailSpot rail_spot[PAGES]; // the rail's tabs as last drawn
 struct GuideStep { int page, mark; const wchar_t *t_ko, *t_en, *b_ko, *b_en; };
 static const GuideStep guide_steps[] = {
     {P_HOME, M_NONE, L"프쏙에 오신 걸 환영해요", L"Welcome to PEUSSOK",
-     L"게임 화면의 프레임을 늘려서 더 부드럽게 보여 줘요. 캡처보드로 받은 콘솔 게임도, PC 게임 창도 돼요. 30fps 게임은 60fps 이상으로 보여요.\n\n중요한 곳만 짧게 둘러볼게요.",
-     L"PEUSSOK shows a game with more frames: a console through a capture card or a PC game window. A 30 fps game looks like 60 fps or more.\n\nA short tour of the important places."},
+     L"게임 화면의 프레임을 늘려서 더 부드럽게 보여 줘요. 캡처보드로 받은 콘솔 게임도, PC 게임 창도 돼요. 30fps 게임은 60fps 이상으로 보여요.\n\n먼저 입력을 고르고, 벤치마크로 이 컴퓨터에 맞는 설정을 넣은 다음 중요한 곳을 짧게 둘러볼게요.",
+     L"PEUSSOK shows a game with more frames: a console through a capture card or a PC game window. A 30 fps game looks like 60 fps or more.\n\nFirst choose the input and let the benchmark set what suits this PC, then a short tour."},
     {P_INPUT, M_DEVICE, L"1. 입력 고르기", L"1. Choose the input",
      L"왼쪽 '입력' 탭이에요. 콘솔이 연결된 캡처보드를 고르세요. 형식·해상도·초당 장수는 '자동'이 가장 좋아요.\n\nPC 게임이나 리모트 플레이는 입력 종류에서 '창'을 고르고 그 창을 고르세요. '게임 위에 겹쳐 보기'를 켜면 게임 창 위에 바로 보여요.", L"The Input tab on the left. Choose the card your console is connected to and leave the format on Automatic.\n\nFor a PC game or remote play, choose Window as the input type and pick its window. Turn on Show over the game to see it right over the game window."},
-    {P_HOME, M_POWER, L"2. 켜고 끄기", L"2. On and off",
+    {P_HOME, M_RAIL_BENCH, L"2. 내 컴퓨터에 맞추기 (꼭 한 번)", L"2. Fit it to this PC (do this once)",
+     L"왼쪽 '벤치마크'에서 '전체'를 한 번 돌려 주세요. 모델마다 몇 배까지 되는지, NVIDIA VFG는 높음·보통·낮음 중 어디까지 되는지 재요 (몇 분 걸려요).\n\n끝나면 게임 프레임(30·60fps)을 고르고 '이 설정 쓰기'를 누르세요. 이 컴퓨터에 맞는 모델·배수·화질이 들어가요.",
+     L"Run Full once in Benchmark on the left. It measures how far each model goes on this PC, and which NVIDIA VFG quality (high, medium, low) keeps up (a few minutes; the capture pauses meanwhile).\n\nThen pick your game's frame rate (30 or 60 fps) and press Use these settings: model, multiplier, quality and frame rhythm are set for this PC."},
+    {P_HOME, M_POWER, L"3. 켜고 끄기", L"3. On and off",
      L"가운데 원을 누르면 프레임 생성이 켜지고 꺼져요. 원 안에는 지금 보이는 fps와 원본 fps가 나와요. 단축키(기본 Ctrl+Alt+G)로도 돼요.", L"Click the circle to switch frame generation on or off. It shows the frames you see and the source frames. The hotkey (Ctrl+Alt+G by default) works too."},
-    {P_HOME, M_PRESETS, L"3. 반응과 화질 고르기", L"3. Response or quality",
+    {P_HOME, M_PRESETS, L"4. 반응과 화질 고르기", L"4. Response or quality",
      L"모델을 고르면 그 모델에 맞는 프리셋이 자동으로 골라져요 (아래 '이 모델 권장'). 반응이 중요한 게임은 '초저지연', 부드러움이 중요하면 '화질 우선'을 고르세요. 바꾼 값은 모델마다 기억해요.", L"Choosing a model picks the preset that suits it ('recommended for this model' below). Instant for fast games, Quality for the smoothest motion. Your choice is kept per model."},
-    {P_HOME, M_PRESETS, L"4. 지연을 줄이려면", L"4. For the lowest latency",
+    {P_HOME, M_PRESETS, L"5. 지연을 줄이려면", L"5. For the lowest latency",
      L"위 줄의 '지연'은 원본이 들어와서 화면에 나올 때까지의 시간이에요. 프리셋을 바꾸면 바로 달라져요. '생성'은 그래픽카드가 프레임을 만드는 시간이에요.\n\n지연을 줄이려면\n· '초저지연' 프리셋을 고르세요\n· 프레임 리듬을 '지연 우선'으로 (다음 단계)\n· 배수를 낮추세요 (4배 → 2배)\n· 전체 화면, G-SYNC·FreeSync를 켜세요",
      L"'Latency' in the line above is the time from an original coming in to the screen: it changes as soon as you pick a preset. 'Making' is the time the graphics card takes to make the frames.\n\nFor the lowest latency\n· pick Instant\n· set the frame rhythm to Latency first (next step)\n· use a lower multiplier (4x → 2x)\n· play in full screen with G-SYNC / FreeSync on"},
-    {P_HOME, M_RHYTHM, L"5. 프레임 리듬", L"5. Frame rhythm",
+    {P_HOME, M_RHYTHM, L"6. 프레임 리듬", L"6. Frame rhythm",
      L"'고르게'(기본)는 모든 프레임을 같은 간격으로 보여 줘서 가장 부드러워요.\n\n'지연 우선'은 프레임이 준비되는 대로 바로 보여 줘서 지연이 짧아요 (NVIDIA VFG·RIFE에서 약 7 ms). 대신 조금 덜 고르게 보여요.\n\n반응이 중요한 게임은 '지연 우선'을 고르세요.",
      L"Even (the default) shows every frame at the same interval: the smoothest.\n\nLatency first shows each frame as soon as it is ready: shorter latency (about 7 ms with NVIDIA VFG and RIFE), a little less even.\n\nPick Latency first for games where response matters."},
-    {P_HOME, M_MODEL, L"6. 모델", L"6. Model",
+    {P_HOME, M_MODEL, L"7. 모델", L"7. Model",
      L"프레임을 만드는 방법이에요. '추천'이 붙은 모델을 쓰세요. 모델을 고르면 그 모델에 맞는 권장 설정(지연·보호 기능)이 자동으로 들어가요.\n\nNVIDIA VFG·DLSS FG 파일은 프쏙에 함께 들어 있어서 따로 받을 필요가 없어요.", L"How the frames are made. Use the one marked Best here. Choosing a model also sets what suits it (latency and protection).\n\nThe NVIDIA VFG and DLSS FG files come with PEUSSOK: nothing to download."},
-    {P_HOME, M_MULT, L"7. 배수", L"7. Multiplier",
+    {P_HOME, M_MULT, L"8. 배수", L"8. Multiplier",
      L"원본 한 장을 몇 장으로 늘릴지예요. 30fps 게임은 2배면 60, 4배면 120fps가 돼요. 모니터 주사율을 넘지 않게 고르세요 (60fps 게임은 2배).", L"How many frames per source frame: 30 fps becomes 60 with 2x, 120 with 4x. Stay within your monitor's refresh rate (2x for a 60 fps game)."},
-    {P_HOME, M_FULL, L"8. 전체 화면", L"8. Full screen",
+    {P_HOME, M_FULL, L"9. 전체 화면", L"9. Full screen",
      L"게임은 전체 화면에서 하세요. 지연이 가장 짧아요. F11로도 바꿀 수 있고, Esc를 누르면 나와요.", L"Play in full screen: it has the lowest latency. F11 switches, Esc leaves."},
-    {P_HOME, M_RECORD, L"9. 녹화", L"9. Recording",
+    {P_HOME, M_RECORD, L"10. 녹화", L"10. Recording",
      L"보이는 화면 그대로 소리와 함께 MP4로 저장해요. 다시 누르면 멈춰요. Ctrl+Alt+R로도 돼요. 그래픽카드 인코더를 써서 지연이 늘지 않아요.", L"Saves what you see, with sound, as MP4. Click again to stop. Ctrl+Alt+R works too. The graphics card's encoder is used, so latency does not grow."},
-    {P_SCREEN, M_RAIL_SCREEN, L"10. 화면 설정", L"10. Display settings",
+    {P_SCREEN, M_RAIL_SCREEN, L"11. 화면 설정", L"11. Display settings",
      L"G-SYNC·FreeSync, HDR, 게임 화면 위 fps·지연 표시는 여기 있어요. 소리·녹화 설정은 그 아래 탭에 있어요.", L"G-SYNC/FreeSync, HDR and the on-screen fps and latency are here. Sound and recording have their own tabs below."},
-    {P_HOME, M_RAIL_BENCH, L"11. 내 컴퓨터에 맞추기", L"11. Fit it to this PC",
-     L"홈의 '내 컴퓨터에 맞는 설정 찾기'나 왼쪽 '벤치마크'를 누르면 이 컴퓨터에서 잘 도는 모델과 배수를 찾아 줘요. 처음 한 번 해 보세요.", L"Find the best settings for this PC on the home page, or Benchmark on the left, finds the model and multiplier that run well on this PC. Try it once."},
     {P_HOME, M_RAIL_GUIDE, L"다 됐어요", L"All set",
      L"이 안내는 왼쪽 아래 '사용 가이드'에서 언제든 다시 볼 수 있어요. 자세한 내용은 설명서.txt에 있어요.", L"Open this tour again with Guide at the bottom left. More in the manual (설명서.txt / README.txt)."},
 };
@@ -1932,8 +1953,8 @@ static void draw_bench(float W, float H)
     else
     {
         const bool nr5 = bench_nr_possible(); // 12-11: DLSS 5 is measured too (4K in the quick run, every size in the full one)
-        if (main_button(bx - 186, y + 10, 186, 42, nr5 ? tr(L"전체 (약 2분 30초)", L"Full (2.5 min)") : tr(L"전체 (약 1분 30초)", L"Full (90 s)"), L"\xE768")) { app_bench(true); app_screen_changed(); return; }
-        if (button(bx - 346, y + 10, 152, 42, nr5 ? tr(L"빠르게 (약 1분)", L"Quick (1 min)") : tr(L"빠르게 (약 30초)", L"Quick (30 s)"))) { app_bench(false); app_screen_changed(); return; }
+        if (main_button(bx - 186, y + 10, 186, 42, nr5 ? tr(L"전체 (약 3~6분)", L"Full (3-6 min)") : tr(L"전체 (약 2~4분)", L"Full (2-4 min)"), L"\xE768")) { app_bench(true); app_screen_changed(); return; }
+        if (button(bx - 346, y + 10, 152, 42, nr5 ? tr(L"빠르게 (약 1~3분)", L"Quick (1-3 min)") : tr(L"빠르게 (약 1~2분)", L"Quick (1-2 min)"))) { app_bench(false); app_screen_changed(); return; }
     }
     y += 70;
     float cw = (w - 12) / 2, ch = 156;
@@ -1947,7 +1968,7 @@ static void draw_bench(float W, float H)
         int steps = std::max(1, (int)bench_steps), done = (int)bench_done;
         float pw = cw - 296;
         text(F_BOLD, ACCENT_HI, sx + 18, y + 10, pw, 26, A_LEFT, tr(L"측정 중", L"Measuring"));
-        text(F_HEAD, TEXT, sx + 18, y + 38, pw, 28, A_LEFT, bench_model_now >= 0 ? fmt(L"%ls · %ls", models[bench_model_now].name, bench_size_name(bench_size_now)) : bench_model_now == -2 ? fmt(L"DLSS 5 · %ls", bench_size_name(bench_size_now)) : tr(L"테스트 영상 준비 중", L"Preparing the test image"));
+        text(F_HEAD, TEXT, sx + 18, y + 38, pw, 28, A_LEFT, bench_model_now >= 0 ? fmt(L"%ls · %ls", models[bench_model_now].name, bench_size_name(bench_size_now)) : bench_model_now == -2 ? fmt(L"DLSS 5 · %ls", bench_size_name(bench_size_now)) : bench_model_now <= -3 ? fmt(L"NVIDIA VFG %ls · %ls", bench_vfg_q_name(bench_model_now == -3 ? 2 : 0), bench_size_name(bench_size_now)) : tr(L"테스트 영상 준비 중", L"Preparing the test image"));
         text(F_SMALL, SOFT, sx + 18, y + 66, pw, 22, A_LEFT, fmt(L"%d / %d", done, steps));
         box(sx + 18, y + 98, pw, 8, 4, ink(255, 255, 255, 30));
         box(sx + 18, y + 98, pw * (float)done / (float)steps, 8, 4, ACCENT);
@@ -1981,13 +2002,14 @@ static void draw_bench(float W, float H)
             const double lat_fast = b.made + std::min((m - 1) * std::max(src / std::max(1, m) * 0.4, refresh + 0.1), (m - 1) * src / std::max(1, m)) + 0.5;
             if (m >= 2)
             {
-                text(F_HEAD, TEXT, rx, y + 28, rw, 28, A_LEFT, fmt(tr(L"%ls · %ls · %d배 (%dfps 게임)", L"%ls · %ls · %dx (%d fps game)"), model_by_id(r.model_id[r.best_model])->name, bench_size_name(r.best_size), m, fps));
+                text(F_HEAD, TEXT, rx, y + 28, rw, 28, A_LEFT, fmt(tr(L"%ls%ls · %ls · %d배 (%dfps 게임)", L"%ls%ls · %ls · %dx (%d fps game)"), model_by_id(r.model_id[r.best_model])->name, r.model_id[r.best_model] == 9 ? (std::wstring(L" ") + bench_vfg_q_name(bench_vfg_best_q(r, r.best_size, fps, m))).c_str() : L"", bench_size_name(r.best_size), m, fps));
                 text(F_SMALL, SOFT, rx, y + 56, rw, 22, A_LEFT, fmt(tr(L"프레임 리듬 %ls · 선행 생성 %ls · 화면 동기화 자동", L"Rhythm %ls · start early %ls · sync auto"), even ? tr(L"고르게", L"even") : tr(L"지연 우선", L"latency first"), early == 2 ? tr(L"강", L"high") : early == 1 ? tr(L"약", L"low") : tr(L"끔", L"off")));
                 text(F_SMALL, SOFT, rx, y + 78, rw, 22, A_LEFT, even ? fmt(tr(L"예상 지연 약 %.0f ms · 지연 우선이면 약 %.0f ms (덜 고름)", L"About %.0f ms; latency first about %.0f ms (less even)"), lat_even, lat_fast)
                                                                     : fmt(tr(L"예상 지연 약 %.0f ms · 고르게면 약 %.0f ms (더 부드러움)", L"About %.0f ms; even about %.0f ms (smoother)"), lat_fast, lat_even));
                 if (main_button(rx, y + 110, 124, 34, tr(L"이 설정 쓰기", L"Use these settings")))
                 {
                     use_model(*model_by_id(r.model_id[r.best_model]));
+                    if (r.model_id[r.best_model] == 9) tune.vfg_q = bench_vfg_best_q(r, r.best_size, fps, m); // 12-11: the quality that keeps up
                     tune.mult = m;
                     tune.pace = even ? 1 : 0;
                     tune.early = early;
@@ -2003,7 +2025,10 @@ static void draw_bench(float W, float H)
     else text(F_BODY, SOFT, sx + 18, y + 20, cw - 36, 110, A_WRAP, tr(L"아직 측정 기록이 없어요. 위의 \"빠르게\"나 \"전체\"를 누르면 모델별 사용 가능 여부, 최대 배수, 알맞은 해상도를 알려 줘요.", L"Not measured yet. Press Quick or Full to see which models work, up to which multiplier, and at which resolution."));
     y += ch + 12;
     const bool nr_row5 = bench_nr_possible() || r.nr_model >= 0; // 12-11: a row for DLSS 5
-    int rows = std::max(1, r.models + (nr_row5 ? 1 : 0));
+    int vfg_m = -1; // 12-11: NVIDIA VFG high and low under the model rows (the VFG row is medium)
+    for (int m = 0; m < r.models; m++) if (r.model_id[m] == 9 && r.reason[m].empty() && nvidia_rtx()) vfg_m = m;
+    const int vrows = vfg_m >= 0 ? 2 : 0;
+    int rows = std::max(1, r.models + vrows + (nr_row5 ? 1 : 0));
     float head = 66, rh = std::min(62.f, std::max(40.f, (H - y - 18 - head - 32) / (float)rows));
     box(x, y, w, head + rh * (float)rows + 34, 12, CARD, EDGE);
     text(F_BOLD, TEXT, x + 18, y + 6, 160, 34, A_LEFT, tr(L"게임 프레임", L"Game frame rate"));
@@ -2021,7 +2046,7 @@ static void draw_bench(float W, float H)
         bool now = run && bench_model_now == m;
         if (now) fill(x + 1, ry + 1, 3, rh - 2, ACCENT);
         text(F_BOLD, now ? ACCENT_HI : TEXT, nx, ry + rh / 2 - 22, nw, 24, A_LEFT, model_by_id(r.model_id[m])->name);
-        text(F_SMALL, SOFT, nx, ry + rh / 2, nw, 20, A_LEFT, r.reason[m].empty() ? fmt(tr(L"화질 %ls", L"Quality %ls"), model_psnr(r.model_id[m])) : r.reason[m]);
+        text(F_SMALL, SOFT, nx, ry + rh / 2, nw, 20, A_LEFT, !r.reason[m].empty() ? r.reason[m] : r.model_id[m] == 9 || r.model_id[m] == 12 ? fmt(tr(L"VFG 보통 · 화질 %ls", L"VFG medium · quality %ls"), model_psnr(r.model_id[m])) : fmt(tr(L"화질 %ls", L"Quality %ls"), model_psnr(r.model_id[m])));
         for (int i = 0; i < 3; i++)
         {
             const BenchCell &c = r.cell[m][i];
@@ -2037,10 +2062,35 @@ static void draw_bench(float W, float H)
         int best = r.valid ? bench_recommended_size(r, m) : -1;
         text(F_BOLD, best >= 0 ? TEXT : DIM, nx + nw + 3 * colw, ry, lw, rh, A_LEFT, best >= 0 ? bench_size_name(best) : r.valid ? tr(L"없음", L"None") : L"—");
     }
+    for (int k = 0; k < vrows; k++)
+    {
+        float ry = y + head + (float)(r.models + k) * rh;
+        fill(x + 12, ry, w - 24, 1, EDGE);
+        bool now = run && bench_model_now == -3 - k;
+        if (now) fill(x + 1, ry + 1, 3, rh - 2, ACCENT);
+        const int q = k == 0 ? 2 : 0;
+        text(F_BOLD, now ? ACCENT_HI : TEXT, nx, ry + rh / 2 - 22, nw, 24, A_LEFT, fmt(L"NVIDIA VFG %ls", bench_vfg_q_name(q)));
+        text(F_SMALL, SOFT, nx, ry + rh / 2, nw, 20, A_LEFT, tr(L"생성 탭 VFG 화질", L"VFG quality in Generation"));
+        int best = -1;
+        for (int i = 0; i < 3; i++)
+        {
+            const BenchCell &c = r.vfg_q[k][i];
+            float cx = nx + nw + (float)i * colw;
+            if (c.state == 1)
+            {
+                int n = cell_mult(c);
+                if (n >= 2) best = i;
+                text(F_BOLD, mult_color(n), cx, ry + rh / 2 - 22, colw - 8, 24, A_LEFT, n >= 2 ? fmt(tr(L"%d배 · %d fps", L"%dx · %d fps"), n, n * bench_fps) : std::wstring(tr(L"불가", L"Too slow")));
+                text(F_SMALL, SOFT, cx, ry + rh / 2, colw - 8, 20, A_LEFT, fmt(L"%.2f ms · %.1f ms", (double)c.gen, (double)c.latency));
+            }
+            else text(F_SMALL, DIM, cx, ry, colw - 8, rh, A_LEFT, c.state == 2 ? tr(L"안 됨", L"Not possible") : now && bench_size_now == i ? tr(L"측정 중…", L"Measuring…") : L"—");
+        }
+        text(F_BOLD, best >= 0 ? TEXT : DIM, nx + nw + 3 * colw, ry, lw, rh, A_LEFT, best >= 0 ? bench_size_name(best) : r.valid && r.vfg_q[k][2].state ? tr(L"없음", L"None") : L"—");
+    }
     if (nr_row5)
     {
         // 12-11 (user): DLSS 5 with the model and DLSS 5 settings in use: the largest multiplier that kept up, and DLSS 5's time a picture
-        float ry = y + head + (float)r.models * rh;
+        float ry = y + head + (float)(r.models + vrows) * rh;
         fill(x + 12, ry, w - 24, 1, EDGE);
         bool now = run && bench_model_now == -2;
         if (now) fill(x + 1, ry + 1, 3, rh - 2, ACCENT);
@@ -2065,7 +2115,7 @@ static void draw_bench(float W, float H)
         }
         text(F_BOLD, best >= 0 ? TEXT : DIM, nx + nw + 3 * colw, ry, lw, rh, A_LEFT, best >= 0 ? bench_size_name(best) : r.valid && r.nr_model >= 0 && bench_fps != 120 ? tr(L"없음", L"None") : L"—");
     }
-    text(F_SMALL, SOFT, x + 18, y + head + (float)rows * rh + 4, w - 36, 26, A_LEFT, nr_row5 ? tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. DLSS 5 줄은 지금 쓰는 모델·DLSS 5 설정으로 실제로 돌려 따라간 배수예요. NVIDIA VFG는 2배 보통, 3·4배 가운데만 높음으로 재요.", L"1/4 and 1/8: RIFE with a smaller motion size. The DLSS 5 row: the multiplier that really kept up with the model and DLSS 5 settings in use. NVIDIA VFG: medium at 2x, high in the middle at 3x and 4x.") : tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. 배수는 상위 95% 생성 시간 기준이에요. NVIDIA VFG는 2배 보통, 3·4배 가운데만 높음으로 재요.", L"1/4 and 1/8: RIFE with a smaller motion size. Multipliers use the 95% time. NVIDIA VFG: medium at 2x, high in the middle at 3x and 4x."));
+    text(F_SMALL, SOFT, x + 18, y + head + (float)rows * rh + 4, w - 36, 26, A_LEFT, nr_row5 ? tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. NVIDIA VFG·DLSS FG 줄은 VFG 보통, 높음·낮음은 따로 잰 줄이에요. DLSS 5 줄은 지금 쓰는 모델·설정으로 잰 배수예요.", L"1/4 and 1/8: RIFE with a smaller motion size. NVIDIA VFG and DLSS FG rows: VFG medium; high and low have their own rows. DLSS 5 row: the model and settings in use.") : tr(L"1/4·1/8은 RIFE 모션 계산 해상도를 낮춘 결과예요. 배수는 상위 95% 생성 시간 기준이에요. NVIDIA VFG·DLSS FG 줄은 VFG 보통, 높음·낮음은 따로 잰 줄이에요.", L"1/4 and 1/8: RIFE with a smaller motion size. Multipliers use the 95% time. NVIDIA VFG and DLSS FG rows: VFG medium; high and low have their own rows."));
 }
 
 // ---- program window ----
@@ -2246,6 +2296,9 @@ static void draw_main()
     {
         wchar_t v[8];
         if (GetEnvironmentVariableW(L"PKAPP_GUIDE", v, 8)) guide_go(_wtoi(v)); // tests: a step of the guide
+        else if (app_first_run) { app_first_run = false; guide_go(0); } // 12-11 (user): only the first time, once
+        // 12-12 tests (the 5080 slowed to a 3070): start the benchmark by itself, 1 full, 2 quick (results in benchmark.txt)
+        if (GetEnvironmentVariableW(L"PKAPP_BENCH_AUTO", v, 8)) { guide = -1; app_bench(_wtoi(v) == 1); app_screen_changed(); }
     }
     first = false;
     for (bool &m : marked) m = false;

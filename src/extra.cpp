@@ -81,14 +81,15 @@ static const char fix_src[] =
     "float3 rd(Texture2D<float4> t,float2 p){return t.SampleLevel(lin,p/size,0).rgb;}float mx(float3 v){return max(abs(v.x),max(abs(v.y),abs(v.z)));}bool inside(float2 p){return p.x>=0&&p.y>=0&&p.x<size.x&&p.y<size.y;}"
     "static const float2 tap[9]={float2(0,0),float2(-1,-1),float2(1,-1),float2(-1,1),float2(1,1),float2(-2,0),float2(2,0),float2(0,-2),float2(0,2)};"
     /* kind: 2 both, 1 older only, 0.. none -> score; D how far the made picture is away */
-    "void judge(float2 y,float2 f,inout float best,inout float2 bf,inout float bk,inout float bd){float k=size.y/1080.0,tau=FIX_TAU*k;float2 xa=y-0.5*f,xb=y+0.5*f;"
+    "float PT(){return pad.x>0.0?pad.x:0.5;}" /* 12-11: where the made picture lies between the two (3x, 4x: 1/4, 1/2, 3/4) */
+    "void judge(float2 y,float2 f,inout float best,inout float2 bf,inout float bk,inout float bd){float T=PT(),k=size.y/1080.0,tau=FIX_TAU*k;float2 xa=y-T*f,xb=y+(1.0-T)*f;"
     " float2 ea=abs(fa(xa)-f),eb=abs(-fb(xb)-f);bool va=inside(xa)&&ea.x+ea.y<tau,vb=inside(xb)&&eb.x+eb.y<tau;if(!va&&!vb)return;"
-    " float r=0,da=0,db=0,dm=0;[unroll]for(int i=0;i<9;i++){float2 o=tap[i]*k;float3 a=rd(A,xa+o),b=rd(B,xb+o),g=rd(G,y+o);r+=mx(a-b);da+=mx(g-a);db+=mx(g-b);dm+=mx(g-(a+b)*0.5);}r*=255.0/9;"
+    " float r=0,da=0,db=0,dm=0;[unroll]for(int i=0;i<9;i++){float2 o=tap[i]*k;float3 a=rd(A,xa+o),b=rd(B,xb+o),g=rd(G,y+o);r+=mx(a-b);da+=mx(g-a);db+=mx(g-b);dm+=mx(g-lerp(a,b,T));}r*=255.0/9;"
     " float s,kind,d;if(va&&vb&&r<FIX_R){s=3.0-r/40.0;kind=0;d=dm;}else if(va&&!vb){s=1.0;kind=0.5;d=da;}else if(vb&&!va){s=1.0;kind=1.0;d=db;}else return;"
     " if(s>best+0.05){best=s;bf=f;bk=kind;bd=d*255.0/9;}}"
-    "[numthreads(8,8,1)]void solve(uint3 id:SV_DispatchThreadID){if(id.x>=(uint)grid.x||id.y>=(uint)grid.y)return;float2 y=(float2(id.xy)+0.5)*size/grid;float best=0,bk=0,bd=0;float2 bf=0;"
-    " float2 f=-fb(y);[unroll]for(int i=0;i<4;i++)f=-fb(y+0.5*f);judge(y,f,best,bf,bk,bd);"
-    " f=fa(y);[unroll]for(int j=0;j<4;j++)f=fa(y-0.5*f);judge(y,f,best,bf,bk,bd);"
+    "[numthreads(8,8,1)]void solve(uint3 id:SV_DispatchThreadID){if(id.x>=(uint)grid.x||id.y>=(uint)grid.y)return;float2 y=(float2(id.xy)+0.5)*size/grid;float best=0,bk=0,bd=0,T=PT();float2 bf=0;"
+    " float2 f=-fb(y);[unroll]for(int i=0;i<4;i++)f=-fb(y+(1.0-T)*f);judge(y,f,best,bf,bk,bd);"
+    " f=fa(y);[unroll]for(int j=0;j<4;j++)f=fa(y-T*f);judge(y,f,best,bf,bk,bd);"
     " float w=0;if(best>1.5)w=saturate((bd-FIX_BOTH)/10.0);else if(best>0)w=saturate((bd-FIX_ONE)/20.0);MOut[id.xy]=bf;WOut[id.xy]=float2(w,bk);}\n"
     "Texture2D<float2> Raw:register(t0);"
     "[numthreads(8,8,1)]void soften(uint3 id:SV_DispatchThreadID){if(id.x>=(uint)grid.x||id.y>=(uint)grid.y)return;float s=0,n=0;float2 me=Raw[id.xy];[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++){float2 o=Raw[clamp(int2(id.xy)+int2(x,y),int2(0,0),int2(grid)-1)];bool near=abs(x)<2&&abs(y)<2;if(near)s+=o.x;n+=o.x*(o.y==me.y?1:0);}"
@@ -543,9 +544,9 @@ ID3D11ShaderResourceView *extra_motion(int *w, int *h)
     *h = lh[0];
     return dense.s;
 }
-void extra_repair(ID3D11DeviceContext *c, ID3D11ShaderResourceView *older, ID3D11ShaderResourceView *newest, ID3D11ShaderResourceView *made, bool strong)
+void extra_repair(ID3D11DeviceContext *c, ID3D11ShaderResourceView *older, ID3D11ShaderResourceView *newest, ID3D11ShaderResourceView *made, bool strong, float t)
 {
-    float k[8] = {(float)W, (float)H, (float)lw[0], (float)lh[0], (float)rw, (float)rh, 0, 0};
+    float k[8] = {(float)W, (float)H, (float)lw[0], (float)lh[0], (float)rw, (float)rh, t, 0};
     c->UpdateSubresource(cb, 0, nullptr, k, 0, 0);
     ID3D11ShaderResourceView *in[5] = {older, newest, made, dense.s, dense2.s}, *none[5] = {};
     ID3D11UnorderedAccessView *u[2] = {fix_motion.u, fix_raw.u}, *nou[2] = {};

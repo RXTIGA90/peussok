@@ -19,6 +19,7 @@ const ModelInfo *model_by_id(int id);
 void engine_want_gpu(const uint8_t *luid8);
 enum { FAMILY_RIFE = 0, FAMILY_FSR3 = 3, FAMILY_VFG = 4, FAMILY_DLSSG = 5, FAMILY_AMDFG = 6, FAMILY_EXTRA = 100 }; // EXTRA: no engine, see extra.h
 
+#include <utility>
 class Engine
 {
 public:
@@ -34,6 +35,8 @@ public:
     const char *error() const { return fn_error ? fn_error() : "?"; }
     const uint8_t *luid() const { return id; }
     static bool load_dll();
+    // 12-12: the VFG beside DLSS FG opened again on its own (video.cpp): a new one opened aside, then swapped in
+    void swap_with(Engine &o) { std::swap(engine, o.engine); std::swap(ctx, o.ctx); std::swap(family, o.family); for (int i = 0; i < 8; i++) std::swap(id[i], o.id[i]); for (int i = 0; i < 3; i++) std::swap(ms[i], o.ms[i]); std::swap(fn_destroy, o.fn_destroy); std::swap(fn_import, o.fn_import); std::swap(fn_generate, o.fn_generate); std::swap(fn_flow, o.fn_flow); std::swap(fn_ctx_destroy, o.fn_ctx_destroy); std::swap(fn_error, o.fn_error); }
     static std::wstring folder();
 
 private:

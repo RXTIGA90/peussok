@@ -78,10 +78,11 @@ static const char ps_label_src[] = "Texture2D t:register(t0);SamplerState s:regi
 static const char hud_src[] =
     "Texture2D<float4> Src:register(t0);RWTexture2D<uint> Ref:register(u0);RWTexture2D<uint> Cnt:register(u1);cbuffer P:register(b0){uint W;uint H;uint TOL;uint RUN;};"
     "[numthreads(16,16,1)]void cs_count(uint3 id:SV_DispatchThreadID){if(id.x>=W||id.y>=H)return;uint3 v=(uint3)(Src[id.xy].rgb*255.0+0.5);uint r=Ref[id.xy];int3 d=abs((int3)v-int3(r&255,(r>>8)&255,(r>>16)&255));"
-    " if(max(d.x,max(d.y,d.z))>(int)TOL){Ref[id.xy]=v.x|(v.y<<8)|(v.z<<16);Cnt[id.xy]=0;}else Cnt[id.xy]=min(Cnt[id.xy]+1,255);}\n"
+    " uint e=0;if(RUN>>8){float lo=1,hi=0;[unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++){float3 c=Src[clamp(int2(id.xy)+int2(x,y),int2(0,0),int2(W-1,H-1))].rgb;float l=max(c.r,max(c.g,c.b));lo=min(lo,l);hi=max(hi,l);}e=(hi-lo)*255.0>=(float)(RUN>>8)?256u:0u;}"
+    " if(max(d.x,max(d.y,d.z))>(int)TOL){Ref[id.xy]=v.x|(v.y<<8)|(v.z<<16);Cnt[id.xy]=e;}else Cnt[id.xy]=min((Cnt[id.xy]&255u)+1,255u)|e;}\n"
     "Texture2D<uint> CntR:register(t1);RWTexture2D<uint> Map:register(u2);"
     "[numthreads(16,16,1)]void cs_map(uint3 id:SV_DispatchThreadID){if(id.x>=W||id.y>=H)return;uint m=0;"
-    " [unroll]for(int dy=-2;dy<=2;dy++)[unroll]for(int dx=-2;dx<=2;dx++){int2 p=clamp(int2(id.xy)+int2(dx,dy),int2(0,0),int2(W-1,H-1));m|=CntR[p]>=RUN?1u:0u;}Map[id.xy]=m;}\n"
+    " [unroll]for(int dy=-2;dy<=2;dy++)[unroll]for(int dx=-2;dx<=2;dx++){int2 p=clamp(int2(id.xy)+int2(dx,dy),int2(0,0),int2(W-1,H-1));uint c=CntR[p];m|=(c&255u)>=(RUN&255u)&&((RUN>>8)==0u||(c&256u))?1u:0u;}Map[id.xy]=m;}\n"
     "Texture2D<float4> Gen:register(t2);Texture2D<float4> Org:register(t3);Texture2D<uint> MapR:register(t4);"
     "float4 vs_full(uint i:SV_VertexID):SV_Position{float2 t=float2((i<<1)&2,i&2);return float4(t*float2(2,-2)+float2(-1,1),0,1);}"
     // Text protection. Strokes of a text stay exactly where they are while the picture behind them moves. From two originals (and
@@ -106,14 +107,14 @@ static const char hud_src[] =
     " bool quiet=rd>=2.0*me;bool core=CellR[id.xy].x>0&&dens>=8&&m>=0.3*max(1.0,n-s)&&quiet;uint mem=Mem[id.xy];mem=core?15u:(mem?mem-1u:0u);Mem[id.xy]=mem;ActOut[id.xy]=(core||(mem>0&&rd>=24&&quiet))?1u:0u;}"
     "RWTexture2D<float> BlockOut:register(u0);"
     "[numthreads(8,8,1)]void cs_block(uint3 id:SV_DispatchThreadID){if(id.x>=CW||id.y>=CH)return;float o=0;[unroll]for(int y=-5;y<=5;y++)[unroll]for(int x=-5;x<=5;x++){int2 p=clamp(int2(id.xy)+int2(x,y),int2(0,0),int2(CW-1,CH-1));if(ActR[p])o=max(o,saturate((6.0-length(float2(x,y)))/3.0));}BlockOut[id.xy]=o;}"
-    "cbuffer F:register(b2){uint useHud;uint useText;uint useFix;uint textClamp;float2 full;float2 fpad2;};Texture2D<float> OvW:register(t12);Texture2D<float2> FixM:register(t10);Texture2D<float2> FixW:register(t11);Texture2D<float4> Prev:register(t8);Texture2D<float> BlockR:register(t9);"
+    "cbuffer F:register(b2){uint useHud;uint useText;uint useFix;uint textClamp;float2 full;float2 fpad2;float4 fx;};Texture2D<float> OvW:register(t12);Texture2D<float2> FixM:register(t10);Texture2D<float2> FixW:register(t11);Texture2D<float4> Prev:register(t8);Texture2D<float> BlockR:register(t9);"
     "float4 ps_compose(float4 p:SV_Position):SV_Target{int2 q=int2(p.xy);if(useHud&&MapR[q])return float4(Org[q].rgb,1);float3 g=Gen[q].rgb;"
-    " if(useFix){float2 u=p.xy/full;float2 gs;FixW.GetDimensions(gs.x,gs.y);int2 n=int2(u*gs);float w=FixW.SampleLevel(lin,u,0).x;if(w>0.01){float2 f=FixM[n];float k=FixW[n].y;float3 a=Prev.SampleLevel(lin,(p.xy-0.5*f)/full,0).rgb,b=Org.SampleLevel(lin,(p.xy+0.5*f)/full,0).rgb;g=lerp(g,k<0.25?(a+b)*0.5:k<0.75?a:b,w);}}"
+    " if(useFix){float2 u=p.xy/full;float2 gs;FixW.GetDimensions(gs.x,gs.y);int2 n=int2(u*gs);float w=FixW.SampleLevel(lin,u,0).x;if(w>0.01){float2 f=FixM[n];float k=FixW[n].y,T=fx.x;float3 a=Prev.SampleLevel(lin,(p.xy-T*f)/full,0).rgb,b=Org.SampleLevel(lin,(p.xy+(1.0-T)*f)/full,0).rgb;g=lerp(g,k<0.25?lerp(a,b,T):k<0.75?a:b,w);}}"
     " if(useText){int2 e=q/(int)STEP;float wt=BlockR.SampleLevel(lin,p.xy/(float2(CW,CH)*4.0*STEP),0);if(wt>0.0){float3 a=Prev[q].rgb,b=Org[q].rgb,v=abs(a-b);bool near=false;"
     "  if(max(v.r,max(v.g,v.b))<=6.0/255.0){[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++)near=near||(Bits[clamp(e+int2(x,y),int2(0,0),int2(DW-1,DH-1))]&2u);}"
     "  float3 lo=min(a,b),hi=max(a,b);if(!near&&textClamp==2u){[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++){int2 r=clamp(q+int2(x,y)*2,int2(0,0),int2(full)-1);float3 c=Prev[r].rgb,d=Org[r].rgb;lo=min(lo,min(c,d));hi=max(hi,max(c,d));}}"
     "  g=lerp(g,near?(a+b)*0.5:(textClamp?clamp(g,lo-8.0/255.0,hi+8.0/255.0):g),wt);}}"
-    " if(fpad2.x>0.5){float w=OvW.SampleLevel(lin,p.xy/full,0);if(w>0.0){if(fpad2.x>1.5&&w>0.3)return float4(1,0,1,1);g=lerp(g,(Prev[q].rgb+Org[q].rgb)*0.5,w);}}"
+    " if(fpad2.x>0.5){float w=OvW.SampleLevel(lin,p.xy/full,0);if(w>0.0){if(fpad2.x>1.5&&w>0.3)return float4(1,0,1,1);float3 o1=Prev[q].rgb,o2=Org[q].rgb,od=abs(o1-o2);if(fpad2.y>0.5)w*=saturate((0.30-max(od.r,max(od.g,od.b)))/0.12);g=lerp(g,(o1+o2)*0.5,w);}}"
     " return float4(g,1);}";
 // 12-10 (test, PKAPP_OVERLAY=1, 2 shows it in magenta): see-through HUD (a mini map, a panel over the game) changes colour with the
 // picture behind it, so the HUD protection above (pixels that keep their colour) does not see it, and a made picture drags its
@@ -135,7 +136,7 @@ static const char ov_src[] =
     " float e0=Ema[p],ge=(abs(Ema[clamp(p+int2(1,0),0,m)]-Ema[clamp(p-int2(1,0),0,m)])+abs(Ema[clamp(p+int2(0,1),0,m)]-Ema[clamp(p-int2(0,1),0,m)]));"
     " float ga=gr(LA,p),gb=gr(LB,p);float ln=(ge>=14.0&&ga>=14.0&&gb>=14.0)?saturate((ge/max(ga,gb)-0.45)/0.25):0.0;"
     " const int2 off[8]={int2(-3,-3),int2(0,-3),int2(3,-3),int2(-3,0),int2(3,0),int2(-3,3),int2(0,3),int2(3,3)};float mv=0;[unroll]for(int k=0;k<8;k++){int2 q=clamp(p+off[k],0,m);mv+=abs(LA[q]-LB[q]);}mv=mv*255.0/8.0;"
-    " int v=(int)Ev[p];if(mv>8.0&&ln>0.5)v+=12;else if(mv>8.0&&ln<0.05)v-=8;else if((CNT&3u)==0u)v-=1;Ev[p]=(uint)clamp(v,0,255);}"
+    " int v=(int)Ev[p];if(mv>8.0&&ln>0.5)v+=12;else if(opad&&ga<6.0&&gb<6.0)v-=48;else if(mv>8.0&&ln<0.05)v-=8;else if((CNT&3u)==0u)v-=1;Ev[p]=(uint)clamp(v,0,255);}"
     "[numthreads(8,8,1)]void cs_ov_dh(uint3 id:SV_DispatchThreadID){if(id.x>=OW||id.y>=OH)return;uint v=0;for(int x=-(int)R;x<=(int)R;x++)v=max(v,Ev[int2(clamp((int)id.x+x,0,(int)OW-1),id.y)]);HOut[id.xy]=v/255.0;}"
     "[numthreads(8,8,1)]void cs_ov_dv(uint3 id:SV_DispatchThreadID){if(id.x>=OW||id.y>=OH)return;float v=0;for(int y=-(int)R;y<=(int)R;y++)v=max(v,HR[int2(id.x,clamp((int)id.y+y,0,(int)OH-1))]);WOut[id.xy]=saturate((v*255.0-64.0)/96.0);}";
 
@@ -285,6 +286,12 @@ static int ov_turn, ov_pairs, ov_w, ov_h;
 static unsigned ov_count;
 static ID3D11ComputeShader *cs_ov_luma, *cs_ov_map, *cs_ov_dh, *cs_ov_dv;
 static ID3D11Buffer *cb_ov;
+// 12-11 (user: "가운데 위쪽 방향 알려주는 줄이 문제 · 화면에 이상하게 남은 경우"): the compass letters slide along the protected
+// line, and the mean of two originals drew both places of a letter. Where the two originals differ a lot (something moves over
+// the line) the made picture is kept. PKAPP_OVERLAY_AGREE=0: the mean everywhere (before).
+static bool ov_agree() { static const bool r = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"PKAPP_OVERLAY_AGREE", v, 4) && v[0] == L'0'); }(); return r; }
+// 12-11: forget fast where the line is gone from both originals, and at a scene cut. PKAPP_OVERLAY_FORGET=0: before.
+static bool ov_forget() { static const bool r = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"PKAPP_OVERLAY_FORGET", v, 4) && v[0] == L'0'); }(); return r; }
 static int ov_mode() { static const int m = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_OVERLAY", v, 8) ? _wtoi(v) : -1; }(); return m >= 0 ? m : tune.overlay ? 1 : 0; } // 12-11: the switch in the window; PKAPP_OVERLAY overrides (2: shown in magenta)
 static ID3D11SamplerState *linear;
 static ID3D11Texture2D *hud_ref, *hud_count, *hud_map;
@@ -391,6 +398,13 @@ static void vfg_try_high(const char *why)
 // high; when it would have lowered, nothing is written over the picture: the home screen's VFG row says so (video_vfg_heavy_note).
 // PKAPP_VFG_AUTO_LOWER=1: lowered as before (tests).
 static bool vfg_auto_lower() { static const bool r = GetEnvironmentVariableW(L"PKAPP_VFG_AUTO_LOWER", nullptr, 0) > 0; return r; }
+// 12-12 (test, PKAPP_VFG_AUTO_FLOOR=1; the 5080 slowed to a 3070): automatic kept high also where high cannot keep up at all
+// (1080p 30 fps: 40-46 ms a picture for 33.4, the screen at 15 fps, under the 30 of the game, and "too slow" undone each time).
+// With this, a heavy moment still keeps high; a picture slower than the source interval (stuck) lowers it one step.
+// 12-12 (user, after the 3070-level tests: "그량 자동으로 내리기 해야 겠는네"): on by default; PKAPP_VFG_AUTO_FLOOR=0 keeps high as on 12-11.
+// Lowered this way nothing is written over the picture (12-11): the home screen's VFG row says so.
+static bool vfg_auto_floor() { static const bool r = [] { wchar_t v[8] = {}; return !(GetEnvironmentVariableW(L"PKAPP_VFG_AUTO_FLOOR", v, 8) && v[0] == L'0'); }(); return r; }
+static volatile ULONGLONG vfg_floor_at; // when the floor lowered high (home note)
 static volatile LONG vfg_heavy_n, vfg_heavy_late, vfg_heavy_of; // times it would have lowered; originals late / of, last time
 static volatile ULONGLONG vfg_heavy_at;
 static void vfg_heavy(const char *what, long long late, long long of)
@@ -401,7 +415,15 @@ static void vfg_heavy(const char *what, long long late, long long of)
 }
 std::wstring video_vfg_heavy_note()
 {
-    if (!vfg_heavy_n || tune.vfg_q != 3) return {};
+    if (tune.vfg_q != 3) return {};
+    if (vfg_floor_at && vfg_low_h == H)
+    {
+        wchar_t t[200];
+        const bool low = !(vfg_mix() && !vfg_mix_low);
+        swprintf(t, 200, low ? tr(L"\n그래픽카드가 높음·보통을 따라가지 못해서 낮음으로 만들고 있어요 (%llu초 전)", L"\nThe graphics card could not keep up with High or Medium: Low is used (%llu s ago)") : tr(L"\n그래픽카드가 높음을 따라가지 못해서 보통으로 만들고 있어요 (%llu초 전)", L"\nThe graphics card could not keep up with High: Medium is used (%llu s ago)"), (GetTickCount64() - vfg_floor_at) / 1000);
+        return t;
+    }
+    if (!vfg_heavy_n) return {};
     const ULONGLONG ago = (GetTickCount64() - vfg_heavy_at) / 1000;
     wchar_t t[200];
     if (vfg_heavy_of > 0) swprintf(t, 200, tr(L"\n높음이 이 장면에서 무거워요: 원본 %ld장 중 %ld장이 늦게 왔어요 (%llu초 전, %ld번). 끊겨 보이면 보통을 골라 보세요", L"\nHigh is heavy here: %ld of %ld originals came late (%llu s ago, %ld times). If it stutters, choose Medium"), vfg_heavy_late, vfg_heavy_of, ago, vfg_heavy_n);
@@ -425,6 +447,7 @@ static int vfg_quality_now()
     if (k != last_key) { last_key = k; last_low = vfg_remember() && ini_int(k.c_str(), 0) != 0; if (last_low) logf("engine: VFG quality automatic: low (remembered %ls)", k.c_str()); }
     return last_low ? (vfg_mix() && !vfg_mix_low ? 1 : 0) : 2;
 }
+int video_engine_vfgq() { return engine_vfgq; } // 12-12: the benchmark waits for the quality it asked for
 const wchar_t *video_vfg_auto_now() { return tune.vfg_q == 3 ? (vfg_low_h == H ? (vfg_mix() && !vfg_mix_low ? L"medium" : L"low") : L"high") : nullptr; }
 static int flow_level, flow_user, flow_n;
 static double flow_ms;
@@ -446,6 +469,35 @@ static void fill_mult(int &m, const ModelInfo *info) { m = tune.mult; if (m < 2 
 // 2x only for VFG / RIFE (their 3x / 4x engine also makes single pictures), otherwise 3x at the least. PKAPP_CAP=0: tests.
 static volatile int mult_now = 2; // the pictures per original of the last pair (for the recording)
 int video_mult_now() { return mult_now; } // the multiplier really used (lowered to the monitor)
+// 12-12 (user, after "설정에서도 3, 2배로 내리면서": "게임하다가 중간에 갑자기 내려가는데 ... 배수를 내리는게 아니고", then "배수는 안 내림"):
+// the multiplier is not lowered at all, neither the setting nor the pictures made (slow_cap, 1.0.4-12-12): the home screen and the
+// multiplier row say the card cannot keep up with it. What does not keep up at all ends in "too slow, originals only" as at 2x.
+// PKAPP_MULT_LOWER=1: fewer pictures made as before (tests).
+static bool mult_lower() { static const bool r = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_MULT_LOWER", v, 4) && v[0] == L'1'; }(); return r || bench_running; } // the benchmark as before
+volatile ULONGLONG nr_short_at; // 12-12: DLSS 5 could not keep up (home screen)
+static bool nr_size_lower() { static const bool r = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_NR_SIZE_LOWER", v, 4) && v[0] == L'1'; }(); return r; }
+std::wstring video_nr_note()
+{
+    if (!nr_short_at || !tune.nr) return {};
+    const ULONGLONG ago = (GetTickCount64() - nr_short_at) / 1000;
+    if (ago > 120) return {};
+    wchar_t t[160];
+    swprintf(t, 160, tr(L"DLSS 5가 따라가지 못해요 (%llu초 전) · 처리 해상도를 낮춰 보세요", L"DLSS 5 cannot keep up (%llu s ago): try a smaller processing size"), ago);
+    return t;
+}
+static volatile LONG mult_short_m;
+static volatile ULONGLONG mult_short_at;
+static void mult_short(int m) { if (bench_running) return; if (!mult_short_at || mult_short_m != m) logf("video: %dx does not keep up (the multiplier is kept, told on the home screen)", m); mult_short_m = m; mult_short_at = GetTickCount64(); }
+bool video_mult_take_save() { return false; }
+std::wstring video_mult_note(bool home)
+{
+    if (!mult_short_at || tune.mult != mult_short_m || !tune.on) return {};
+    const ULONGLONG ago = (GetTickCount64() - mult_short_at) / 1000;
+    if (ago > (home ? 120u : 600u)) return {};
+    wchar_t t[160];
+    swprintf(t, 160, tr(L"그래픽카드가 %ld배를 따라가지 못해요 (%llu초 전) · 배수를 낮춰 보세요", L"The graphics card cannot keep up with %ldx (%llu s ago): try a lower multiplier"), mult_short_m, ago);
+    return t;
+}
 // 12-03 (3070, 144 Hz): src_ms starts at the signal's 60 fps and comes down slowly (and a 45 fps game on a 60 Hz signal swings
 // between 16.7 and 33.3 ms), so right after the start 45 fps read as 47: 3 x 47 > 137 -> 2x, and up again only below 42 fps, so it
 // stayed at 2x (45 fps 3x and 4x: 89 fps instead of about 130). The rate is now the new pictures counted over two seconds (a count
@@ -835,7 +887,12 @@ static bool make_input(const VideoFormat &f)
     text_dw = (int)dw;
     text_dh = (int)dh;
     convert_constants(f);
-    UINT h[4] = {(UINT)f.w, (UINT)f.h, 8, 30};
+    // 12-11 (user: "HUD 보호 키면 전봇대 같은 긴 막대기는 중간 부분이 깨져"; test PKAPP_HUD_EDGE=1, or =N for the contrast): a flat
+    // area that keeps its colour (sky) counted as HUD, so where a pole crossed it between two originals the made picture got the
+    // sky of the original over the pole. Only pixels on an edge (3x3 brightness range >= 24 of 255) start HUD. 12-11 (user, after
+    // recordings: broken poles 19% -> none): the default; PKAPP_HUD_EDGE=0 gives the old rule, =N another contrast.
+    static const UINT edge = [] { wchar_t e[8]; if (!GetEnvironmentVariableW(L"PKAPP_HUD_EDGE", e, 8)) return 24u; const int v = _wtoi(e); return v == 0 ? 0u : (UINT)(v > 1 && v < 256 ? v : 24); }();
+    UINT h[4] = {(UINT)f.w, (UINT)f.h, 8, 30u | edge << 8};
     ctx->UpdateSubresource(cb_hud, 0, nullptr, h, 0, 0);
     if (!ok) logf("video: input textures failed %s %dx%d", pixel_name(f.pixel), f.w, f.h);
     return ok;
@@ -1023,7 +1080,11 @@ static void ov_pass(int older, int newer)
     static const int keep_mid = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_OVCENTER", v, 8) && v[0] == L'1' ? 0 : 1; }();
     int now = ov_turn ^ 1;
     ov_turn = now;
-    struct { UINT w, h, cnt, r; float fw, fh; UINT mid, pad; } c = {(UINT)ov_w, (UINT)ov_h, ov_count, (UINT)std::max(4, ov_w / 160), (float)W, (float)H, (UINT)keep_mid, 0};
+    // 12-11 (user: "HUD로 인식되는 부분 주변이 프레임 생성 안 도는 느낌, 주변이랑 프레임 속도 다름"): the evidence widened to the whole
+    // panel (R = width/160) made the panel the mean of two originals, so it moved at the game's rate beside the made picture. Now
+    // only the lines that stay (and one pixel around them) take the originals; the panel's face stays made. PKAPP_OVERLAY_WIDE=1: the old.
+    static const bool wide = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"PKAPP_OVERLAY_WIDE", v, 4) && v[0] == L'1'; }();
+    struct { UINT w, h, cnt, r; float fw, fh; UINT mid, pad; } c = {(UINT)ov_w, (UINT)ov_h, ov_count, wide ? (UINT)std::max(4, ov_w / 160) : 1u, (float)W, (float)H, (UINT)keep_mid, ov_forget() ? 1u : 0u};
     ctx->UpdateSubresource(cb_ov, 0, nullptr, &c, 0, 0);
     ctx->CSSetConstantBuffers(0, 1, &cb_ov);
     ctx->CSSetSamplers(0, 1, &linear);
@@ -1453,6 +1514,12 @@ static void measure(int older, int slot, bool fresh)
         static bool was;
         const bool on = ov_mode() != 0;
         if (on && !was) { ov_count = 0; ov_pairs = 0; if (o_ev.u) { const UINT z[4] = {}; ctx->ClearUnorderedAccessViewUint(o_ev.u, z); } logf("overlay: see-through HUD protection on (mode %d)", ov_mode()); }
+        // 12-11 (user: the map opened and closed, the protection of the old HUD stayed long over the new screen): a scene cut
+        // (a menu, a map) forgets what was learnt.
+        static long long cuts_seen = -1;
+        const long long cuts_now = (long long)num.cuts;
+        if (on && ov_forget() && cuts_seen >= 0 && cuts_now != cuts_seen && o_ev.u) { const UINT z[4] = {}; ctx->ClearUnorderedAccessViewUint(o_ev.u, z); ov_pairs = 0; }
+        cuts_seen = cuts_now;
         was = on;
         if (on) { ov_pass(older, slot); ctx->Flush(); }
     }
@@ -1946,6 +2013,7 @@ void video_engine_restart()
     SetEvent(setup_wake);
 }
 
+static float phase_now = 0.5f; // where the last made picture lies (DLSS 5 blends the originals with it)
 // ---- worker ----
 // later: not waited for here; the mark to wait for (DLSS 5 follows on the same queue and waits once for both, nr_finish)
 static bool compose(int target, int made, int older, int original, UINT64 *later = nullptr)
@@ -1974,9 +2042,14 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     AcquireSRWLockExclusive(&gl.l);
     D3D11_VIEWPORT vp = {0, 0, (float)W, (float)H, 0, 1};
     ID3D11ShaderResourceView *fm = nullptr, *fw = nullptr;
-    if (fix) { extra_repair(ctx, srvTex[older], srvTex[original], srvTex[made], fam == FAMILY_AMDFG || fam == FAMILY_FSR3); extra_repair_views(&fm, &fw); }
+    // 12-11 (user: "얼굴·움직임 보정 켜면 랙 걸리고 덜 부드러워져"): the repair judged and drew every made picture as if it lay half
+    // way between the originals; at 3x and 4x the pictures at 1/4 and 3/4 were "wrong" in large parts and got the half-way picture:
+    // they jumped back and forth. Now at the place of the made picture. PKAPP_REPAIR_HALF=1: before.
+    static const bool half = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"PKAPP_REPAIR_HALF", v, 4) && v[0] == L'1'; }();
+    const float at = half ? 0.5f : std::min(0.95f, std::max(0.05f, phase_now));
+    if (fix) { extra_repair(ctx, srvTex[older], srvTex[original], srvTex[made], fam == FAMILY_AMDFG || fam == FAMILY_FSR3, at); extra_repair_views(&fm, &fw); }
     ID3D11ShaderResourceView *s[8] = {srvTex[made], srvTex[original], s_map, t_bits[text_turn].s, nullptr, nullptr, srvTex[older], t_block.s}, *none[10] = {}, *s2[2] = {fm, fw};
-    struct { UINT hud, text, fix, clamp; float w, h, pad2[2]; } flags = {hud, text, fix, clamp_mode, (float)W, (float)H, {ov ? (float)ov_mode() : 0.f, 0}};
+    struct { UINT hud, text, fix, clamp; float w, h, pad2[2], fx[4]; } flags = {hud, text, fix, clamp_mode, (float)W, (float)H, {ov ? (float)ov_mode() : 0.f, ov_agree() ? 1.f : 0.f}, {at, 0, 0, 0}};
     ID3D11Buffer *cb[2] = {cb_text, cb_flags};
     ctx->UpdateSubresource(cb_flags, 0, nullptr, &flags, 0, 0);
     ctx->PSSetConstantBuffers(1, 2, cb);
@@ -2348,6 +2421,29 @@ static double gap_after_original()
 }
 // A model that cannot keep up only costs frame rate: after 30 late pictures (and no smaller RIFE motion size left) the originals are
 // shown alone until a try is fast enough.
+// 12-12 (user: "배수를 내리는게 아니고 ... VFG 높음에서 보통 > 낮음으로"; only what is set to automatic): where the multiplier used to be
+// lowered (originals skipped, or slow pairs in a row) the automatic VFG quality goes one step down first; false: nothing left
+static bool vfg_step_down(const char *why, double took, double src)
+{
+    if (!vfg_auto_floor() || tune.vfg_q != 3 || bench_running || (engine_family() != FAMILY_VFG && engine_family() != FAMILY_DLSSG)) return false;
+    if (engine_vfgq == 2 && vfg_low_h != H)
+    {
+        vfg_low_h = H; vfg_lowered();
+        if (vfg_remember()) ini_set(vfg_low_key().c_str(), 1);
+        logf("engine: VFG quality automatic: high -> %s (%s, %.1f ms for %.1f; the multiplier is kept)", vfg_mix() ? "medium" : "low", why, took, src);
+    }
+    else if (engine_vfgq == 1 && vfg_mix() && !vfg_mix_low)
+    {
+        vfg_mix_low = true; vfg_lowered();
+        logf("engine: VFG quality automatic: medium -> low (%s, %.1f ms for %.1f; the multiplier is kept)", why, took, src);
+    }
+    else return false;
+    if (num.too_slow) InterlockedExchange(&num.too_slow, 0);
+    vfg_grace = GetTickCount64() + 4000;
+    vfg_floor_at = GetTickCount64();
+    gpu_wake("VFG quality lower");
+    return true;
+}
 static void speed_check(double took)
 {
     bool smaller = engine.can_flow() && !tune.flow && flow_level && flow_level < ((int64_t)W * H >= 2560LL * 1440 ? 3 : 2);
@@ -2385,12 +2481,17 @@ static void speed_check(double took)
         }
         if ((engine_family() == FAMILY_VFG || engine_family() == FAMILY_DLSSG) && tune.vfg_q == 3 && engine_vfgq == 2 && vfg_low_h != H)
         {
-            if (tnow - heavy_at > 1000) { heavy_at = tnow; heavy = 0; }
+            static int vheavy; // 12-12: pairs far over the interval (beside DLSS FG, see below)
+            if (tnow - heavy_at > 1000) { heavy_at = tnow; heavy = 0; vheavy = 0; }
             // two models: 4K 4x a pair took 21 ms of 33 and kept up (skips 4 in 32 s); 4K 2x (one high picture) 18-27 ms of 33 kept
             // up (1 skip) but went to medium at 0.8. Not keeping up is still caught by "stuck" (30 pairs over 1.1 x the interval).
             const bool mix_here = vfg_mix() && engine_family() == FAMILY_VFG; // beside DLSS FG: the old rule
             const double lim = mix_here ? 0.9 : 0.6;
             if (took > lim * src_ms && tnow - vfg_opened > 1500) heavy++;
+            if (took > 1.2 * src_ms && tnow - vfg_opened > 1500) vheavy++;
+            // 12-12 (user: "줄여줘"): beside DLSS FG only fast scenes are VFG, so 8 heavy pairs in a second took 1-2 s once a fast scene
+            // began (1080p 30 fps: high 40-63 ms for 33.4, 36-40 fps shown meanwhile). 3 pairs over 1.2 x the interval in a second do.
+            const bool dl_far = engine_family() == FAMILY_DLSSG && vheavy >= 3 && took > 1.2 * src_ms; // on such a pair, not the fast DLSS FG ones after
             // 3070 12차 (1080p 60 fps, high 42 ms for 16.7): 30 slow pairs in a row ("too slow, originals only") came before 8 in
             // the counted second, and with only originals shown the automatic choice never ran again: low first, then originals only
             const bool stuck = num.too_slow || slow_count >= (smaller ? 900 : 30);
@@ -2399,15 +2500,17 @@ static void speed_check(double took)
             // (12-10: 4K 2x, a fast camera turn at 17-19 s of the clip made high take 23-37 ms for a second with 2-6 skips, and the
             // lower quality is remembered: two models leave that to the rule below, originals skipped over 6 s)
             const bool lost = !mix_here;
-            if (((heavy >= 8 && lost) || (stuck && took > lim * src_ms)) && !vfg_auto_lower())
+            const bool cannot = vfg_auto_floor() && took > 0.95 * src_ms && (stuck || dl_far || (heavy >= 8 && engine_family() == FAMILY_DLSSG)); // beside DLSS FG only the fast pairs are VFG: slow ones are not in a row
+            if (((heavy >= 8 && lost) || (stuck && took > lim * src_ms) || (dl_far && vfg_auto_floor())) && !vfg_auto_lower() && !cannot)
             {
                 char w[96]; snprintf(w, sizeof w, "%.1f ms for %.1f", took, src_ms);
-                heavy = 0; slow_count = 0;
+                heavy = 0; vheavy = 0; slow_count = 0;
                 if (num.too_slow) { InterlockedExchange(&num.too_slow, 0); logf("engine: made pictures again (VFG kept high)"); }
                 vfg_heavy(w, 0, 0);
             }
-            else if ((heavy >= 8 && lost) || (stuck && took > lim * src_ms))
+            else if ((heavy >= 8 && lost) || (stuck && took > lim * src_ms) || (dl_far && vfg_auto_floor()))
             {
+                vheavy = 0;
                 if (num.too_slow) { InterlockedExchange(&num.too_slow, 0); logf("engine: made pictures again (VFG low first)"); }
                 heavy = 0;
                 vfg_low_h = H;
@@ -2418,7 +2521,8 @@ static void speed_check(double took)
                 logf("engine: VFG quality automatic: high -> %s (%.1f ms for %.1f)", vfg_mix() ? "medium" : "low", took, src_ms);
                 // 3070 13차: after the switch the card sat at 900 MHz until the slow-picture wake 6 s later (skips all that time)
                 gpu_wake("VFG quality low");
-                if (vfg_mix()) guard_say(tr(L"그래픽카드가 VFG 높음 화질을 따라가지 못해 보통으로 바꿨어요", L"The graphics card could not keep up with VFG high quality: medium is used"));
+                if (!vfg_auto_lower()) vfg_floor_at = GetTickCount64(); // the floor: told on the home screen only
+                else if (vfg_mix()) guard_say(tr(L"그래픽카드가 VFG 높음 화질을 따라가지 못해 보통으로 바꿨어요", L"The graphics card could not keep up with VFG high quality: medium is used"));
                 else guard_say(tr(L"그래픽카드가 VFG 높음 화질을 따라가지 못해 낮음으로 바꿨어요", L"The graphics card could not keep up with VFG high quality: low is used"));
                 return;
             }
@@ -2427,6 +2531,17 @@ static void speed_check(double took)
         // two models, already medium: originals still come while the engine is busy (more than one in ten, three 2 s windows in a
         // row) -> low
         // (also from high on two models: each pair a little late, none over 90%: 4K 3x tried with 1/3 and 2/3 from a high 1/2 skipped 53)
+        // 12-12: medium that cannot keep up at all (30 slow pairs, or "too slow, originals only": the multiplier is not lowered any
+        // more, so that comes first) -> low at once, not after three 2 s windows of skipped originals
+        if ((engine_family() == FAMILY_VFG || engine_family() == FAMILY_DLSSG) && tune.vfg_q == 3 && vfg_mix() && !vfg_mix_low && engine_vfgq == 1 && tnow > vfg_grace && vfg_auto_floor() && (num.too_slow || slow_count >= 30) && took > 0.95 * src_ms)
+        {
+            if (num.too_slow) { InterlockedExchange(&num.too_slow, 0); logf("engine: made pictures again (VFG low)"); }
+            vfg_mix_low = true; vfg_lowered(); slow_count = 0; vfg_grace = GetTickCount64() + 4000;
+            logf("engine: VFG quality automatic: medium -> low (%.1f ms for %.1f)", took, src_ms);
+            gpu_wake("VFG quality low");
+            vfg_floor_at = GetTickCount64();
+            return;
+        }
         const bool from_high = engine_vfgq == 2 && vfg_low_h != H && engine_family() == FAMILY_VFG;
         if ((engine_family() == FAMILY_VFG || engine_family() == FAMILY_DLSSG) && tune.vfg_q == 3 && vfg_mix() && !vfg_mix_low && (engine_vfgq == 1 || from_high) && tnow > vfg_grace)
         {
@@ -2440,6 +2555,9 @@ static void speed_check(double took)
                 if (m_win >= 3)
                 {
                     m_win = 0; slow_count = 0; vfg_grace = GetTickCount64() + 4000;
+                    // 12-12: a quarter of the originals or more skipped for 6 s is not a heavy moment (4K 60 fps 2x, high: 40% skipped, 69 fps
+                    // shown, kept high all along): one step down, the home screen says so
+                    if (from_high && !vfg_auto_lower() && vfg_auto_floor() && k2 * 4 > s2 && vfg_step_down("a quarter of the originals skipped", 0.0, src_ms)) return;
                     if (from_high && !vfg_auto_lower()) { vfg_heavy("originals came while the engine was busy", k2, s2); return; }
                     if (from_high)
                     {
@@ -2452,7 +2570,8 @@ static void speed_check(double took)
                     vfg_mix_low = true; vfg_lowered();
                     logf("engine: VFG quality automatic: medium -> low (%lld of %lld originals came while the engine was busy)", (long long)k2, (long long)s2);
                     gpu_wake("VFG quality low");
-                    guard_say(tr(L"그래픽카드가 VFG 보통 화질도 따라가지 못해 낮음으로 바꿨어요", L"The graphics card could not keep up with VFG medium quality: low is used"));
+                    if (!vfg_auto_lower()) vfg_floor_at = GetTickCount64(); // 12-11/12: told on the home screen only
+                    else guard_say(tr(L"그래픽카드가 VFG 보통 화질도 따라가지 못해 낮음으로 바꿨어요", L"The graphics card could not keep up with VFG medium quality: low is used"));
                     return;
                 }
             }
@@ -2470,7 +2589,8 @@ static void speed_check(double took)
         logf("video: %.2f pictures per original on average (made pictures too slow: %.1f ms for %.1f)", soft_m, took, src_ms);
         return;
     }
-    if (!soft_mult() && !num.too_slow && !extra && slow_count >= (smaller ? 900 : 30) && mult_now > fewest && !no_slow) // see slow_cap
+    if (!soft_mult() && !num.too_slow && !extra && slow_count >= (smaller ? 900 : 30) && mult_now > fewest && !no_slow && !mult_lower()) { if (vfg_step_down("slow pairs", took, src_ms)) { slow_count = 0; return; } mult_short(mult_now); } // 12-12: kept, said
+    if (!soft_mult() && !num.too_slow && !extra && slow_count >= (smaller ? 900 : 30) && mult_now > fewest && !no_slow && mult_lower()) // see slow_cap
     {
         slow_cap = mult_now - 1;
         slow_rate = 1000.0 / src_ms;
@@ -2508,6 +2628,7 @@ static void speed_check(double took)
                 }
                 if (good >= 3 && soft_m < tune.mult) { good = 0; soft_m = std::min((double)tune.mult, soft_m + 0.25); logf("video: %.2f pictures per original on average (room again: %lld of %lld)", soft_m, (long long)k, (long long)s); }
             }
+            else if (!num.too_slow && !extra && mult_now > fewest && s >= 20 && windows >= 2 && !no_slow && !mult_lower()) { windows = 0; if (vfg_step_down("originals skipped", took, src_ms)) { slow_count = 0; return; } mult_short(mult_now); }
             else if (!num.too_slow && !extra && mult_now > fewest && s >= 20 && windows >= 2 && !no_slow)
             {
                 windows = 0;
@@ -2607,7 +2728,6 @@ static bool alt_paused()
     return false;
 }
 static double stage_sum[3]; static int stage_calls; // engine stages (copy in, model, copy out), PKAPP_STATS
-static float phase_now = 0.5f; // where the last made picture lies (DLSS 5 blends the originals with it)
 // 12-05 (user: "the latency shown looks wrong", VFG 4x: 1.3 ms beside "gen 9.9"): 3x / 4x engines make all the pictures of a pair
 // in the first call and hand the others out at once, so the average of the calls was a third of one picture's time. There the
 // pair's engine time over its pictures is counted instead (after the loop).
@@ -3003,6 +3123,8 @@ static DWORD WINAPI worker_main(void *)
                         if (!skip && !(gt && first + step * (i - 1) < now - ticks_of(3.0))) post(show, 1, first + step * (i - 1), j.arrival, j.idb * 2 - 1, ph);
                     }
                     num.generate.add(ms_of(qpc() - t0));
+                    // 12-12 (3070 18th): the benchmark's 3x / 4x runs logged gen=0.00 (no sample here); a made picture's share of the pair
+                    if (bench_on && bench_n < BENCH_MAX) { bench_sample[bench_n] = {0.0f, (float)(ms_of(qpc() - t0) / std::max(1, (int)mk - 1)), (float)ms_of(qpc() - j.arrival)}; InterlockedIncrement(&bench_n); }
                     { // PKAPP_STATS: where the time of a 3x/4x pair goes
                         static const bool on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
                         static LONGLONG said; static double tot, mk_sum, gaps; static int pairs;
@@ -3222,6 +3344,8 @@ static DWORD WINAPI setup_main(void *)
                 ReleaseSRWLockExclusive(&reason_lock.l);
             }
         }
+        // 12-12 (user: only what is set to automatic is lowered by itself; DLSS 5's processing size has no automatic): kept, the home
+        // screen says so. PKAPP_NR_SIZE_LOWER=1: lowered as before (1.0.4).
         { // 1.0.4: DLSS 5 that cannot keep up (over 60% of the source interval for 4 s) goes one processing size down, with a notice.
           // On a 3070 with 4K pictures: "Fast" 720p ~9 ms, "Normal" 1080p 38 fps shown, "Full" 13 fps.
             static ULONGLONG slow_since;
@@ -3240,6 +3364,7 @@ static DWORD WINAPI setup_main(void *)
             if (tune.nr && tune.nr_size > 0 && one > 0 && ((src_ms > 20 && one > 0.6 * src_ms) || lost) && !bench_running)
             {
                 if (!slow_since) slow_since = GetTickCount64();
+                else if (GetTickCount64() - slow_since > 4000 && !nr_size_lower()) { nr_short_at = GetTickCount64(); slow_since = 0; logf("nr: %.1f ms for %.1f (card %.1f of %.0f): does not keep up, processing size kept (told on the home screen)", one, src_ms, card_rate, signal); }
                 else if (GetTickCount64() - slow_since > 4000)
                 {
                     logf("nr: %.1f ms for %.1f (card %.1f of %.0f), processing size %ld -> %ld", one, src_ms, card_rate, signal, tune.nr_size, tune.nr_size - 1);
@@ -3298,6 +3423,38 @@ static DWORD WINAPI setup_main(void *)
         // 4x nothing opened VFG again, so high stayed alone (no medium beside) and was too slow for 4x
         const bool two_now = vfg_mix() && vfgq == 2 && tune.vfg_q == 3 && tune.mult >= 3 && info->family == FAMILY_VFG;
         if (engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_vfgq == vfgq && engine_two == two_now && num.engine_state == 2) continue;
+        // 12-12 (user: "줄여줘", the 5080 slowed to a 3070): beside DLSS FG a VFG quality change (automatic high -> medium) opened
+        // both again: DLSS FG 0.2 s + VFG 0.55 s with nothing made, then a cold DLSS FG: 1080p 36 / 4K 30 fps shown for 2 s. Now only
+        // the VFG is opened again, aside, while DLSS FG goes on making every pair alone; then it is swapped in. PKAPP_ALT_REOPEN=0: as before.
+        static const bool alt_reopen = [] { wchar_t v[4] = {}; return !(GetEnvironmentVariableW(L"PKAPP_ALT_REOPEN", v, 4) && v[0] == L'0'); }();
+        if (alt_reopen && info->family == FAMILY_DLSSG && engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_two == two_now && num.engine_state == 2 && engine_vfgq != vfgq && vfg_installed() && !GetEnvironmentVariableW(L"PKAPP_NO_ALT", nullptr, 0))
+        {
+            if (!GetEnvironmentVariableW(L"PKAPP_VFG_MODE", nullptr, 0))
+            {
+                wchar_t q[2] = {(wchar_t)(L'0' + vfgq), 0};
+                SetEnvironmentVariableW(L"PK_VFG_MODE", q); SetEnvironmentVariableW(L"PK_VFG_SIDE", nullptr); SetEnvironmentVariableW(L"PK_VFG_HALF", nullptr);
+            }
+            logf("engine: VFG quality %s (beside DLSS FG: only VFG opened again, DLSS FG goes on)", vfgq == 0 ? "low" : vfgq == 2 ? "high" : "medium");
+            AcquireSRWLockExclusive(&engine_lock.l);
+            alt.close(); alt_ok = false; // DLSS FG alone meanwhile
+            ReleaseSRWLockExclusive(&engine_lock.l);
+            engine_vfgq = vfgq;
+            const LONGLONG a0 = qpc();
+            static Engine spare; // only this thread
+            const ModelInfo *v = model_by_id(9);
+            std::string w2 = v ? spare.open(*v, w, h, 0) : "no VFG";
+            AcquireSRWLockExclusive(&engine_lock.l);
+            const bool same = engine_model == want && num.engine_state == 2 && engine_w == w && engine_h == h; // no new format meanwhile
+            if (!same && w2.empty()) w2 = "the picture changed meanwhile";
+            for (int i = 0; w2.empty() && i < 5; i++) // as the full open does (under engine_lock)
+                if (!spare.import(nt[i], i)) w2 = std::string("import: ") + spare.error();
+            if (w2.empty()) { alt.swap_with(spare); alt_ok = true; }
+            vfg_opened = GetTickCount64();
+            ReleaseSRWLockExclusive(&engine_lock.l);
+            spare.close(); // the old one (swapped out), or the one that failed
+            logf("engine: NVIDIA VFG beside DLSS FG for fast motion: %s (%.0f ms, DLSS FG went on)", w2.empty() ? "ready" : w2.c_str(), ms_of(qpc() - a0));
+            continue;
+        }
         if (num.engine_state == -1 && failed_model == want && failed_h == h) continue;
         InterlockedExchange(&num.engine_state, 1);
         AcquireSRWLockExclusive(&engine_lock.l);
@@ -4198,7 +4355,7 @@ bool video_start(HWND w)
     dev->CreateBuffer(&b, nullptr, &cb_text);
     b.ByteWidth = 16;
     dev->CreateBuffer(&b, nullptr, &cb_hud);
-    b.ByteWidth = 32;
+    b.ByteWidth = 48; // 12-11: + where the made picture lies
     dev->CreateBuffer(&b, nullptr, &cb_flags);
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;

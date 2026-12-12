@@ -271,6 +271,13 @@ static void derive(const ModelInfo &m, BenchCell &c)
     c.mult60 = c.tried ? c.tried : mult(60);
     c.mult30 = std::max(c.mult60, mult(30));
     c.mult120 = std::min(c.mult60, mult(120));
+    // 12-11 (3070, 17th run): VFG high made one picture in 37 ms and lost 158 of 180, yet its multiplier run (which made no picture
+    // it timed: gen 0) passed 4x, and "use these settings" chose VFG high 4x: no picture made at all in the game. A multiplier is
+    // never more than the typical time of one picture allows, and an engine that lost most pictures makes none.
+    auto cap = [&](double source) { return c.missed * 2 > c.frames || c.gen <= 0 ? 1 : std::max(1, 1 + (int)(0.85 * 1000.0 / source / c.gen)); };
+    c.mult60 = std::min(c.mult60, cap(60));
+    c.mult30 = std::min(c.mult30, cap(30));
+    c.mult120 = std::min(c.mult120, cap(120));
     c.max_fps = c.gen > 0 ? 1000.f / c.gen : 0;
     c.latency = m.family == FAMILY_EXTRA ? c.ready + 0.3f : c.made + 0.1f + 0.25f * 16.667f;
 }
@@ -314,11 +321,22 @@ static void conclude(BenchResult &r)
     }
 }
 
-// 12-11 (user: VFG and DLSS FG showed "not possible" at 18 ms everywhere): VFG measured as it is used, not at high alone.
-// High is a fixed-size model (about 10 ms a picture at any size on a 5080) and waits more in a window that Windows composes
-// (the benchmark page), so 2x showed half the originals skipped. 2x and the VFG beside DLSS FG: medium; VFG 3x/4x: automatic
-// (high in the middle, medium beside).
-static void vfg_for(int model, int mult) { InterlockedExchange(&tune.vfg_q, model == 9 && mult >= 3 ? 3 : 1); }
+// 12-11 (user: VFG and DLSS FG showed "not possible" at 18 ms everywhere; then "높음 보통 낮음 사용자가 고를 수 있으니 벤치마크도
+//그 설정에 맞게"): VFG is measured at each quality the user can choose. High is a fixed-size model (about 10 ms a picture at any
+// size on a 5080, 37-40 ms at 1080p on a 3070). The VFG row and the VFG beside DLSS FG: medium; extra rows: high and low.
+static LONG vfg_bench_q = 1;
+int video_engine_vfgq(); // video.cpp
+static void vfg_for(int model, int mult) { (void)model; (void)mult; InterlockedExchange(&tune.vfg_q, vfg_bench_q); }
+static int vfg_rows() { return nvidia_rtx() && vfg_installed() ? 2 : 0; }
+// 12-11: the highest NVIDIA VFG quality that made multiplier m at this size for a game of fps (high, medium = the VFG row, low)
+int bench_vfg_best_q(const BenchResult &r, int size, int fps, int m)
+{
+    auto has = [&](const BenchCell &c) { return c.state == 1 && (fps == 30 ? c.mult30 : fps == 120 ? c.mult120 : c.mult60) >= m; };
+    if (has(r.vfg_q[0][size])) return 2;
+    for (int i = 0; i < r.models; i++) if (r.model_id[i] == 9 && has(r.cell[i][size])) return 1;
+    return has(r.vfg_q[1][size]) ? 0 : 1;
+}
+const wchar_t *bench_vfg_q_name(int q) { return q == 2 ? tr(L"높음", L"high") : q == 1 ? tr(L"보통", L"medium") : tr(L"낮음", L"low"); }
 bool bench_nr_possible() { return nr_built() && nr_there() > 0 && nvidia_rtx(); }
 // 12-11 (user): DLSS 5 on the real path with the model in use (or the best one measured here) and the DLSS 5 settings in use.
 static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
@@ -338,6 +356,7 @@ static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
     tune.model = models[mi].id;
     tune.flow = models[mi].family == FAMILY_RIFE ? r.cell[mi][s].flow : 0;
     tune.mult = 2;
+    vfg_bench_q = kept.vfg_q >= 0 && kept.vfg_q <= 2 ? kept.vfg_q : 1; // the quality in use (automatic: medium)
     vfg_for(tune.model, 2);
     tune.nr = 1;
     InterlockedExchange(&bench_nr, 1);
@@ -379,6 +398,7 @@ static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
     n.state = ok && !cancel ? 1 : 2;
     tune.nr = kept.nr;
     InterlockedExchange(&bench_nr, 0);
+    vfg_bench_q = 1;
     tune.mult = 2;
     feed_hz = 60;
 }
@@ -415,7 +435,7 @@ static DWORD WINAPI bench_main(void *)
     int frames = full_run ? 180 : 75;
     for (int s = 0; s < BENCH_SIZES && !cancel; s++)
     {
-        if (!full_run && s == 1) { InterlockedAdd(&bench_done, model_count); continue; } // quick: 1080p and 4K
+        if (!full_run && s == 1) { InterlockedAdd(&bench_done, model_count + vfg_rows()); continue; } // quick: 1080p and 4K
         InterlockedExchange(&bench_size_now, s);
         InterlockedExchange(&bench_model_now, -1);
         draw_pictures(bench_w[s], bench_h[s]);
@@ -425,58 +445,82 @@ static DWORD WINAPI bench_main(void *)
         f.w = bench_w[s];
         f.h = bench_h[s];
         f.fps = 60;
+        auto one = [&](int m, BenchCell &c, const wchar_t *tag) {
+        bool rife = models[m].family == FAMILY_RIFE;
+        int first = models[m].id == 0 && f.h > 1300 ? 2 : 1; // what the program uses by itself
+        tune.mult = 2;
+        tune.flow = rife ? first : 0;
+        tune.model = models[m].id;
+        vfg_for(tune.model, 2);
+        ULONGLONG begin = GetTickCount64();
+        bool ok = false;
+        while (!cancel && GetTickCount64() - begin < 25000)
+        {
+            feed_one(f);
+            if (GetTickCount64() - begin < 150) continue;
+            // 12-12 (quick run: VFG low 15.9 ms after high, 1.5 in the full run): the quality is part of it; only that changes between
+            // the VFG rows, and the engine was taken as ready before it opened again
+            if (num.engine_state == 2 && num.engine_model == models[m].id && num.engine_w == f.w && num.engine_h == f.h && (models[m].id != 9 || video_engine_vfgq() == vfg_bench_q)) { ok = true; break; }
+            if (num.engine_state == -1 && GetTickCount64() - begin > 1500) break;
+        }
+        // 12-12 (quick run: VFG low 11 ms right after it opened, 2.1 ms a second later): a new engine's first pictures are slow; the
+        // quick run's 75 pictures were mostly those. Warm it up for 0.75 s first.
+        if (ok) for (int i = 0; i < 45 && !cancel; i++) feed_one(f);
+        if (!ok)
+        {
+            c.state = 2;
+            std::string why = video_engine_error();
+            logf("bench: %ls %dx%d not possible: %s", models[m].name, f.w, f.h, why.c_str());
+        }
+        else
+            for (int level = first;; level++)
+            {
+                if (rife) { tune.flow = level; c.flow = level; for (int i = 0; i < 180 && !cancel && (i < 12 || num.flow != level); i++) feed_one(f); }
+                if (!measure(f, frames, c)) break;
+                if (!rife || level >= (f.h > 1300 ? 3 : 2) || (c.made95 < 0.85 * 1000.0 / 60 && c.missed * 10 < c.frames)) break;
+            }
+        // 1.0.4: 3x and 4x really run at 60 fps (the largest first); kept when fewer than one original in twelve came while the
+        // engine was still busy with the made pictures of the one before
+        if (ok && models[m].multi && c.state == 1 && !cancel)
+            for (int x = 4; x >= 3 && !cancel; x--)
+            {
+                BenchCell t = c;
+                tune.mult = x;
+                vfg_for(tune.model, x);
+                for (int i = 0; i < 60 && !cancel; i++) feed_one(f); // the made pictures of the larger multiplier settle
+                if (!measure(f, std::max(frames, 120), t)) break;
+                logf("bench: %ls%ls %dx%d %dx: gen=%.2f/%.2f skipped=%d/%d missed=%d", models[m].name, tag, f.w, f.h, x, t.gen, t.gen95, t.skipped, t.frames, t.missed); // 12-11: missed too (an engine that makes nothing skips nothing)
+                if (t.skipped * 12 <= t.frames && t.missed * 12 <= t.frames && video_mult_now() >= x) { c.tried = x; c.gen_multi = t.gen95; break; }
+            }
+        tune.mult = 2;
+        vfg_for(tune.model, 2);
+        derive(models[m], c);
+        logf("bench: %ls%ls %dx%d state=%d ready=%.2f gen=%.2f/%.2f made=%.2f/%.2f missed=%d/%d flow=%d x60=%d x30=%d x120=%d", models[m].name, tag, f.w, f.h, c.state, c.ready, c.gen, c.gen95, c.made, c.made95, c.missed, c.frames, c.flow, c.mult60, c.mult30, c.mult120);
+        };
         for (int m = 0; m < model_count && !cancel; m++)
         {
             InterlockedExchange(&bench_model_now, m);
             BenchCell &c = r.cell[m][s];
             if (!r.reason[m].empty()) { c.state = 2; InterlockedIncrement(&bench_done); continue; }
-            bool rife = models[m].family == FAMILY_RIFE;
-            int first = models[m].id == 0 && f.h > 1300 ? 2 : 1; // what the program uses by itself
-            tune.mult = 2;
-            tune.flow = rife ? first : 0;
-            tune.model = models[m].id;
-            vfg_for(tune.model, 2);
-            ULONGLONG begin = GetTickCount64();
-            bool ok = false;
-            while (!cancel && GetTickCount64() - begin < 25000)
-            {
-                feed_one(f);
-                if (GetTickCount64() - begin < 150) continue;
-                if (num.engine_state == 2 && num.engine_model == models[m].id && num.engine_w == f.w && num.engine_h == f.h) { ok = true; break; }
-                if (num.engine_state == -1 && GetTickCount64() - begin > 1500) break;
-            }
-            if (!ok)
-            {
-                c.state = 2;
-                std::string why = video_engine_error();
-                logf("bench: %ls %dx%d not possible: %s", models[m].name, f.w, f.h, why.c_str());
-            }
-            else
-                for (int level = first;; level++)
-                {
-                    if (rife) { tune.flow = level; c.flow = level; for (int i = 0; i < 180 && !cancel && (i < 12 || num.flow != level); i++) feed_one(f); }
-                    if (!measure(f, frames, c)) break;
-                    if (!rife || level >= (f.h > 1300 ? 3 : 2) || (c.made95 < 0.85 * 1000.0 / 60 && c.missed * 10 < c.frames)) break;
-                }
-            // 1.0.4: 3x and 4x really run at 60 fps (the largest first); kept when fewer than one original in twelve came while the
-            // engine was still busy with the made pictures of the one before
-            if (ok && models[m].multi && c.state == 1 && !cancel)
-                for (int x = 4; x >= 3 && !cancel; x--)
-                {
-                    BenchCell t = c;
-                    tune.mult = x;
-                    vfg_for(tune.model, x);
-                    for (int i = 0; i < 60 && !cancel; i++) feed_one(f); // the made pictures of the larger multiplier settle
-                    if (!measure(f, std::max(frames, 120), t)) break;
-                    logf("bench: %ls %dx%d %dx: gen=%.2f/%.2f skipped=%d/%d", models[m].name, f.w, f.h, x, t.gen, t.gen95, t.skipped, t.frames);
-                    if (t.skipped * 12 <= t.frames && video_mult_now() >= x) { c.tried = x; c.gen_multi = t.gen95; break; }
-                }
-            tune.mult = 2;
-            vfg_for(tune.model, 2);
-            derive(models[m], c);
-            logf("bench: %ls %dx%d state=%d ready=%.2f gen=%.2f/%.2f made=%.2f/%.2f missed=%d/%d flow=%d x60=%d x30=%d x120=%d", models[m].name, f.w, f.h, c.state, c.ready, c.gen, c.gen95, c.made, c.made95, c.missed, c.frames, c.flow, c.mult60, c.mult30, c.mult120);
+            one(m, c, L"");
             bench_result.cell[m][s] = c; // shown while it runs
             InterlockedIncrement(&bench_done);
+        }
+        for (int m = 0; m < model_count && !cancel; m++) // NVIDIA VFG high and low (the row above is medium)
+        {
+            if (models[m].id != 9) continue;
+            if (r.cell[m][s].state != 1) { InterlockedAdd(&bench_done, 2); continue; } // the steps of the two rows
+            for (int k = 0; k < 2 && !cancel; k++)
+            {
+                InterlockedExchange(&bench_model_now, -3 - k);
+                vfg_bench_q = k == 0 ? 2 : 0;
+                BenchCell &c = r.vfg_q[k][s];
+                one(m, c, k == 0 ? L" high" : L" low");
+                bench_result.vfg_q[k][s] = c;
+                InterlockedIncrement(&bench_done);
+            }
+            vfg_bench_q = 1;
+            tune.vfg_q = 1;
         }
         if (bench_nr_possible() && (full_run || s == 2) && !cancel) // quick: 4K only
         {
@@ -509,7 +553,7 @@ static DWORD WINAPI bench_main(void *)
         out = _wfopen((data_dir() + L"\\benchmark.bin").c_str(), L"wb");
         if (out)
         {
-            int head[8] = {4, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
+            int head[8] = {5, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
             fwrite(head, sizeof head, 1, out);
             fwrite(r.model_id, sizeof r.model_id, 1, out);
             int mon[2] = {r.monitor_hz, r.monitor_h};
@@ -525,6 +569,7 @@ static DWORD WINAPI bench_main(void *)
             int nh[3] = {r.nr_model, r.nr_size, r.nr_layers}; // 12-11: version 4
             fwrite(nh, sizeof nh, 1, out);
             fwrite(r.nr, sizeof r.nr, 1, out);
+            fwrite(r.vfg_q, sizeof r.vfg_q, 1, out); // 12-11: version 5
             fclose(out);
         }
     }
@@ -546,7 +591,7 @@ void bench_load()
     if (!in) return;
     BenchResult r;
     int head[8] = {}, mon[2] = {};
-    bool ok = fread(head, sizeof head, 1, in) == 1 && (head[0] == 3 || head[0] == 4) && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
+    bool ok = fread(head, sizeof head, 1, in) == 1 && (head[0] >= 3 && head[0] <= 5) && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
     auto take = [&](std::wstring &s) {
         int n = 0;
         ok = ok && fread(&n, sizeof n, 1, in) == 1 && n >= 0 && n < 500;
@@ -560,12 +605,14 @@ void bench_load()
     take(r.cpu);
     take(r.ram);
     for (auto &x : r.reason) take(x);
-    if (ok && head[0] == 4)
+    if (ok && head[0] >= 4)
     {
         int nh[3] = {};
         if (fread(nh, sizeof nh, 1, in) == 1 && fread(r.nr, sizeof r.nr, 1, in) == 1) { r.nr_model = nh[0]; r.nr_size = nh[1]; r.nr_layers = nh[2]; }
         else for (auto &x : r.nr) x = BenchNr();
     }
+    if (ok && head[0] >= 5 && fread(r.vfg_q, sizeof r.vfg_q, 1, in) != 1)
+        for (auto &k : r.vfg_q) for (auto &x : k) x = BenchCell();
     fclose(in);
     if (!ok) return;
     r.models = head[1];
@@ -611,7 +658,7 @@ void bench_start(bool full)
     bench_result.models = model_count;
     for (int m = 0; m < model_count; m++) bench_result.model_id[m] = models[m].id;
     bench_done = 0;
-    bench_steps = model_count * BENCH_SIZES + (bench_nr_possible() ? (full ? BENCH_SIZES : 1) : 0);
+    bench_steps = (model_count + vfg_rows()) * BENCH_SIZES + (bench_nr_possible() ? (full ? BENCH_SIZES : 1) : 0);
     bench_model_now = -1;
     bench_size_now = 0;
     InterlockedExchange(&bench_running, 1);
@@ -652,6 +699,16 @@ std::wstring bench_text(const BenchResult &r)
             else
                 add(L"%-16ls %ls\r\n", model_by_id(r.model_id[m])->name, r.reason[m].empty() ? tr(L"안 됨", L"Not possible") : r.reason[m].c_str());
         }
+        for (int k = 0; k < 2; k++) // NVIDIA VFG high and low (the VFG row above is medium)
+        {
+            const BenchCell &c = r.vfg_q[k][s];
+            const std::wstring name = std::wstring(L"VFG ") + bench_vfg_q_name(k == 0 ? 2 : 0);
+            if (c.state == 1)
+                add(tr(L"%-16ls 생성 시간 %.2f ms (95%% %.2f) · %.0f fps · 60fps %d배 · 30fps %d배 · 120fps %d배 · 예상 지연 %.1f ms · 실패 %d/%d\r\n",
+                       L"%-16ls made in %.2f ms (95%% %.2f) · %.0f a second · 60 fps %dx · 30 fps %dx · 120 fps %dx · latency %.1f ms · missed %d/%d\r\n"),
+                    name.c_str(), (double)c.gen, (double)c.gen95, (double)c.max_fps, c.mult60, c.mult30, c.mult120, (double)c.latency, c.missed, c.frames);
+            else if (c.state == 2) add(L"%-16ls %ls\r\n", name.c_str(), tr(L"안 됨", L"Not possible"));
+        }
         o += L"\r\n";
     }
     if (r.nr_model >= 0)
@@ -662,9 +719,18 @@ std::wstring bench_text(const BenchResult &r)
             else if (r.nr[s].state == 2) add(tr(L"%-8ls DLSS 5 안 됨\r\n", L"%-8ls DLSS 5 not possible\r\n"), bench_size_name(s));
         o += L"\r\n";
     }
-    add(tr(L"NVIDIA VFG 화질  2배 보통 · 3·4배 가운데만 높음\r\n\r\n", L"NVIDIA VFG quality  medium at 2x · high in the middle at 3x and 4x\r\n\r\n"));
-    if (r.best_model >= 0)
-        add(tr(L"추천  %ls · %ls · %d배\r\n", L"Recommended  %ls · %ls · %dx\r\n"), model_by_id(r.model_id[r.best_model])->name, bench_size_name(r.best_size), r.best_mult);
+    add(tr(L"NVIDIA VFG 줄은 화질 보통, DLSS FG 옆 VFG도 보통 · VFG 높음·낮음은 따로 잰 줄\r\n\r\n", L"The NVIDIA VFG row is medium quality, so is the VFG beside DLSS FG · VFG high and low: their own rows\r\n\r\n"));
+    if (r.best_model >= 0) // 12-12 (3070 18th): like the screen, a line for a 30 and a 60 fps game, with the VFG quality
+        for (int fps : {30, 60})
+        {
+            const BenchCell &b = r.cell[r.best_model][r.best_size];
+            const double hz = r.monitor_hz > 0 ? (double)r.monitor_hz : 60.0;
+            const int m = std::min(fps == 30 ? b.mult30 : b.mult60, std::max(1, (int)(hz / fps + 0.01)));
+            if (m < 2) continue;
+            const bool vfg = r.model_id[r.best_model] == 9;
+            add(tr(L"추천 (%dfps 게임)  %ls%ls · %ls · %d배\r\n", L"Recommended (%d fps game)  %ls%ls · %ls · %dx\r\n"), fps, model_by_id(r.model_id[r.best_model])->name,
+                vfg ? (std::wstring(L" ") + bench_vfg_q_name(bench_vfg_best_q(r, r.best_size, fps, m))).c_str() : L"", bench_size_name(r.best_size), m);
+        }
     if (r.fast_model >= 0) add(tr(L"지연 최소  %ls\r\n", L"Lowest latency  %ls\r\n"), model_by_id(r.model_id[r.fast_model])->name);
     return o;
 }

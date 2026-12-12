@@ -49,7 +49,7 @@ bool d_init()
             IDWriteTextFormat *t = formats[f][a];
             t->SetTextAlignment(a == A_CENTER ? DWRITE_TEXT_ALIGNMENT_CENTER : a == A_RIGHT ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
             t->SetParagraphAlignment(a == A_WRAP ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            t->SetWordWrapping(a == A_WRAP ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+            t->SetWordWrapping(a == A_WRAP ? DWRITE_WORD_WRAPPING_EMERGENCY_BREAK : DWRITE_WORD_WRAPPING_NO_WRAP); // a word longer than the line still breaks
             if (a == A_WRAP) continue;
             IDWriteInlineObject *dots = nullptr;
             dw->CreateEllipsisTrimmingSign(t, &dots);
@@ -90,8 +90,25 @@ static ID2D1SolidColorBrush *use(Ink c)
     brush->SetColor(&f);
     return brush;
 }
-void d_text(Font f, Ink c, float x, float y, float w, float h, Align a, const std::wstring &s)
+// 12-12 (user: "문장이 이상하게 잘렸는데"): DirectWrite breaks Korean between any two syllables ("부드러워|요", "그래|픽");
+// a word joiner between the letters of one word keeps a word on one line, so a line breaks only at spaces
+static std::wstring whole_words(const std::wstring &s)
 {
+    auto hangul = [](wchar_t ch) { return (ch >= 0xAC00 && ch <= 0xD7A3) || (ch >= 0x3130 && ch <= 0x318F); };
+    std::wstring o;
+    o.reserve(s.size() * 2);
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        // "· 권장" or "→ 낮음" never starts a line: the space before them does not break
+        if (s[i] == L' ' && i + 1 < s.size() && (s[i + 1] == 0x00B7 || s[i + 1] == 0x2192)) { o += (wchar_t)0x00A0; continue; }
+        o += s[i];
+        if (i + 1 < s.size() && !iswspace(s[i]) && !iswspace(s[i + 1]) && (hangul(s[i]) || hangul(s[i + 1]))) o += (wchar_t)0x2060;
+    }
+    return o;
+}
+void d_text(Font f, Ink c, float x, float y, float w, float h, Align a, const std::wstring &s0)
+{
+    const std::wstring s = a == A_WRAP ? whole_words(s0) : s0;
     if (s.empty() || w <= 0 || !d_visible(x, y, w, h)) return;
     static wchar_t v[8];
     static int test = GetEnvironmentVariableW(L"PKAPP_CLIP", v, 8) ? 1 : 0; // tests: says which texts do not fit (or fill more than so many percent)
@@ -121,8 +138,9 @@ float d_width(Font f, const std::wstring &s)
     release(l);
     return m.width;
 }
-float d_height(Font f, const std::wstring &s, float w)
+float d_height(Font f, const std::wstring &s0, float w)
 {
+    const std::wstring s = whole_words(s0);
     IDWriteTextLayout *l = nullptr;
     DWRITE_TEXT_METRICS m{};
     if (SUCCEEDED(dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), formats[f][A_WRAP], w, 4000, &l))) l->GetMetrics(&m);

@@ -39,6 +39,9 @@ struct BenchResult
     int score = 0, best_model = -1, best_size = -1, best_mult = 0, fast_model = -1;
     int nr_model = -1, nr_size = 1, nr_layers = 2; // DLSS 5: the model it ran with (id), processing size 0 720 1 1080 2 as the picture, strength
     BenchNr nr[BENCH_SIZES];
+    // 12-11 (user: "높음 보통 낮음 사용자가 고를 수 있으니 벤치마크도 그 설정에 맞게"): NVIDIA VFG per quality the user can choose.
+    // The VFG row of cell[] is medium; these are high and low (state 0 where VFG cannot run).
+    BenchCell vfg_q[2][BENCH_SIZES]; // [0] high, [1] low
 };
 extern const int bench_w[BENCH_SIZES], bench_h[BENCH_SIZES];
 extern BenchResult bench_result;         // the last one (also after a restart)
@@ -52,4 +55,6 @@ void bench_fake(int w, int h);          // tests: endless test pictures instead 
 std::wstring bench_text(const BenchResult &r);               // the result as text
 const wchar_t *bench_size_name(int i);
 int bench_recommended_size(const BenchResult &r, int model); // largest size with 2x at 60 fps, -1 none
-bool bench_nr_possible();                                    // DLSS 5 can be measured on this PC
+bool bench_nr_possible();
+int bench_vfg_best_q(const BenchResult &r, int size, int fps, int m); // the highest VFG quality that keeps up
+const wchar_t *bench_vfg_q_name(int q);                      // 0 low 1 medium 2 high                                    // DLSS 5 can be measured on this PC

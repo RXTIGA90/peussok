@@ -89,6 +89,9 @@ bool video_overlay_even(); // 12-11 test PKAPP_OVERLAY_EVEN=1: "even" also over 
 std::wstring video_vfg_heavy_note(); // 12-11: automatic kept high where it would have lowered (home screen text), empty: none
 const wchar_t *video_vfg_auto_now(); // VFG quality automatic: "high" or "low" now; nullptr when chosen by hand
 int video_mult_now(); // 12-03: the multiplier really used, after lowering it to the monitor
+std::wstring video_mult_note(bool home); // 12-12: the card cannot keep up with the multiplier (kept), empty: it can
+std::wstring video_nr_note(); // 12-12: DLSS 5 cannot keep up (its processing size kept), empty: it can
+bool video_mult_take_save(); // 12-12: no longer used (always false)
 inline int made_per_pair() // pictures made between two originals (12-05)
 {
     const ModelInfo *m = model_by_id((int)tune.model);
