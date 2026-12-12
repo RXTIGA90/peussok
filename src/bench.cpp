@@ -263,10 +263,15 @@ static void derive(const ModelInfo &m, BenchCell &c)
     // (5.2 ms in a game): the benchmark said 4x and 4x dropped 1314 pictures. The time at the multiplier really tried is used, and at
     // 60 fps the multiplier is the largest one that was really run without the engine falling behind.
     const double g = c.gen_multi > c.gen95 ? c.gen_multi : c.gen95;
+    // 12-12 (user, 120 fps tab: "2배는 안되는데 3배는 돼고"): the first made picture of an original was also charged the time of one
+    // picture of a 4x run (gen_multi, several made back to back), so a 3.4 ms engine "could not" make 2x at 120 fps while a slightly
+    // faster one made 3x, and a second run flipped cells. At 2x one picture is made per original: its own time (gen95); only the
+    // pictures after it cost the back-to-back time.
     auto mult = [&](double source) { // all made pictures of one original must be ready before the next original arrives
         double room = 0.85 * 1000.0 / source - (c.made95 - c.gen95);
-        int n = g > 0 ? (int)(room / g) : 0;
-        return std::min(1 + std::max(0, n), m.multi ? 4 : 2);
+        if (c.gen95 <= 0 || room < c.gen95) return 1;
+        int n = 1 + (g > 0 ? (int)((room - c.gen95) / g) : 0);
+        return std::min(1 + n, m.multi ? 4 : 2);
     };
     c.mult60 = c.tried ? c.tried : mult(60);
     c.mult30 = std::max(c.mult60, mult(30));
@@ -479,6 +484,26 @@ static DWORD WINAPI bench_main(void *)
                 if (!measure(f, frames, c)) break;
                 if (!rife || level >= (f.h > 1300 ? 3 : 2) || (c.made95 < 0.85 * 1000.0 / 60 && c.missed * 10 < c.frames)) break;
             }
+        // 12-12 (user: "VFG 높음 불가로 뜨는데 정상이야?"): an engine slower than a 60 fps original (VFG high on a 5080: 18 ms) was
+        // timed only while 60 pictures a second came in: they piled up (81 of 180 lost, 95% 33 ms) and the 30 fps tab said "not
+        // possible", though a 30 fps game at 2x keeps up (59.7 fps). Such an engine is timed again with a 30 fps game.
+        BenchCell at30;          // 12-12: the 30 fps timing, for the 30 fps tab only (60 fps keeps what it really did at 60)
+        bool timed30 = false;
+        if (ok && c.state == 1 && !cancel && c.gen > 0.85 * 1000.0 / 60)
+        {
+            BenchCell t = c;
+            feed_hz = 30;
+            for (int i = 0; i < 30 && !cancel; i++) feed_one(f); // what came at 60 fps is used up
+            bool done = measure(f, frames / 2, t);
+            feed_hz = 60;
+            if (done && t.state == 1)
+            {
+                logf("bench: %ls%ls %dx%d at 30 fps: gen=%.2f/%.2f made=%.2f/%.2f missed=%d/%d (at 60 fps %.2f/%.2f, %d/%d)", models[m].name, tag, f.w, f.h, t.gen, t.gen95, t.made, t.made95, t.missed, t.frames, c.gen, c.gen95, c.missed, c.frames);
+                at30 = t;
+                timed30 = true;
+            }
+            for (int i = 0; i < 30 && !cancel; i++) feed_one(f);
+        }
         // 1.0.4: 3x and 4x really run at 60 fps (the largest first); kept when fewer than one original in twelve came while the
         // engine was still busy with the made pictures of the one before
         if (ok && models[m].multi && c.state == 1 && !cancel)
@@ -495,6 +520,12 @@ static DWORD WINAPI bench_main(void *)
         tune.mult = 2;
         vfg_for(tune.model, 2);
         derive(models[m], c);
+        if (timed30)
+        {
+            derive(models[m], at30);
+            // made pictures a second: 3x at 30 fps is as many as 2x at 60 fps, which this engine did not keep up with
+            c.mult30 = std::max(c.mult30, std::min(at30.mult30, c.mult60 >= 2 ? 4 : 2));
+        }
         logf("bench: %ls%ls %dx%d state=%d ready=%.2f gen=%.2f/%.2f made=%.2f/%.2f missed=%d/%d flow=%d x60=%d x30=%d x120=%d", models[m].name, tag, f.w, f.h, c.state, c.ready, c.gen, c.gen95, c.made, c.made95, c.missed, c.frames, c.flow, c.mult60, c.mult30, c.mult120);
         };
         for (int m = 0; m < model_count && !cancel; m++)
