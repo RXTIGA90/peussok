@@ -912,6 +912,27 @@ static void page_generate(Col &c)
             if (r >= 0 && r != now && r <= (int)cards.size()) { ini_set(L"gpu_name", r == 0 ? std::wstring() : cards[(size_t)r - 1]); repaint_all(); }
         }
     }
+    { // 12-12 (user): the card's clock kept up while this program runs (vrr.cpp vrr_max_perf), on by default
+        static const bool nv = [] { IDXGIAdapter1 *a = video_adapter(); DXGI_ADAPTER_DESC1 d; return a && SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x10DE; }();
+        if (nv)
+        {
+            heading(c, tr(L"그래픽카드 클럭", L"Graphics card clock"));
+            static volatile LONG perf = -1;
+            static std::wstring bad;
+            if (perf < 0) perf = ini_int(L"max_perf", 1) != 0;
+            row_right = 66;
+            const std::wstring d = bad.empty() ? std::wstring(tr(L"프쏙이 켜져 있는 동안만 그래픽카드 클럭을 높게 유지해요 · 다른 프로그램은 그대로 · 권장: 켬", L"Keeps the card's clock up only while Peussok runs · other programs stay as they are · recommended: on"))
+                                               : fmt(tr(L"드라이버 설정을 바꾸지 못했어요 (%ls)", L"The driver setting could not be changed (%ls)"), bad.c_str());
+            float y = card_row(c, L"\xE945", tr(L"그래픽카드 최대 성능", L"Graphics card at full speed"), d);
+            if (toggle(c.x + c.w - 58, y + 18 - card_more / 2, perf != 0))
+            {
+                const bool on = !perf;
+                bad = vrr_max_perf(on);
+                if (bad.empty()) { perf = on; ini_set(L"max_perf", on ? 1 : 0); }
+                repaint_all();
+            }
+        }
+    }
     heading(c, tr(L"지연 · 모델마다 따로 저장", L"Latency (kept per model)"));
     double refresh = num.hz_mhz ? 1000000.0 / num.hz_mhz : 0, share = num.share.get();
     // 1.0.5: frame rhythm. Even: every picture the same time on screen, on one timeline (no flicker with G-SYNC, a game that drops

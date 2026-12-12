@@ -253,7 +253,9 @@ static bool measure(const VideoFormat &f, int frames, BenchCell &c)
     c.gen95 = pick(gen, 0.95);
     c.made = pick(total, 0.5);
     c.made95 = pick(total, 0.95);
-    c.state = gen.size() > 5 ? 1 : 2;
+    // 12-12 (user: "안 됨은? 뭐야"): an engine that ran but made only a picture or two (VFG high at a low clock: 179 of 180 lost)
+    // said "not possible" as if it could not open; it is too slow, so it says so ("불가")
+    c.state = gen.size() > 5 || (!gen.empty() && c.frames > 0) ? 1 : 2;
     return !cancel;
 }
 static void derive(const ModelInfo &m, BenchCell &c)
@@ -471,6 +473,10 @@ static DWORD WINAPI bench_main(void *)
         // 12-12 (quick run: VFG low 11 ms right after it opened, 2.1 ms a second later): a new engine's first pictures are slow; the
         // quick run's 75 pictures were mostly those. Warm it up for 0.75 s first.
         if (ok) for (int i = 0; i < 45 && !cancel; i++) feed_one(f);
+        // 12-12 (3070 20th: the clock fell to 225-1560 of 1995 MHz between the lines; VFG 1080p was timed at 16.1 ms a picture, 4.1
+        // right after the clock was up; user: "벤치마크는 최대 성능 확인해야"): the card is woken before each line and the line
+        // waits for it (at most 2 s), then a few pictures more so the engine runs at that clock.
+        if (ok && !cancel && gpu_wake_wait("benchmark line", 2000)) for (int i = 0; i < 15 && !cancel; i++) feed_one(f);
         if (!ok)
         {
             c.state = 2;
@@ -482,6 +488,13 @@ static DWORD WINAPI bench_main(void *)
             {
                 if (rife) { tune.flow = level; c.flow = level; for (int i = 0; i < 180 && !cancel && (i < 12 || num.flow != level); i++) feed_one(f); }
                 if (!measure(f, frames, c)) break;
+                // 12-12: slow while the clock was down again at the end: woken and timed once more
+                if (c.state == 1 && c.made95 > 0.85 * 1000.0 / 60 && !cancel && gpu_wake_wait("benchmark line again", 2000))
+                {
+                    logf("bench: %ls %dx%d timed again at a raised clock (made %.2f/%.2f)", models[m].name, f.w, f.h, c.made, c.made95);
+                    for (int i = 0; i < 15 && !cancel; i++) feed_one(f);
+                    if (!measure(f, frames, c)) break;
+                }
                 if (!rife || level >= (f.h > 1300 ? 3 : 2) || (c.made95 < 0.85 * 1000.0 / 60 && c.missed * 10 < c.frames)) break;
             }
         // 12-12 (user: "VFG 높음 불가로 뜨는데 정상이야?"): an engine slower than a 60 fps original (VFG high on a 5080: 18 ms) was

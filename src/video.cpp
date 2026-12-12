@@ -2490,7 +2490,11 @@ static void speed_check(double took)
     else slow_count = 0;
     // 12-03: made pictures that take most of the interval: a graphics card left at a low clock is woken (gpuwake.cpp)
     static int slowish;
-    if (!extra && took > 0.7 * src_ms) { if (++slowish >= 8) { slowish = 0; gpu_wake("made pictures slow"); } }
+    // 12-12 (user: option 2): woken before the pictures are late: half the game's interval, 4 in a row (was 0.7 and 8, by then the
+    // pictures were already late). gpu_wake looks at the clock itself and does nothing when it is up (with "prefer maximum
+    // performance" on it stays up), at most once in 3 s.
+    // The benchmark wakes the card itself between its lines (bench.cpp): a wake while a line is timed takes half the card.
+    if (!extra && !bench_running && took > 0.5 * src_ms) { if (++slowish >= 4) { slowish = 0; gpu_wake("made pictures slow"); } }
     else slowish = 0;
     if (extra && extra_lines > 200 && slow_count >= 20) // a smaller search first
     {
@@ -2745,17 +2749,24 @@ static bool alt_too_heavy()
     static const int mode = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_ALT_SLOW", v, 4) ? v[0] - L'0' : -1; }();
     static bool slow, heavy;
     const double per_mp = W > 0 && H > 0 ? dlssg_ms / ((double)W * H / 1e6) : 0;
+    // 12-12 (3070 20th, 4K DLSS FG 2x + DLSS 5): with VFG off DLSS FG alone timed 0.70 ms per million pixels (0.91 with VFG
+    // beside it), under the 0.7 to switch back on, so VFG went off and on again every 1-3 s (14 times in 45 s, latency 26.6 ->
+    // 46.8 ms). While off, the time is DLSS FG's alone: back on only below 0.55 (RTX 5080 at 4K: 0.30-0.42) and after 20 s off.
+    // PKAPP_ALT_FLIP=1: as before.
+    static const bool flip = GetEnvironmentVariableW(L"PKAPP_ALT_FLIP", nullptr, 0) != 0;
+    static ULONGLONG off_at;
     if (mode == 0) return false;
     if (mode == 1) slow = true;
     else if (dlssg_n < 90) slow = false;
     else if (per_mp > 0.9) slow = true;
-    else if (per_mp < 0.7) slow = false;
+    else if (per_mp < (heavy && !flip ? 0.55 : 0.7) && (flip || !heavy || GetTickCount64() - off_at > 20000)) slow = false;
     const double fps = src_ms > 0 ? 1000.0 / src_ms : 0;
     const bool load = nr_wanted() || fps > (heavy ? 37.0 : 40.0);
     const bool now = slow && load;
     if (now != heavy)
         logf("alt: VFG beside DLSS FG %s (DLSS FG %.2f ms a picture at %dx%d = %.2f ms per million pixels, game %.0f fps, DLSS 5 %s)",
              now ? "off: the card is too slow for both here" : "on again", dlssg_ms, W, H, per_mp, fps, nr_wanted() ? "on" : "off");
+    if (now && !heavy) off_at = GetTickCount64();
     heavy = now;
     return heavy;
 }

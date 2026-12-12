@@ -12,3 +12,5 @@ std::wstring vrr_model(HWND window); // the monitor's model; settings "vrr_monit
 void vrr_allow(HWND window, bool on); // in the background; the picture may be gone for a moment
 enum { ALLOW_IDLE, ALLOW_BUSY, ALLOW_DONE, ALLOW_FAILED };
 int vrr_allow_now(std::wstring &why);
+// 12-12: "prefer maximum performance" for this program only (the same profile); empty: done. Settings "max_perf" (default 1).
+std::wstring vrr_max_perf(bool on);

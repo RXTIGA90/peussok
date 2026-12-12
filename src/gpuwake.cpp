@@ -15,6 +15,17 @@ static volatile LONG64 wake_until, asked_at;
 static const char *volatile wake_why = "";
 static HANDLE wake_event, wake_thread;
 static volatile LONG wake_stop; // never set: the thread ends with the program
+static volatile LONG wake_busy;  // 12-12: a wake is running (gpu_wake_wait waits for it)
+// 12-12: a clock held below the card's top (nvidia-smi -lgc, a power limit): a wake that leaves it where it was under full load
+// for the whole time takes that clock as the top for 10 minutes, so it is not woken over and over for nothing.
+static volatile float held_top;
+static volatile LONG64 held_at;
+static bool clock_now(float &mhz, float &top)
+{
+    if (!sys_gpu_clock(mhz, top)) return false;
+    if (held_top > 0 && (LONG64)GetTickCount64() - held_at < 600000) top = (std::min)(top, (float)held_top);
+    return true;
+}
 
 static const char wake_hlsl[] =
     "RWStructuredBuffer<float> o : register(u0);\n"
@@ -62,11 +73,12 @@ static DWORD WINAPI wake_main(void *)
     while (!wake_stop)
     {
         WaitForSingleObject(wake_event, INFINITE);
-        if (wake_stop || !ok) continue;
+        if (wake_stop || !ok) { InterlockedExchange(&wake_busy, 0); continue; }
         float mhz = -1, top = -1;
-        if (!sys_gpu_clock(mhz, top)) { logf("gpu-wake: no clock reading, not used"); ok = false; continue; }
+        if (!clock_now(mhz, top)) { logf("gpu-wake: no clock reading, not used"); ok = false; InterlockedExchange(&wake_busy, 0); continue; }
         const char *why = wake_why;
-        if (mhz >= 0.8f * top) continue; // already fast: the made pictures are slow for another reason
+        if (mhz >= 0.8f * top) { InterlockedExchange(&wake_busy, 0); continue; } // already fast: the made pictures are slow for another reason
+        InterlockedExchange(&wake_busy, 1);
         const float from = mhz;
         const double t0 = now_ms();
         double high_since = 0, next_read = t0 + 100;
@@ -91,7 +103,7 @@ static DWORD WINAPI wake_main(void *)
             if (now_ms() >= next_read)
             {
                 next_read = now_ms() + 100;
-                if (sys_gpu_clock(mhz, top) && mhz >= 0.85f * top) { if (!high_since) high_since = now_ms(); }
+                if (clock_now(mhz, top) && mhz >= 0.85f * top) { if (!high_since) high_since = now_ms(); }
                 else high_since = 0;
                 if (high_since && now_ms() - high_since > 300) break; // up: the made pictures keep it there
             }
@@ -99,6 +111,8 @@ static DWORD WINAPI wake_main(void *)
         ID3D11UnorderedAccessView *none = nullptr;
         c->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
         logf("gpu-wake: %s, %d rounds in %.0f ms, clock %.0f -> %.0f of %.0f MHz", why, rounds, now_ms() - t0, from, mhz, top);
+        if (!high_since && now_ms() - t0 > 1200 && mhz < 1.05f * from + 30) { held_top = mhz * 1.02f; held_at = (LONG64)GetTickCount64(); logf("gpu-wake: the clock stays at %.0f MHz under load: taken as the top for 10 minutes", mhz); }
+        InterlockedExchange(&wake_busy, 0);
     }
     if (q) q->Release();
     if (uav) uav->Release();
@@ -110,6 +124,23 @@ static DWORD WINAPI wake_main(void *)
     return 0;
 }
 
+// 12-12 (user: "벤치마크는 최대 성능 확인해야"): the benchmark wakes the card before each line and waits until it is up (at most
+// max_ms), so a line is not timed at a clock the driver lowered while nothing ran between the lines.
+bool gpu_clock_low()
+{
+    float mhz = -1, top = -1;
+    return clock_now(mhz, top) && mhz < 0.8f * top;
+}
+bool gpu_wake_wait(const char *why, int max_ms)
+{
+    if (!gpu_clock_low()) return false;
+    asked_at = 0;
+    gpu_wake(why);
+    const ULONGLONG t0 = GetTickCount64();
+    Sleep(20);
+    while (GetTickCount64() - t0 < (ULONGLONG)max_ms && (wake_busy || GetTickCount64() - t0 < 100)) Sleep(10);
+    return true;
+}
 void gpu_wake(const char *why)
 {
     static const bool off = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_WAKE", e, 4) && e[0] == L'0'; }();
@@ -119,6 +150,7 @@ void gpu_wake(const char *why)
     asked_at = t;
     wake_why = why;
     wake_until = t + 1500;
+    if (!wake_busy && wake_thread) InterlockedExchange(&wake_busy, 1); // set before the thread looks, so a waiter sees it at once; cleared there
     if (!wake_thread)
     {
         wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Peussok: shows a capture card's picture with frame generation, without any other program.
+#include "vrr.h"
 #include "app.h"
 #include "theme.h"
 #include "bench.h"
@@ -863,6 +864,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     timeBeginPeriod(1);
     app_first_run = ini_int(L"model", -1) < 0 && !ini_int(L"guide_seen", 0); // nothing saved yet (an update keeps its settings)
     tuning_load();
+    // 12-12: "prefer maximum performance" for this program in the NVIDIA driver (vrr.cpp vrr_max_perf), on by default; in the
+    // background, the driver's settings take a moment to read
+    CloseHandle(CreateThread(nullptr, 0, [](void *) -> DWORD { vrr_max_perf(ini_int(L"max_perf", 1) != 0); return 0; }, nullptr, 0, nullptr));
     WNDCLASSW c{};
     c.lpfnWndProc = proc;
     c.hInstance = inst;

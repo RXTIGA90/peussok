@@ -100,6 +100,8 @@ inline int made_per_pair() // pictures made between two originals (12-05)
 }
 inline double latency_shown() { return latency_is_gen() ? num.picture.get() * made_per_pair() : num.latency.get(); }
 void gpu_wake(const char *why); // gpuwake.cpp: a graphics card at a low clock while made pictures are slow
+bool gpu_clock_low();                          // 12-12: below 80% of its top (or of a clock held lower)
+bool gpu_wake_wait(const char *why, int max_ms); // 12-12: wakes it and waits until it is up; false: it was up already
 extern void (*video_hook)(int made, int older, int newer); // tests: called after every made picture
 extern bool video_even;                                    // tests: even times
 extern int video_tune;                                     // tests: trial switches

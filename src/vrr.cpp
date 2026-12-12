@@ -108,6 +108,7 @@ struct Profile { unsigned version; wchar_t name[2048]; unsigned gpu, predefined,
 struct Application { unsigned version, predefined; wchar_t app[2048], friendly[2048], launcher[2048]; };
 struct Setting { unsigned version; wchar_t name[2048]; unsigned id, type, location, is_predefined, predefined_valid; union { unsigned u; BYTE room[4100]; } predefined, current; };
 enum { PLAIN, WANTED, STEADY };
+static std::atomic<bool> perf_kept; // 12-12: "prefer maximum performance" is in this program's profile (vrr_max_perf)
 static std::wstring driver(int what)
 {
     std::lock_guard<std::mutex> g(one);
@@ -131,7 +132,9 @@ static std::wstring driver(int what)
     if (!r) r = load(s);
     static const wchar_t title[2048] = L"Peussok";
     bool there = !r && !find(s, title, &p) && p;
-    if (!r && !on) { if (there) { r = drop_profile(s, p); if (!r) r = save(s); } }
+    auto del = (int (*)(void *, void *, unsigned))q(0xE4A26362); // NvAPI_DRS_DeleteProfileSetting
+    if (!r && !on && there && perf_kept && del) { for (unsigned id : {0x1094F1F7u, 0x10A879CFu}) del(s, p, id); r = save(s); } // 12-12: the profile also holds "prefer maximum performance"
+    else if (!r && !on) { if (there) { r = drop_profile(s, p); if (!r) r = save(s); } }
     else if (!r)
     {
         if (!there)
@@ -312,6 +315,74 @@ int vrr_allow_now(std::wstring &why)
     std::lock_guard<std::mutex> g(allow_lock);
     why = allow_why;
     return allow_state;
+}
+// 12-12 (user: "GPU 클럭을 유지하면서 성능 제대로 활용", "프쏙 쓰는 동안만", on by default): the driver lowers the card's clock
+// whenever it is not busy for a moment. RTX 3070 (20th): during the benchmark the clock fell to 225-1560 of 1995 MHz between the
+// lines, the first line then took 16.1 ms a picture instead of 4.1 and the score went 338 -> 185-208. "Power management mode:
+// prefer maximum performance" in this program's own profile (peussok.exe, the same profile as variable refresh above): the driver
+// uses it only while this program runs; other programs and the driver's global settings stay as they are. Off: the setting is
+// taken out of the profile again (the profile itself goes when nothing else is in it). Reads first: written only when it differs.
+std::wstring vrr_max_perf(bool on)
+{
+    std::lock_guard<std::mutex> g(one);
+    HMODULE m = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto q = m ? (Query)(void *)GetProcAddress(m, "nvapi_QueryInterface") : nullptr;
+    if (!q) return L"NVIDIA driver not found";
+    auto init = (int (*)())q(0x0150e828);
+    auto create = (int (*)(void **))q(0x0694D52E);
+    auto load = (int (*)(void *))q(0x375DBD6B);
+    auto save = (int (*)(void *))q(0xFCBC7E14);
+    auto destroy = (int (*)(void *))q(0xDAD9CFF8);
+    auto find = (int (*)(void *, const wchar_t *, void **))q(0x7E4A9A0B);
+    auto make = (int (*)(void *, Profile *, void **))q(0xCC176068);
+    auto add = (int (*)(void *, void *, Application *))q(0x4347A9DE);
+    auto set = (int (*)(void *, void *, Setting *))q(0x577DD202);
+    auto get = (int (*)(void *, void *, unsigned, Setting *))q(0x73BF8338);
+    auto del = (int (*)(void *, void *, unsigned))q(0xE4A26362);
+    if (!init || !create || !load || !save || !destroy || !find || !make || !add || !set || !get || !del || init()) return L"NVIDIA driver interface";
+    const unsigned PSTATE = 0x1057EB71, PREFER_MAX = 1;
+    void *s = nullptr, *p = nullptr;
+    int r = create(&s);
+    if (!r) r = load(s);
+    static const wchar_t title[2048] = L"Peussok";
+    bool there = !r && !find(s, title, &p) && p, wrote = false;
+    auto x = std::make_unique<Setting>();
+    memset(x.get(), 0, sizeof *x);
+    x->version = sizeof(Setting) | 1 << 16;
+    const bool now = there && !get(s, p, PSTATE, x.get()) && x->current.u == PREFER_MAX && !x->is_predefined;
+    if (!r && on && !now)
+    {
+        if (!there)
+        {
+            auto np = std::make_unique<Profile>();
+            memset(np.get(), 0, sizeof *np);
+            np->version = sizeof(Profile) | 1 << 16;
+            wcscpy(np->name, title);
+            np->gpu = 1; // GeForce
+            r = make(s, np.get(), &p);
+            auto a = std::make_unique<Application>();
+            memset(a.get(), 0, sizeof *a);
+            a->version = sizeof(Application) | 1 << 16;
+            wcscpy(a->app, L"peussok.exe");
+            wcscpy(a->friendly, title);
+            if (!r) r = add(s, p, a.get());
+        }
+        memset(x.get(), 0, sizeof *x);
+        x->version = sizeof(Setting) | 1 << 16;
+        x->id = PSTATE;
+        x->current.u = PREFER_MAX;
+        if (!r) r = set(s, p, x.get());
+        if (!r) r = save(s);
+        wrote = true;
+    }
+    else if (!r && !on && now) { r = del(s, p, PSTATE); if (!r) r = save(s); wrote = true; }
+    if (s) destroy(s);
+    if (!r) perf_kept = on;
+    logf("vrr: prefer maximum performance %s -> %d%s", on ? "on" : "off", r, wrote ? "" : " (already so)");
+    if (!r) return L"";
+    wchar_t t[64];
+    swprintf(t, 64, L"NVIDIA %d", r);
+    return t;
 }
 std::wstring vrr_driver_on() { return driver(WANTED); }
 std::wstring vrr_driver_off(bool fixed) { return driver(fixed ? STEADY : PLAIN); }
