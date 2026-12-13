@@ -226,6 +226,24 @@ static void read_facts(IDXGIAdapter1 *a)
 {
     const wchar_t *cpu = L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", *nt = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     info.cpu = reg_text(cpu, L"ProcessorNameString");
+    // 12-12 (user: "잘리는 문구를 다 찾아서 수정해줘"): the card has room for the name only: "AMD Ryzen 7 9800X3D 8-Core Processor" was cut
+    {
+        std::wstring &c = info.cpu;
+        for (const wchar_t *w : {L"(R)", L"(TM)", L"(tm)", L" Processor", L" processor", L" CPU", L" with Radeon Graphics", L" w/ Radeon Graphics"})
+            for (size_t at; (at = c.find(w)) != std::wstring::npos;) c.erase(at, wcslen(w));
+        size_t at = c.find(L" @ ");
+        if (at != std::wstring::npos) c.erase(at);
+        for (size_t i = 0; i + 5 < c.size(); i++) // " 8-Core", " 16-Core"
+            if (c[i] == L' ' && iswdigit(c[i + 1]))
+            {
+                size_t j = i + 1;
+                while (j < c.size() && iswdigit(c[j])) j++;
+                if (!_wcsnicmp(c.c_str() + j, L"-Core", 5)) { c.erase(i, j + 5 - i); break; }
+            }
+        for (size_t d; (d = c.find(L"  ")) != std::wstring::npos;) c.erase(d, 1);
+        while (!c.empty() && c.back() == L' ') c.pop_back();
+        while (!c.empty() && c.front() == L' ') c.erase(0, 1);
+    }
     DWORD mhz = 0, n = sizeof mhz;
     RegGetValueW(HKEY_LOCAL_MACHINE, cpu, L"~MHz", RRF_RT_REG_DWORD, nullptr, &mhz, &n);
     info.cpu_base_mhz = (int)mhz;

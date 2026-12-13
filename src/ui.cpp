@@ -58,6 +58,29 @@ static Ink theme_preview(int what) { for (auto &t : themes()) if (t.id == L"mine
 
 // ---- widgets ----
 static void text(Font f, Ink c, float x, float y, float w, float h, Align a, const std::wstring &s) { if (gui.mode == PAINT) d_text(f, c, x, y, w, h, a, s); }
+// 12-12 (user: "이런식으로 잘리는 문구를 다 찾아서 수정해줘"): a centred line that does not fit goes on two lines (it was cut with "...").
+// It breaks at the " · " nearest the middle (the dot dropped), else at the space nearest the middle. Returns the lines used.
+static int center_lines(Font f, Ink c, float x, float y, float w, float lh, const std::wstring &s)
+{
+    if (s.empty()) return 0;
+    if (d_width(f, s) <= w - 8) { text(f, c, x, y, w, lh, A_CENTER, s); return 1; }
+    std::wstring a = s, b;
+    float best = 1e9f;
+    for (int dot = 1; dot >= 0 && best > w - 8; dot--)
+        for (size_t i = 1; i + 1 < s.size(); i++)
+        {
+            size_t e = i;
+            if (dot) { if (s.compare(i, 3, L" \x00B7 ") != 0) continue; e = i + 3; }
+            else if (s[i] != L' ') continue;
+            else e = i + 1;
+            std::wstring l = s.substr(0, i), r = s.substr(e);
+            float m = std::max(d_width(f, l), d_width(f, r));
+            if (m < best) { best = m; a = l; b = r; }
+        }
+    text(f, c, x, y, w, lh, A_CENTER, a);
+    text(f, c, x, y + lh - 2, w, lh, A_CENTER, b);
+    return 2;
+}
 static void box(float x, float y, float w, float h, float r, Ink fill, Ink line = 0, float lw = 1) { if (gui.mode == PAINT) d_box(x, y, w, h, r, fill, line, lw); }
 static void fill(float x, float y, float w, float h, Ink c) { if (gui.mode == PAINT) d_fill(x, y, w, h, c); }
 static bool in(float x, float y, float w, float h)
@@ -607,25 +630,33 @@ static void power(Col &c, float r)
     if (pressed(cx - r, cy - r, 2 * r, 2 * r)) app_generation(!on);
     c.y += 2 * r + 34;
     std::wstring s = !app.signal ? app_status_line() : latency_is_gen() ? fmt(tr(L"지연 %.1f ms · 생성 %.1f ms   ·   %dp %.0f fps 입력", L"Latency %.1f ms · making %.1f ms   ·   %dp %.0f fps input"), num.latency.get(), latency_shown(), app.current.h, app.current.fps) : fmt(tr(L"지연 %.1f ms   ·   %dp %.0f fps 입력", L"Latency %.1f ms   ·   %dp %.0f fps input"), num.latency.get(), app.current.h, app.current.fps);
-    text(F_BODY, SOFT, c.x, c.y, c.w, 24, A_CENTER, s);
-    c.y += 32;
+    c.y += 22 * center_lines(F_BODY, SOFT, c.x, c.y, c.w, 24, s) + 10;
     // 12-11 (user): the card does not keep up: said in words (the count is no longer brought down by itself)
-    if (app.signal && latency_is_gen() && num.gen_short && (LONG)(GetTickCount64() / 100) - num.gen_short < 20)
+    const bool told = !video_mult_note(true).empty() || !video_nr_note().empty(); // 12-12: the same advice once
+    if (app.signal && latency_is_gen() && num.gen_short && (LONG)(GetTickCount64() / 100) - num.gen_short < 20 && !told)
     {
-        text(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, A_CENTER, tr(L"생성 성능 부족 · 배수나 DLSS 5를 낮춰 보세요", L"Generation too slow: try a lower multiplier or DLSS 5 setting"));
-        c.y += 28;
+        c.y += 22 * center_lines(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, tr(L"생성 성능 부족 · 배수나 DLSS 5를 낮춰 보세요", L"Too slow · lower the multiplier or DLSS 5")) + 6;
     }
     // 12-12 (user): the multiplier and DLSS 5 are kept where the card cannot keep up: said here (not over the picture)
-    if (app.signal && tune.on)
+    static const bool notes_test = GetEnvironmentVariableW(L"PKAPP_NOTES", nullptr, 0) != 0; // tests: every home note at once, to see that none is cut
+    if (notes_test)
+        for (const std::wstring &n : {std::wstring(tr(L"생성 성능 부족 · 배수나 DLSS 5를 낮춰 보세요", L"Too slow · lower the multiplier or DLSS 5")),
+                                      std::wstring(tr(L"4배를 못 따라가 3배로 만들어요", L"4x can't keep up: 3x is made")),
+                                      std::wstring(tr(L"4배를 못 따라가요 · 배수를 낮춰 보세요", L"4x can't keep up · try a lower multiplier")),
+                                      std::wstring(tr(L"DLSS 5가 못 따라가요 · 처리 해상도를 낮춰 보세요", L"DLSS 5 can't keep up · try a smaller size")),
+                                      std::wstring(tr(L"VFG 자동: 그래픽카드에 맞춰 낮음으로 만들어요", L"VFG Auto: Low, to keep up")),
+                                      std::wstring(tr(L"VFG 자동: 그래픽카드에 맞춰 보통으로 만들어요", L"VFG Auto: Medium, to keep up"))})
+            c.y += 22 * center_lines(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, n) + 6;
+    if (app.signal && tune.on && !notes_test)
         for (const std::wstring &n : {video_mult_note(true), video_nr_note(), video_vfg_floor_home()})
-            if (!n.empty()) { text(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, A_CENTER, n); c.y += 28; }
+            if (!n.empty()) c.y += 22 * center_lines(F_BODY, AMBER, c.x, c.y - 4, c.w, 24, n) + 6;
 }
 static void multiplier(Col &c)
 {
     const ModelInfo *info = model_by_id(tune.model);
     int target = (int)(1000.0 / std::max(5.0, num.interval.get()) + 0.5) * (int)tune.mult;
     bool over = info->multi && tune.mult > 2 && num.hz_mhz && target > num.hz_mhz / 1000 + 5;
-    int m = segment_row(c, L"\xE916", tr(L"배수", L"Multiplier"), !info->multi ? std::wstring(tr(L"이 모델은 2배만 돼요", L"This model supports 2x only")) : !video_mult_note(false).empty() ? video_mult_note(false) : tune.on && info->multi && tune.mult > 2 && video_mult_now() > 0 && video_mult_now() < tune.mult ? fmt(tr(L"그래픽카드가 따라가지 못해 %d배로 만들어요", L"The graphics card cannot keep up: %dx is made"), video_mult_now()) : over ? fmt(tr(L"%d fps로 만들어요 · 모니터 %ld Hz를 넘는 만큼은 다 보이지 않아요", L"%d fps made: the monitor shows %ld Hz of it"), target, num.hz_mhz / 1000) : info->family == FAMILY_VFG && tune.nr && nr_there() > 0 ? std::wstring(tune.mult == 4 ? tr(L"DLSS 5와 함께면 3배 권장 · 4배는 가끔 장면이 빠져요", L"With DLSS 5, 3x is recommended: 4x drops a frame now and then") : tr(L"원본 1장을 몇 장으로 늘릴지 · DLSS 5와 함께면 3배 권장", L"Frames per source frame. With DLSS 5, 3x is recommended"))
+    int m = segment_row(c, L"\xE916", tr(L"배수", L"Multiplier"), !info->multi ? std::wstring(tr(L"이 모델은 2배만 돼요", L"This model supports 2x only")) : !video_mult_note(false).empty() ? video_mult_note(false) : tune.on && info->multi && tune.mult > 2 && video_mult_now() > 0 && video_mult_now() < tune.mult ? fmt(tr(L"못 따라가 %d배로 만들어요", L"Can't keep up: %dx is made"), video_mult_now()) : over ? fmt(tr(L"%d fps로 만들어요 · 모니터 %ld Hz를 넘는 만큼은 다 보이지 않아요", L"%d fps made: the monitor shows %ld Hz of it"), target, num.hz_mhz / 1000) : info->family == FAMILY_VFG && tune.nr && nr_there() > 0 ? std::wstring(tune.mult == 4 ? tr(L"DLSS 5와 함께면 3배 권장 · 4배는 가끔 장면이 빠져요", L"With DLSS 5, 3x is recommended: 4x drops a frame now and then") : tr(L"원본 1장을 몇 장으로 늘릴지 · DLSS 5와 함께면 3배 권장", L"Frames per source frame. With DLSS 5, 3x is recommended"))
                         : info->family == FAMILY_VFG ? std::wstring(tr(L"원본 1장을 몇 장으로 늘릴지 · 권장: 4배", L"Frames per source frame · recommended: 4x")) : std::wstring(tr(L"원본 1장을 몇 장으로 늘릴지", L"Frames per source frame")) /* 12-11 combination tests (5080, 4K 30 fps): VFG 4x keeps up alone; with DLSS 5 3x */,
                         {tr(L"2배", L"2x"), tr(L"3배", L"3x"), tr(L"4배", L"4x")}, info->multi ? (int)tune.mult - 2 : 0, info->multi ? 1 << 30 : 1);
     if (m >= 0) set(tune.mult, m + 2);
@@ -1927,7 +1958,7 @@ static void draw_card(int id, float x, float y, float w)
         break;
     case CARD_SCREEN:
         big(num.hz_mhz ? fmt(L"%ld", num.hz_mhz / 1000) : L"—", L"Hz");
-        facts(ix, y + 72, iw, {{tr(L"모니터", L"Monitor"), app_monitor_name()}, {tr(L"동기화", L"Sync"), !num.tearing && tune.sync ? tr(L"수직 동기화 (바로 표시 안 됨)", L"V-Sync (tearing unsupported)") : tune.sync == 0 ? tr(L"수직 동기화", L"V-Sync") : num.vrr == 2 ? (tune.sync == 3 ? tr(L"자동 · G-SYNC 작동 중", L"Auto · G-SYNC active") : tune.sync == 1 ? tr(L"가변 · G-SYNC 작동 중", L"VRR · G-SYNC active") : tr(L"끔 · G-SYNC 작동 중", L"Off · G-SYNC active")) : (tune.sync == 3 ? tr(L"자동 · G-SYNC 안 따라옴", L"Auto · G-SYNC not following") : tune.sync == 1 ? tr(L"가변 · G-SYNC 안 따라옴", L"VRR · G-SYNC not following") : tr(L"끔", L"Off"))}, {tr(L"출력 방식", L"Output"), app_compose_slow() ? fmt(tr(L"윈도우가 %.0fHz로 합성 (전체 화면 권장)", L"Composed at %.0f Hz (use full screen)"), app_compose_hz()) : num.composed == 1 ? tr(L"윈도우가 합성 (+지연)", L"Composed (+latency)") : num.composed == 0 ? tr(L"바로 표시", L"Direct") : L"—"}});
+        facts(ix, y + 72, iw, {{tr(L"모니터", L"Monitor"), app_monitor_name()}, {tr(L"동기화", L"Sync"), !num.tearing && tune.sync ? tr(L"수직 동기화 (바로 표시 안 됨)", L"V-Sync (tearing unsupported)") : tune.sync == 0 ? tr(L"수직 동기화", L"V-Sync") : num.vrr == 2 ? (tune.sync == 3 ? tr(L"자동 · G-SYNC 작동 중", L"Auto · G-SYNC active") : tune.sync == 1 ? tr(L"가변 · G-SYNC 작동 중", L"VRR · G-SYNC active") : tr(L"끔 · G-SYNC 작동 중", L"Off · G-SYNC active")) : (tune.sync == 3 ? tr(L"자동 · G-SYNC 안 따라옴", L"Auto · G-SYNC not following") : tune.sync == 1 ? tr(L"가변 · G-SYNC 안 따라옴", L"VRR · G-SYNC not following") : tr(L"끔", L"Off"))}, {tr(L"출력 방식", L"Output"), app_compose_slow() ? fmt(tr(L"합성 %.0fHz (+지연)", L"Composed at %.0f Hz"), app_compose_hz()) : num.composed == 1 ? tr(L"윈도우가 합성 (+지연)", L"Composed (+latency)") : num.composed == 0 ? tr(L"바로 표시", L"Direct") : L"—"}});
         break;
     case CARD_SPEC:
         facts(ix, y + 30, iw, {{L"GPU", si.gpu}, {tr(L"드라이버", L"Driver"), si.driver}, {L"CPU", si.cpu}, {L"RAM", si.ram}, {L"OS", si.os}});

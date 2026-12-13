@@ -109,10 +109,11 @@ static std::wstring whole_words(const std::wstring &s)
 void d_text(Font f, Ink c, float x, float y, float w, float h, Align a, const std::wstring &s0)
 {
     const std::wstring s = a == A_WRAP ? whole_words(s0) : s0;
-    if (s.empty() || w <= 0 || !d_visible(x, y, w, h)) return;
+    if (s.empty() || w <= 0) return;
     static wchar_t v[8];
-    static int test = GetEnvironmentVariableW(L"PKAPP_CLIP", v, 8) ? 1 : 0; // tests: says which texts do not fit (or fill more than so many percent)
+    static int test = GetEnvironmentVariableW(L"PKAPP_CLIP", v, 8) ? 1 : 0; // tests: says which texts do not fit (or fill more than so many percent), seen or scrolled away
     static double part = test && _wtoi(v) > 1 ? _wtoi(v) / 100.0 : 1;
+    if (!test && !d_visible(x, y, w, h)) return;
     if (test)
     {
         static std::set<std::wstring> said;
@@ -127,6 +128,7 @@ void d_text(Font f, Ink c, float x, float y, float w, float h, Align a, const st
             logf("clip: %s %.0f in %.0f: %s", a == A_WRAP ? "height" : "width", (double)(a == A_WRAP ? m.height : m.width), (double)(a == A_WRAP ? h : w), u);
         }
     }
+    if (!d_visible(x, y, w, h)) return;
     D2D1_RECT_F r = {x, y, x + w, y + h};
     rt->DrawText(s.c_str(), (UINT32)s.size(), formats[f][a], &r, use(c), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }

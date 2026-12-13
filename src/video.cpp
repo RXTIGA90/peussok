@@ -10,6 +10,7 @@
 #include "rec.h"
 #include "overlay.h"
 #include <algorithm>
+#include <map>
 #include <dwmapi.h>
 #include <atomic>
 #include <cmath>
@@ -419,25 +420,16 @@ std::wstring video_vfg_floor_home()
 {
     if (tune.vfg_q != 3 || !vfg_floor_at || vfg_low_h != H || GetTickCount64() - vfg_floor_at > 600000) return {};
     const bool low = !(vfg_mix() && !vfg_mix_low);
-    return low ? tr(L"그래픽카드가 VFG 높음·보통을 따라가지 못해 낮음으로 만들고 있어요", L"The card could not keep up with VFG High or Medium: Low is used")
-               : tr(L"그래픽카드가 VFG 높음을 따라가지 못해 보통으로 만들고 있어요", L"The card could not keep up with VFG High: Medium is used");
+    return low ? tr(L"VFG 자동: 그래픽카드에 맞춰 낮음으로 만들어요", L"VFG Auto: Low, to keep up")
+               : tr(L"VFG 자동: 그래픽카드에 맞춰 보통으로 만들어요", L"VFG Auto: Medium, to keep up");
 }
 std::wstring video_vfg_heavy_note()
 {
+    // 12-12 (user: "안내가 너무 길고 ... 중복하는설명도 있고"): the row says "자동 · 지금 보통" in green already: only why, in one short line
     if (tune.vfg_q != 3) return {};
-    if (vfg_floor_at && vfg_low_h == H)
-    {
-        wchar_t t[200];
-        const bool low = !(vfg_mix() && !vfg_mix_low);
-        swprintf(t, 200, low ? tr(L"\n그래픽카드가 높음·보통을 따라가지 못해서 낮음으로 만들고 있어요 (%llu초 전)", L"\nThe graphics card could not keep up with High or Medium: Low is used (%llu s ago)") : tr(L"\n그래픽카드가 높음을 따라가지 못해서 보통으로 만들고 있어요 (%llu초 전)", L"\nThe graphics card could not keep up with High: Medium is used (%llu s ago)"), (GetTickCount64() - vfg_floor_at) / 1000);
-        return t;
-    }
-    if (!vfg_heavy_n) return {};
-    const ULONGLONG ago = (GetTickCount64() - vfg_heavy_at) / 1000;
-    wchar_t t[200];
-    if (vfg_heavy_of > 0) swprintf(t, 200, tr(L"\n높음이 이 장면에서 무거워요: 원본 %ld장 중 %ld장이 늦게 왔어요 (%llu초 전, %ld번). 끊겨 보이면 보통을 골라 보세요", L"\nHigh is heavy here: %ld of %ld originals came late (%llu s ago, %ld times). If it stutters, choose Medium"), vfg_heavy_late, vfg_heavy_of, ago, vfg_heavy_n);
-    else swprintf(t, 200, tr(L"\n높음이 이 장면에서 무거워요 (%llu초 전, %ld번). 끊겨 보이면 보통을 골라 보세요", L"\nHigh is heavy here (%llu s ago, %ld times). If it stutters, choose Medium"), ago, vfg_heavy_n);
-    return t;
+    if (vfg_floor_at && vfg_low_h == H) return tr(L"\n그래픽카드가 높음을 못 따라가 낮췄어요", L"\nLowered: the card could not keep up with High");
+    if (!vfg_heavy_n || GetTickCount64() - vfg_heavy_at > 600000) return {};
+    return tr(L"\n높음이 무거운 장면이 있어요 · 끊기면 보통을 골라 보세요", L"\nHigh is heavy in places · if it stutters, choose Medium");
 }
 static int vfg_quality_now()
 {
@@ -446,7 +438,31 @@ static int vfg_quality_now()
     {
         static long long sig = -1;
         const long long now_sig = (long long)tune.mult | (long long)tune.nr << 4 | (long long)tune.nr_size << 5 | (long long)tune.model << 8;
-        if (sig >= 0 && now_sig != sig) { vfg_try_high("settings changed"); vfg_heavy_n = 0; }
+        // 12-12 (user, 3070 level: "DLSS5 키고 끄는 사이에 이상하게 랙걸리는"): each DLSS 5 switch tried high again and fell back 3 s
+        // later: two engine restarts (~0.5 s of originals only each) at every switch. Now the step reached is kept for each set of
+        // settings for 10 minutes, and a heavier setting (DLSS 5 on, more pictures, a bigger DLSS 5 size) keeps the lower step.
+        // PKAPP_VFG_RETRY_ALL=1: high is tried again at every change (as before).
+        static const bool retry_all = GetEnvironmentVariableW(L"PKAPP_VFG_RETRY_ALL", nullptr, 0) != 0;
+        struct Step { int low_h; bool mix_low; ULONGLONG at; };
+        static std::map<long long, Step> step_of;
+        if (sig >= 0 && now_sig != sig)
+        {
+            step_of[sig] = {vfg_low_h, vfg_mix_low, GetTickCount64()};
+            const bool lowered = vfg_low_h >= 0 || vfg_mix_low;
+            auto it = step_of.find(now_sig);
+            auto part = [](long long v, int at, int bits) { return (v >> at) & ((1 << bits) - 1); };
+            const bool heavier = part(now_sig, 8, 8) == part(sig, 8, 8) && part(now_sig, 0, 4) >= part(sig, 0, 4) && part(now_sig, 4, 1) >= part(sig, 4, 1) && part(now_sig, 5, 3) >= part(sig, 5, 3);
+            if (retry_all) vfg_try_high("settings changed");
+            else if (it != step_of.end() && GetTickCount64() - it->second.at < 600000)
+            {
+                if (it->second.low_h != vfg_low_h || it->second.mix_low != vfg_mix_low) logf("engine: VFG quality automatic: as before with these settings (%s)", it->second.low_h >= 0 || it->second.mix_low ? "lowered" : "high");
+                vfg_low_h = it->second.low_h;
+                vfg_mix_low = it->second.mix_low;
+            }
+            else if (lowered && heavier) logf("engine: VFG quality automatic: kept lowered (the new settings are heavier)");
+            else vfg_try_high("settings changed");
+            vfg_heavy_n = 0;
+        }
         sig = now_sig;
     }
     if (vfg_low_h == H) return vfg_mix() && !vfg_mix_low ? 1 : 0;
@@ -492,7 +508,8 @@ std::wstring video_nr_note()
     const ULONGLONG ago = (GetTickCount64() - nr_short_at) / 1000;
     if (ago > 120) return {};
     wchar_t t[160];
-    swprintf(t, 160, tr(L"DLSS 5가 따라가지 못해요 (%llu초 전) · 처리 해상도를 낮춰 보세요", L"DLSS 5 cannot keep up (%llu s ago): try a smaller processing size"), ago);
+    (void)ago; // 12-12 (user: "안내가 너무 길고"): one short line, no time
+    swprintf(t, 160, L"%ls", tr(L"DLSS 5가 못 따라가요 · 처리 해상도를 낮춰 보세요", L"DLSS 5 can't keep up · try a smaller size"));
     return t;
 }
 static volatile int slow_cap = 4; // the most pictures per original (see below)
@@ -506,13 +523,13 @@ std::wstring video_mult_note(bool home)
     if (slow_cap < tune.mult && mult_now > 0 && mult_now < tune.mult) // 12-12: fewer made instead of originals only: said while it lasts
     {
         wchar_t t[160];
-        swprintf(t, 160, tr(L"그래픽카드가 %ld배를 따라가지 못해 %d배로 만들고 있어요 · 배수를 낮춰 보세요", L"The graphics card cannot keep up with %ldx: %dx is made · try a lower multiplier"), mult_short_m, (int)mult_now);
+        swprintf(t, 160, tr(L"%ld배를 못 따라가 %d배로 만들어요", L"%ldx can't keep up: %dx is made"), mult_short_m, (int)mult_now);
         return t;
     }
     const ULONGLONG ago = (GetTickCount64() - mult_short_at) / 1000;
     if (ago > (home ? 120u : 600u)) return {};
     wchar_t t[160];
-    swprintf(t, 160, tr(L"그래픽카드가 %ld배를 따라가지 못해요 (%llu초 전) · 배수를 낮춰 보세요", L"The graphics card cannot keep up with %ldx (%llu s ago): try a lower multiplier"), mult_short_m, ago);
+    swprintf(t, 160, tr(L"%ld배를 못 따라가요 · 배수를 낮춰 보세요", L"%ldx can't keep up · try a lower multiplier"), mult_short_m);
     return t;
 }
 // 12-03 (3070, 144 Hz): src_ms starts at the signal's 60 fps and comes down slowly (and a 45 fps game on a 60 Hz signal swings
@@ -1480,7 +1497,8 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
     // 1.0.4: with the early start the guess of the next picture needs the full motion search (predict()); it is fed here once, for both
     static int small_test = GetEnvironmentVariableW(L"PKAPP_NR_SMALL", nullptr, 0) ? 1 : 0; // tests: the small motion search for DLSS 5
     const bool predicting = !small_test && tune.early && tune.on && pred && !repair_on() && engine_family() != FAMILY_EXTRA;
-    bool alone = !repair_on() && engine_family() != FAMILY_EXTRA && !predicting; // nobody else needs the motion: a smaller search is enough (2.1 -> 0.6 ms at 4K)
+    static const bool full_test = GetEnvironmentVariableW(L"PKAPP_NR_FULL", nullptr, 0) != 0; // tests: the full motion search for DLSS 5 alone
+    bool alone = !full_test && !repair_on() && engine_family() != FAMILY_EXTRA && !predicting; // nobody else needs the motion: a smaller search is enough (2.1 -> 0.6 ms at 4K)
     if (extra_init(dev) && extra_size(dev, ctx, W, H, alone ? 180 : extra_lines))
     {
         if (reset) extra_forget();
@@ -4014,6 +4032,20 @@ static DWORD WINAPI present_main(void *)
     uint64_t drawn = 0; // order of the picture that is already in the back buffer
     LONGLONG last_present = 0, made_at = 0, again[8] = {}; // again: when the same picture is presented once more, see below
     int again_n = 0;
+    int hold_n = 0;       // the last picture shown again while the next one is late (12-13, see below)
+    auto out_note = [&]() { // tests (PKAPP_STATS): the gaps between all presents, also the pictures shown again: what G-SYNC follows
+        static const bool on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
+        if (!on) return;
+        static LONGLONG last, said;
+        static double most; static int over, n;
+        const LONGLONG t = qpc();
+        if (last) { const double g = ms_of(t - last); most = std::max(most, g); over += g > 16.0; ++n; }
+        last = t;
+        if (!said) said = t;
+        if (ms_of(t - said) > 2000) { logf("out: %d presents, longest %.2f ms, over 16 ms %d", n, most, over); most = 0; over = n = 0; said = t; }
+    };
+    long held = 0;        // in all, for the log
+    ULONGLONG held_said = 0;
     // 1.0.4: on game time, while a late game frame is awaited (a missed frame: the pictures that could not be on time are left out),
     // the last picture is shown again every step. With G-SYNC the panel then keeps refreshing every 8.3 ms instead of holding one
     // refresh for 33 ms (a change of brightness), and the picture looks the same.
@@ -4029,7 +4061,38 @@ static DWORD WINAPI present_main(void *)
         wait_until(again[0]);
         memmove(again, again + 1, sizeof(LONGLONG) * 7);
         --again_n;
-        if (last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made); present(); }
+        if (last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made); present(); out_note(); }
+        return true;
+    };
+    // 12-13 (user: "the G-SYNC flicker in full screen came back, more often"; 57 min on a 5080, 4x of 30 fps): 1,139 times the
+    // screen kept one picture 25-40 ms instead of 8.3, nearly all at a scene cut or a fast jump (no pictures are made for that
+    // pair). With G-SYNC the panel then holds one refresh that long, and its brightness follows: a short flicker every few
+    // seconds. While the next picture is late (none waiting, or the next one due much later), the last one is shown again at the
+    // usual step, so the refresh stays even. PKAPP_HOLD_OFF=1 (tests): as before. true: shown or waited, look at the queue again.
+    auto hold = [&](LONGLONG due) -> bool {
+        static const bool hold_off = GetEnvironmentVariableW(L"PKAPP_HOLD_OFF", nullptr, 0) != 0;
+        static const bool hold_test = GetEnvironmentVariableW(L"PKAPP_HOLD_TEST", nullptr, 0) != 0; // tests: also without G-SYNC (recordings)
+        const double step = tune.on && num.engine_state == 2 ? src_ms / std::max(1, (int)mult_now) : 0;
+        if (hold_off || hold_n >= 4 || !(hold_test || (num.vrr == 2 && num.composed != 1 && !video_tune && free_run())) || step <= refresh_ms() + 0.1 || step >= 20 ||
+            last_tex < 0 || !srv[last_tex] || !last_present || !num.sources || ms_of(qpc() - num.last_arrival) >= 100)
+            return false;
+        const LONGLONG at = last_present + ticks_of(hold_n ? step : step + std::max(2.0, step * 0.5)); // the first only when clearly late
+        if (due && due < at + ticks_of(std::max(refresh_ms() + 0.1, step * 0.5))) return false; // the next picture comes soon enough
+        const LONGLONG now = qpc();
+        if (now >= at)
+        {
+            drawn = 0;
+            draw(last_tex, last_made);
+            present();
+            out_note();
+            last_present = qpc();
+            ++hold_n;
+            ++held;
+            return true;
+        }
+        const double left = ms_of(at - now);
+        if (left < 1.5) wait_until(at);
+        else WaitForSingleObject(item_wake, (DWORD)std::max(1.0, left - 1.0));
         return true;
     };
     LONG look[4] = {}; // what changes the look of a picture that stands still
@@ -4122,6 +4185,7 @@ static DWORD WINAPI present_main(void *)
                 if (!present()) InterlockedExchange(&redraw, 1);
             }
             if (repeat(0)) continue;
+            if (hold(0)) continue;
             if (keep_at && keep_step() > 4)
             {
                 LONGLONG now = qpc();
@@ -4140,6 +4204,7 @@ static DWORD WINAPI present_main(void *)
         if (it.due > qpc())
         {
             if (repeat(it.due)) continue;
+            if (hold(it.due)) continue;
             if (it.order != drawn && srv[it.tex] && ms_of(it.due - qpc()) > 0.4) // drawn now, so that only the flip is left
             {
                 draw(it.tex, it.made);
@@ -4170,6 +4235,7 @@ static DWORD WINAPI present_main(void *)
         last_present = qpc();
         if (present())
         {
+            out_note();
             note_presented(it, qpc());
             // 1.0.4 tests: when the original really reached the screen (its refresh), not only when it was handed over
             static struct { UINT id; LONGLONG arrival; } seen[32];
@@ -4227,6 +4293,8 @@ static DWORD WINAPI present_main(void *)
         else InterlockedExchange(&redraw, 1); // if nothing follows, it is shown after all
         if (!it.made) SetEvent(shown_event);
         bool follows = last_made && it.made; // 3x, 4x
+        hold_n = 0;
+        if (held && GetTickCount64() - held_said > 10000) { held_said = GetTickCount64(); logf("present: the last picture shown again %ld times (the next one was late, G-SYNC kept even)", held); }
         last_tex = it.tex;
         last_made = it.made;
         // Variable refresh: below some rate the driver shows every picture twice by itself, and the original then has to wait behind the

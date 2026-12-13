@@ -172,10 +172,28 @@ static const char src[] =
     "float4 acc(V v):SV_Target{float2 k=1/size.zw;float3 o=t1.SampleLevel(s,v.uv,0).rgb,d=net(v.uv)-o,lo=d,hi=d;[unroll]for(int i=0;i<8;i++){float2 u=v.uv+float2(i<3?i-1:i<5?(i==3?-1:1):i-6,i<3?-1:i<5?0:1)*k;float3 n=net(u)-t1.SampleLevel(s,u,0).rgb;lo=min(lo,n);hi=max(hi,n);}"
     " float y=dot(o,float3(0.299,0.587,0.114));float2 p=v.uv+flow.SampleLevel(s,v.uv,0)*k;float4 h=t0.SampleLevel(s,p,0);float ok=pad.x*(1-smoothstep(0.02,0.07,abs(h.a-y)))*(all(p>0)&&all(p<1)?1:0);"
     " return float4(lerp(d,clamp(h.rgb,lo-0.006,hi+0.006),ok),y);}"
-    // the change of the picture before, where it is now; where the picture is another one there, less of it
-    "float4 move(V v):SV_Target{float2 p=v.uv+flow.SampleLevel(s,v.uv,0)/size.zw;float4 h=t0.SampleLevel(s,p,0);float y=dot(t1.SampleLevel(s,v.uv,0).rgb,float3(0.299,0.587,0.114));return float4(h.rgb*(1-smoothstep(0.06,0.2,abs(h.a-y))),y);}"
-    // between two pictures: the change of both, each followed along the motion to where it is then
-    "float4 btw(V v):SV_Target{float2 m=flow.SampleLevel(s,v.uv,0)/size.zw;float f=look.w;return float4(lerp(t0.SampleLevel(s,v.uv+f*m,0).rgb,t2.SampleLevel(s,v.uv-(1-f)*m,0).rgb,f),0);}"
+    // the change of the picture before, where it is now; where the picture is another one there, less of it.
+    // 12-12 (user, the camera turning around the player with DLSS 5 "fast"): at the player's edge the motion is the background's on
+    // one side and the player's on the other, and dark hair over a dark road passed the brightness test: the change made for the
+    // player was left on the road (a dark smear beside the player). Now also: not where the motion changes within a few pixels
+    // (an edge between things moving differently), and only within the brightness of what is around it now.
+    // pad.x 0 (the default; PKAPP_NR_MOVE_EDGE=1 turns the test on): as before.
+    "float4 move(V v):SV_Target{float2 k=1/size.zw,f0=flow.SampleLevel(s,v.uv,0);float4 h=t0.SampleLevel(s,v.uv+f0*k,0);const float3 W3=float3(0.299,0.587,0.114);float y=dot(t1.SampleLevel(s,v.uv,0).rgb,W3);"
+    " if(pad.x<=0)return float4(h.rgb*(1-smoothstep(0.06,0.2,abs(h.a-y))),y);"
+    " float lo=y,hi=y,e=0;[unroll]for(int i=0;i<4;i++){float2 o=float2(i<2?(i?1:-1):0,i<2?0:(i>2?1:-1));float n=dot(t1.SampleLevel(s,v.uv+o*k,0).rgb,W3);lo=min(lo,n);hi=max(hi,n);e=max(e,length(flow.SampleLevel(s,v.uv+o*3*k,0)-f0));}"
+    " float ok=(1-smoothstep(0.03,0.1,abs(h.a-y)))*(1-smoothstep(0.015,0.05,max(lo-h.a,h.a-hi)))*(1-smoothstep(1.5,4,e));"
+    " return float4(h.rgb*ok,y);}"
+    // between two pictures: the change of both, each followed along the motion to where it is then.
+    // 12-12 (user, 3070 level, 4K 30 fps VFG 2x + DLSS 5, the camera turning around the player: "케릭터 주변에 잔상이 남은 문제"):
+    // where the player had just been, the motion carried the change made for the player (hair against the light: darker) onto the
+    // wall now seen there: a dark shape of the head on every made picture, none on the originals. Each change counts only where its
+    // own picture looked like the made one there (its brightness, kept in .a); where neither did, the made picture keeps its own.
+    // pad.x 0 (PKAPP_NR_BTW_OLD=1): as before.
+    "float4 btw(V v):SV_Target{float2 m=flow.SampleLevel(s,v.uv,0)/size.zw;float f=look.w;float4 A=t0.SampleLevel(s,v.uv+f*m,0),B=t2.SampleLevel(s,v.uv-(1-f)*m,0);"
+    " if(pad.x<=0)return float4(lerp(A.rgb,B.rgb,f),0);"
+    " float2 k=0.25/size.zw;float3 c=0;[unroll]for(int i=0;i<4;i++)c+=t1.SampleLevel(s,v.uv+float2(i&1?k.x:-k.x,i&2?k.y:-k.y),0).rgb;float y=dot(c*0.25,float3(0.299,0.587,0.114));"
+    " float ma=1-smoothstep(0.04,0.12,abs(A.a-y)),mb=1-smoothstep(0.04,0.12,abs(B.a-y)),wa=(1-f)*ma+1e-4,wb=f*mb+1e-4;"
+    " return float4((A.rgb*wa+B.rgb*wb)/(wa+wb)*max(ma,mb),0);}"
     "float4 low(V v):SV_Target{float2 k=1/size.zw;float3 c=0;float m=0;[unroll]for(int y=0;y<4;y++)[unroll]for(int x=0;x<4;x++){float2 u=v.uv+(float2(x,y)-1.5)*2*k;c+=t2.SampleLevel(s,u,0).rgb;if(smooth>0&&((x|y)&1)==0)m+=skin(u);}return float4(c/16,m/4);}"
     "float2 motion(V v):SV_Target{return flow.SampleLevel(s,v.uv,0)*float2(sx,sy);}"
     // Where the HUD is, remembered: what stands still while most of the picture moves. While everything stands still nothing is learned.
@@ -696,10 +714,11 @@ bool nr_between(ID3D11DeviceContext *c, ID3D11ShaderResourceView *made, ID3D11Re
     if (ready && !ok) InterlockedIncrement(&st_btw_acc);
     if (ok)
     {
-        struct { float w, h, pw, ph, power, hud, sx, sy, detail, tone, keep, f, smooth, pad[3]; } k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, 0, 0, look.detail, look.tone, look.keep, f, look.smooth, {}};
+        static const bool old_btw = GetEnvironmentVariableW(L"PKAPP_NR_BTW_OLD", nullptr, 0) > 0; // tests: the made pictures' DLSS 5 without the check (before 12-12)
+        struct { float w, h, pw, ph, power, hud, sx, sy, detail, tone, keep, f, smooth, pad[3]; } k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, 0, 0, look.detail, look.tone, look.keep, f, look.smooth, {old_btw ? 0.f : 1.f, 0, 0}};
         c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
         prof_begin(c, 1);
-        draw_pass(c, ps_btw, acc_r[KEYS], nw, nh, {acc_s[a], nullptr, acc_s[b], nullptr, mvk_s[b]});
+        draw_pass(c, ps_btw, acc_r[KEYS], nw, nh, {acc_s[a], made, acc_s[b], nullptr, mvk_s[b]});
         draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, made, acc_s[KEYS]});
         draw_pass(c, ps_mix, target, W, H, {made, made, acc_s[KEYS], nullptr, nullptr, hold_s[hold_turn], low_s});
         prof_end(c, "made");
@@ -823,7 +842,8 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
     ok = ok && ready;
     if (ok)
     {
-        Cb k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, mw > 0 ? (float)nw / (float)mw : 0.f, mh > 0 ? (float)nh / (float)mh : 0.f, look.detail, look.tone, look.keep, 1, look.smooth, {}};
+        static const bool old_move = GetEnvironmentVariableW(L"PKAPP_NR_MOVE_EDGE", nullptr, 0) == 0; // tests: PKAPP_NR_MOVE_EDGE=1, "fast" DLSS 5 with the edge test (12-12, not shown to help yet: off); pad.x is read only by move here
+        Cb k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, mw > 0 ? (float)nw / (float)mw : 0.f, mh > 0 ? (float)nh / (float)mh : 0.f, look.detail, look.tone, look.keep, 1, look.smooth, {old_move ? 0.f : 1.f, 0, 0}};
         c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
         draw_pass(c, ps_down, in.r, nw, nh, {full});
         if (motion) draw_pass(c, ps_motion, mv.r, nw, nh, {nullptr, nullptr, nullptr, nullptr, motion});
