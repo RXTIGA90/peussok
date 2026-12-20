@@ -363,7 +363,7 @@ void app_refresh_devices()
     for (auto &d : app.devices)
     {
         if (screen_path(d.path)) continue; // a monitor or a window only when chosen
-        int s = has(d.name, L"Virtual") || has(d.name, L"OBS") || has(d.name, L"VTube") ? 0 : has(d.name, L"AVerMedia") || has(d.name, L"Elgato") || has(d.name, L"Capture") || has(d.name, L"Game") || has(d.name, L"Cam Link") ? 3 : has(d.name, L"cam") || has(d.name, L"CAM") || has(d.name, L"Cam") ? 1 : 2;
+        int s = d.name.empty() || has(d.name, L"가상") ? 0 : has(d.name, L"카메라") || has(d.name, L"캠") ? 1 : has(d.name, L"Virtual") || has(d.name, L"OBS") || has(d.name, L"VTube") ? 0 : has(d.name, L"AVerMedia") || has(d.name, L"Elgato") || has(d.name, L"Capture") || has(d.name, L"Game") || has(d.name, L"Cam Link") ? 3 : has(d.name, L"cam") || has(d.name, L"CAM") || has(d.name, L"Cam") ? 1 : 2;
         if (s > score) { score = s; best = &d; }
     }
     if (best && score >= (app.device.empty() ? 2 : 3)) app.device = best->path; // a card that is unplugged stays the chosen one; a webcam is never taken unasked
@@ -386,7 +386,7 @@ void app_open()
         if (!app.problem.empty()) logf("app: %ls", app.problem.c_str());
         return;
     }
-    if (app.device.empty()) { app.problem = tr(L"캡처보드를 찾지 못했어요", L"No capture card found"); return; }
+    if (app.device.empty()) { app.problem = tr(L"캡처보드가 없어요 · PC 게임은 홈에서 골라 쓸 수 있어요", L"No capture card · a PC game can be chosen on the home page"); return; }
     VideoFormat want = app.want;
     app.problem = capture.open(app.device, want, app.sound, &sink, app.sound_in);
     app.sound_name = capture.sound_name;
@@ -565,6 +565,30 @@ static void count_rates()
         source_fps = 1000.0 * (double)(num.sources - sources) / ms_of(now - t);
         made_fps = 1000.0 * (double)(num.made_count - made) / ms_of(now - t);
         repeats = num.captured > captured ? 100.0 * (1.0 - (double)(num.sources - sources) / (double)(num.captured - captured)) : 0;
+        // 12-18 (user: "4배에서 왜 자꾸 100~90으로 떨어지는지"): a replay at a steady 30 holds 116-120, so the cause is only seen
+        // in a real game. Every build writes one line when the shown rate falls under 85% of the wanted one (the game's rate times
+        // the multiplier), with what was lost in those 2 seconds; and one when the game itself slows, so the two can be told apart.
+        static LONG64 l_made, l_skip, l_drop, l_late, l_cuts; static ULONGLONG l_said, g_said;
+        const int mult = model_by_id(tune.model)->multi ? std::max(1, std::min((int)tune.mult, video_mult_now())) : 2;
+        static ULONGLONG ready_at; // the first seconds after the engine is ready warm up (48-78 of 118 in a replay): not written
+        if (num.engine_state != 2 || !tune.on) ready_at = 0; else if (!ready_at) ready_at = GetTickCount64();
+        if (tune.on && app.signal && num.engine_state == 2 && ready_at && GetTickCount64() - ready_at > 8000 && mult >= 2 && source_fps > 5)
+        {
+            const double want = source_fps * mult;
+            if (shown_fps < 0.85 * want && GetTickCount64() - l_said > 5000)
+            {
+                l_said = GetTickCount64();
+                logf("low: shown %.1f of %.0f (game %.1f x%d) | in 2 s made %lld skipped %lld dropped %lld late %lld cuts %lld | gen %.1f ms short %d gpu %.0f%% vrr %ld composed %ld",
+                     shown_fps, want, source_fps, mult, (long long)(num.made_count - l_made), (long long)(num.skipped - l_skip), (long long)(num.dropped - l_drop),
+                     (long long)(num.late - l_late), (long long)(num.cuts - l_cuts), num.generate.get(), (int)((LONG)(GetTickCount64() / 100) - num.gen_short < 20), (double)sys_live().gpu, (long)num.vrr, (long)num.composed);
+            }
+            if (source_fps < 27 && source_fps > 10 && repeats > 0 && GetTickCount64() - g_said > 10000)
+            {
+                g_said = GetTickCount64();
+                logf("low: the game itself %.1f fps (shown %.1f, pictures repeated %.0f%%)", source_fps, shown_fps, repeats);
+            }
+        }
+        l_made = num.made_count; l_skip = num.skipped; l_drop = num.dropped; l_late = num.late; l_cuts = num.cuts;
     }
     else if (t) return;
     t = now;

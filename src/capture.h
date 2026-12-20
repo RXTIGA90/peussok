@@ -37,6 +37,7 @@ struct CaptureSink
 };
 
 std::vector<Device> capture_devices();
+bool camera_name(const std::wstring &name); // 12-16: a webcam or a virtual camera, not a capture card
 std::vector<Device> sound_devices(); // sound inputs (microphones, line in, the sound of USB cards)
 
 class Capture

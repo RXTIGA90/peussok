@@ -4,7 +4,8 @@
 #include "capture.h"
 
 bool screen_path(const std::wstring &path);   // "screen:..." or "window:..."
-std::vector<Device> screen_devices();         // the monitors (a window still works when its path is given)
+std::vector<Device> screen_devices();
+long long screen_window_size(const std::wstring &path); // of a "window:" path: its picture's pixels, more when it fills a monitor         // the monitors (a window still works when its path is given)
 std::wstring screen_exe(HWND w);               // lower case file name of the program of a window
 void screen_exclude_own(bool on);             // our windows are not in any capture (or are again)
 

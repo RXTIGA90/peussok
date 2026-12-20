@@ -13,6 +13,7 @@
 #include <d3d11.h>
 
 // Everything a user can change while the picture runs.
+int video_nr_every(); // 12-17: DLSS 5 looks at every n. original (1: all)
 struct Tuning
 {
     volatile LONG on = 0;          // generation on
@@ -72,6 +73,7 @@ bool video_start(HWND window);
 void video_stop();
 void video_on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival, bool exact = false); // capture thread; exact: a monitor (digital, every pixel counts)
 void video_on_texture(ID3D11Texture2D *src, const D3D11_BOX &box, const VideoFormat &f, LONGLONG arrival); // the same, the picture already on the card
+void video_link_hud(ID3D11Texture2D *ui, const D3D11_BOX &box, LONGLONG arrival, bool srgb); // 12-15 game link: the HUD of the picture that comes next, apart (null: it is in the picture)
 void video_alive(LONGLONG arrival); // nothing new came, but the input is there
 ID3D11Device *video_device();      // the frame device (protected for use from several threads)
 void video_buffer(uint8_t *data, size_t size, const VideoFormat &f); // capture thread: the driver fills this buffer again

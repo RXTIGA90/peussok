@@ -13,13 +13,14 @@ float monitor_sdr_white(HMONITOR m); // its SDR white in scRGB units (1 = 80 nit
 struct HdrToSdr
 {
     // The part `box` of an R16G16B16A16_FLOAT (scRGB) texture as a BGRA8 texture of the box's size, SDR white = `white`.
+    // white < 0 (12-15): the texture is SDR already in another format (R10G10B10A2 of the game link): only made BGRA8.
     // On the context's own thread (the caller holds whatever lock guards it).
     ID3D11Texture2D *convert(ID3D11DeviceContext *c, ID3D11Texture2D *src, const D3D11_BOX &box, float white);
     void release();
     ~HdrToSdr() { release(); }
 
 private:
-    bool make(ID3D11Device *d, int w, int h);
+    bool make(ID3D11Device *d, int w, int h, DXGI_FORMAT f);
     ID3D11Device *dev = nullptr;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
@@ -28,4 +29,5 @@ private:
     ID3D11ShaderResourceView *srv = nullptr;
     ID3D11RenderTargetView *rtv = nullptr;
     int w = 0, h = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
 };

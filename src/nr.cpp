@@ -116,6 +116,16 @@ static SRWLOCK lock = SRWLOCK_INIT;
 struct Shared { ID3D11Texture2D *t; ID3D11ShaderResourceView *s; ID3D11RenderTargetView *r; ID3D12Resource *d; };
 enum { LAYERS = 5 };
 static Shared in, mv, outs[LAYERS];
+// 12-16 (user, 3070: "원본은 60인데 더 낮아진다"): DLSS 5 that cannot look at every original (look.every > 1) no longer holds the originals
+// up: it looks at every second to sixth one, and each original gets the newest change that is ready, moved along
+// the motion of all the pictures since (cum). own: this original's small picture and motion (in and mv belong to the network meanwhile).
+struct Own { ID3D11Texture2D *t; ID3D11ShaderResourceView *s; ID3D11RenderTargetView *r; };
+static Own own_in, own_mv, cum[3], prev_in, guard_o; // 12-17: the small picture before, the change with the lag taken out
+static bool prev_ok;
+static int cum_c, cum_l, cum_x; // motion to the picture of the change in use, to the one the network has now, spare
+static bool share_on, cum_new;  // cum_new: the network was given the picture before this one
+static int since;
+static volatile LONG st_share, st_age;
 enum { KEYS = 5 };
 static ID3D11Texture2D *acc_t[KEYS + 1]; // what the network changed, steadied over time
 static ID3D11ShaderResourceView *acc_s[KEYS + 1];
@@ -153,13 +163,13 @@ static ID3D11Texture2D *hold_t[2];
 static ID3D11ShaderResourceView *hold_s[2];
 static ID3D11RenderTargetView *hold_r[2];
 static int hold_turn;
-static ID3D11PixelShader *ps_down, *ps_motion, *ps_mix, *ps_hold, *ps_low, *ps_acc, *ps_btw, *ps_move;
+static ID3D11PixelShader *ps_guard, *ps_cum, *ps_down, *ps_motion, *ps_mix, *ps_hold, *ps_low, *ps_acc, *ps_btw, *ps_move;
 static ID3D11SamplerState *smp;
 static ID3D11Buffer *cb;
 static ID3D11Device *made_on;
 
 static const char src[] =
-    "cbuffer C:register(b0){float4 size;float power;float hud;float sx;float sy;float4 look;float smooth;float3 pad;};Texture2D t0:register(t0);Texture2D t1:register(t1);Texture2D t2:register(t2);Texture2D<uint> map:register(t3);Texture2D<float2> flow:register(t4);Texture2D t5:register(t5);Texture2D t6:register(t6);Texture2D t7:register(t7);SamplerState s:register(s0);"
+    "cbuffer C:register(b0){float4 size;float power;float hud;float sx;float sy;float4 look;float smooth;float3 pad;};Texture2D t0:register(t0);Texture2D t1:register(t1);Texture2D t2:register(t2);Texture2D<uint> map:register(t3);Texture2D<float2> flow:register(t4);Texture2D t5:register(t5);Texture2D t6:register(t6);Texture2D t7:register(t7);Texture2D t8:register(t8);SamplerState s:register(s0);"
     "struct V{float4 p:SV_Position;float2 uv:TEXCOORD0;};V vs(uint i:SV_VertexID){V o;o.uv=float2((i<<1)&2,i&2);o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1);return o;}"
     // the smaller picture: every pixel of the full one counts (four bilinear taps reach 4x4)
     "float4 down(V v):SV_Target{float2 k=0.25/size.zw;float3 c=0;[unroll]for(int i=0;i<4;i++)c+=t0.SampleLevel(s,v.uv+float2(i&1?k.x:-k.x,i&2?k.y:-k.y),0).rgb;return float4(c*0.25,1);}"
@@ -194,7 +204,24 @@ static const char src[] =
     " float2 k=0.25/size.zw;float3 c=0;[unroll]for(int i=0;i<4;i++)c+=t1.SampleLevel(s,v.uv+float2(i&1?k.x:-k.x,i&2?k.y:-k.y),0).rgb;float y=dot(c*0.25,float3(0.299,0.587,0.114));"
     " float ma=1-smoothstep(0.04,0.12,abs(A.a-y)),mb=1-smoothstep(0.04,0.12,abs(B.a-y)),wa=(1-f)*ma+1e-4,wb=f*mb+1e-4;"
     " return float4((A.rgb*wa+B.rgb*wb)/(wa+wb)*max(ma,mb),0);}"
+    // 12-17 (user, running: "DLSS 5 잔상, 손이 없어진다"): the network keeps some of the picture before where things move fast (its
+    // motion is ours, coarse): its picture there looks more like the original before than like this one - a hand gone, an old
+    // shadow, a foot twice. There the change is left out (t0 the change, t1 this original small, t8 the one before).
+    "float lagged(float2 u){float3 a=t1.SampleLevel(s,u,0).rgb,p=t8.SampleLevel(s,u,0).rgb,n=a+t0.SampleLevel(s,u,0).rgb;float da=length(n-a),dp=length(n-p),m=length(a-p);"
+    " return smoothstep(GA0,GA1,da)*smoothstep(GM0,GM1,m)*saturate((da-dp)/(da+1e-3)*GS);}"
+    // where it lagged, the change of what is around that did not (the tone DLSS 5 gives the area stays; no grey patch on a bright leg)
+    "float4 guard(V v):SV_Target{float4 c=t0.SampleLevel(s,v.uv,0);"
+    " if(GW>3){float3 a=t1.SampleLevel(s,v.uv,0).rgb,d=t8.SampleLevel(s,v.uv,0).rgb-a;float r=0;float2 k=GR/size.zw;" // 4: how much, evened out over the pixels around (less shimmer)
+    "  [unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++){float2 u=v.uv+float2(i,j)*k;float3 aa=t1.SampleLevel(s,u,0).rgb,dd=t8.SampleLevel(s,u,0).rgb-aa,cc=t0.SampleLevel(s,u,0).rgb;float m2=dot(dd,dd),m=sqrt(m2);"
+    "  r+=(m>GM0?saturate(dot(cc,dd)/m2):0)*smoothstep(GM0,GM1,m)*(i==0&&j==0?2:1);}"
+    "  return float4(c.rgb-r/10*d,c.a);}"
+    " if(GW>1){float3 a=t1.SampleLevel(s,v.uv,0).rgb,d=t8.SampleLevel(s,v.uv+(GW>2?flow.SampleLevel(s,v.uv,0)/size.zw:0),0).rgb-a;float m2=dot(d,d),m=sqrt(m2);" // the part of the change that points to the picture before
+    "  float t=m>GM0?saturate(dot(c.rgb,d)/m2):0;return float4(c.rgb-t*smoothstep(GM0,GM1,m)*d,c.a);}"
+    " float2 k=1/size.zw;float g=0;[unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++)g=max(g,lagged(v.uv+float2(i,j)*k*1.5));"
+    " if(g<0.01)return c;float3 r=0;float w=0;[unroll]for(int y=-3;y<=3;y++)[unroll]for(int x=-3;x<=3;x++){float2 u=v.uv+float2(x,y)*k*GR;float q=(GW>0?1-lagged(u):1)*exp(-(x*x+y*y)/8.0);r+=t0.SampleLevel(s,u,0).rgb*q;w+=q;}"
+    " return float4(lerp(c.rgb,w>0.05?r/w:0,g),c.a);}"
     "float4 low(V v):SV_Target{float2 k=1/size.zw;float3 c=0;float m=0;[unroll]for(int y=0;y<4;y++)[unroll]for(int x=0;x<4;x++){float2 u=v.uv+(float2(x,y)-1.5)*2*k;c+=t2.SampleLevel(s,u,0).rgb;if(smooth>0&&((x|y)&1)==0)m+=skin(u);}return float4(c/16,m/4);}"
+    "float2 cum(V v):SV_Target{float2 f=flow.SampleLevel(s,v.uv,0);return f+t0.SampleLevel(s,v.uv+f/size.zw,0).rg;}"
     "float2 motion(V v):SV_Target{return flow.SampleLevel(s,v.uv,0)*float2(sx,sy);}"
     // Where the HUD is, remembered: what stands still while most of the picture moves. While everything stands still nothing is learned.
     "struct VH{float4 p:SV_Position;float2 uv:TEXCOORD0;nointerpolation float cover:TEXCOORD1;};VH vs_hold(uint i:SV_VertexID){VH o;o.uv=float2((i<<1)&2,i&2);o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1);uint w,h;map.GetDimensions(w,h);float n=0;"
@@ -219,7 +246,11 @@ static bool shaders(ID3D11Device *d)
     made_on = d;
     auto make = [&](const char *entry, const char *target) {
         ID3DBlob *b = nullptr, *e = nullptr;
-        if (FAILED(D3DCompile(src, sizeof src - 1, nullptr, nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &e))) logf("nr: %s", e ? (const char *)e->GetBufferPointer() : "shader");
+        static char gk[7][16] = {"0.03", "0.09", "0.08", "0.2", "3", "6", "2"}; // 12-17 night: way 2 (the part toward the picture before), only big differences (no added shimmer) // 12-17 tests: PKAPP_NR_LAGK="change-from change-to move-from move-to steep"
+        static const bool got = [] { char e[96]; if (GetEnvironmentVariableA("PKAPP_NR_LAGK", e, sizeof e)) { int i = 0; for (char *t = strtok(e, " "); t && i < 7; t = strtok(nullptr, " ")) strncpy(gk[i++], t, 15); } return true; }();
+        (void)got;
+        const D3D_SHADER_MACRO defs[] = {{"GA0", gk[0]}, {"GA1", gk[1]}, {"GM0", gk[2]}, {"GM1", gk[3]}, {"GS", gk[4]}, {"GR", gk[5]}, {"GW", gk[6]}, {nullptr, nullptr}};
+        if (FAILED(D3DCompile(src, sizeof src - 1, nullptr, defs, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &e))) logf("nr: %s", e ? (const char *)e->GetBufferPointer() : "shader");
         release(e);
         return b;
     };
@@ -231,6 +262,7 @@ static bool shaders(ID3D11Device *d)
     if (ID3DBlob *b = make("vs", "vs_5_0")) { d->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &vs); b->Release(); }
     if (ID3DBlob *b = make("vs_hold", "vs_5_0")) { d->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &vs_hold); b->Release(); }
     ps_hold = pixel("hold");
+    ps_cum = pixel("cum");
     ps_low = pixel("low");
     ps_acc = pixel("acc");
     ps_btw = pixel("btw");
@@ -238,6 +270,7 @@ static bool shaders(ID3D11Device *d)
     ps_down = pixel("down");
     ps_motion = pixel("motion");
     ps_mix = pixel("mix");
+    ps_guard = pixel("guard");
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -245,7 +278,7 @@ static bool shaders(ID3D11Device *d)
     d->CreateSamplerState(&sd, &smp);
     D3D11_BUFFER_DESC b{64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     d->CreateBuffer(&b, nullptr, &cb);
-    return vs && vs_hold && ps_hold && ps_low && ps_acc && ps_btw && ps_move && ps_down && ps_motion && ps_mix && smp && cb;
+    return vs && vs_hold && ps_cum && ps_hold && ps_low && ps_acc && ps_btw && ps_move && ps_down && ps_motion && ps_mix && smp && cb;
 }
 static bool shared(ID3D11Device *d, Shared &x, int w, int h, DXGI_FORMAT f)
 {
@@ -272,16 +305,20 @@ static void drop(Shared &x)
     release(x.s);
     release(x.t);
 }
-static void turn_over(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
+static ID3D12CommandQueue *work_queue; // tests (PKAPP_NR_ASYNC=1): the network's own (compute)
+static ID3D12CommandAllocator *work_alloc[3];
+static ID3D12GraphicsCommandList *work_list;
+static void turn_over(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b, ID3D12GraphicsCommandList *to = nullptr)
 {
     D3D12_RESOURCE_BARRIER x{};
     x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     x.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
-    list->ResourceBarrier(1, &x);
+    (to ? to : list)->ResourceBarrier(1, &x);
 }
 static bool idle() // everything that was sent is done
 {
     if (!queue || !fence12) return true;
+    if (work_queue && value) work_queue->Wait(fence12, value), work_queue->Signal(fence12, ++value), queue->Wait(fence12, value);
     queue->Signal(fence12, ++value);
     for (ULONGLONG t = GetTickCount64(); fence12->GetCompletedValue() < value; Sleep(1))
         if (GetTickCount64() - t > 3000) return false;
@@ -396,7 +433,18 @@ static std::string start_once(ID3D11Device *d, IDXGIAdapter1 *adapter, const std
     if (!ok) return "shared fence";
     D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 6, 0};
     dev12->CreateQueryHeap(&qh, IID_PPV_ARGS(&queries));
-    queue->GetTimestampFrequency(&freq);
+    {
+        wchar_t v[4] = L"";
+        const bool off = !(GetEnvironmentVariableW(L"PKAPP_NR_ASYNC", v, 4) && v[0] == L'1'); // tests: 1 = a queue of its own (12-17, 5080: no difference, so the queue that is proven on RTX 30)
+        D3D12_COMMAND_QUEUE_DESC wd{};
+        wd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        bool fine = !off && SUCCEEDED(dev12->CreateCommandQueue(&wd, IID_PPV_ARGS(&work_queue)));
+        for (auto &a : work_alloc) fine = fine && SUCCEEDED(dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&a)));
+        fine = fine && SUCCEEDED(dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, work_alloc[0], nullptr, IID_PPV_ARGS(&work_list))) && SUCCEEDED(work_list->Close());
+        if (!fine) { release(work_list); for (auto &a : work_alloc) release(a); release(work_queue); }
+        logf("nr: the network works on %s", work_queue ? "a compute queue" : "the picture queue");
+    }
+    (work_queue ? work_queue : queue)->GetTimestampFrequency(&freq);
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_READBACK;
     D3D12_RESOURCE_DESC rd{};
@@ -456,6 +504,9 @@ static std::string start(ID3D11Device *d, IDXGIAdapter1 *adapter)
         release(queries);
         release(fence12);
         release(fence11);
+        release(work_list);
+        for (auto &a : work_alloc) release(a);
+        release(work_queue);
         release(list);
         for (auto &a : alloc) release(a);
         release(queue);
@@ -485,6 +536,8 @@ void nr_close()
     for (auto &f : feature) if (f) { ngx.drop(f); f = nullptr; }
     drop(in);
     drop(mv);
+    for (Own *o : {&own_in, &own_mv, &cum[0], &cum[1], &cum[2], &prev_in, &guard_o}) { release(o->r); release(o->s); release(o->t); }
+    share_on = false;
     for (auto &o : outs) drop(o);
     for (int i = 0; i <= KEYS; i++) { release(acc_r[i]); release(acc_s[i]); release(acc_t[i]); }
     for (int i = 0; i < KEYS; i++) { release(mvk_s[i]); release(mvk_t[i]); acc_ok[i] = false; }
@@ -504,7 +557,7 @@ static volatile LONG st_runs, st_inline, st_busy, st_late, st_btw_lock, st_btw_a
 std::string nr_stats()
 {
     char t[200];
-    snprintf(t, 200, "nr: net=%.2f runs=%ld inline=%ld busy=%ld late=%ld made-lock=%ld made-acc=%ld waited=%ld/%ld", nr_ms(), InterlockedExchange(&st_runs, 0), InterlockedExchange(&st_inline, 0), InterlockedExchange(&st_busy, 0), InterlockedExchange(&st_late, 0), InterlockedExchange(&st_btw_lock, 0), InterlockedExchange(&st_btw_acc, 0), InterlockedExchange(&st_wait_run, 0), InterlockedExchange(&st_wait_btw, 0));
+    snprintf(t, 200, "nr: share=%ld/%ld net=%.2f runs=%ld inline=%ld busy=%ld late=%ld made-lock=%ld made-acc=%ld waited=%ld/%ld", InterlockedExchange(&st_age, 0), InterlockedExchange(&st_share, 0), nr_ms(), InterlockedExchange(&st_runs, 0), InterlockedExchange(&st_inline, 0), InterlockedExchange(&st_busy, 0), InterlockedExchange(&st_late, 0), InterlockedExchange(&st_btw_lock, 0), InterlockedExchange(&st_btw_acc, 0), InterlockedExchange(&st_wait_run, 0), InterlockedExchange(&st_wait_btw, 0));
     return t;
 }
 double nr_ms() { return ready ? took.get() : 0; }
@@ -556,7 +609,14 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         ad.Height = (UINT)nh;
         for (int i = 0; i <= KEYS; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &acc_t[i])) || FAILED(d->CreateShaderResourceView(acc_t[i], nullptr, &acc_s[i])) || FAILED(d->CreateRenderTargetView(acc_t[i], nullptr, &acc_r[i]))) why = "mask";
         for (int i = 0; i < 2; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &net_t[i])) || FAILED(d->CreateShaderResourceView(net_t[i], nullptr, &net_s[i])) || FAILED(d->CreateRenderTargetView(net_t[i], nullptr, &net_r[i]))) why = "mask";
+        auto mine = [&](Own &o) { if (FAILED(d->CreateTexture2D(&ad, nullptr, &o.t)) || FAILED(d->CreateShaderResourceView(o.t, nullptr, &o.s)) || FAILED(d->CreateRenderTargetView(o.t, nullptr, &o.r))) why = "mask"; };
+        mine(own_in);
+        mine(prev_in);
+        mine(guard_o);
+        prev_ok = false;
         ad.Format = DXGI_FORMAT_R16G16_FLOAT;
+        mine(own_mv);
+        for (auto &o : cum) mine(o);
         for (int i = 0; i < KEYS; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &mvk_t[i])) || FAILED(d->CreateShaderResourceView(mvk_t[i], nullptr, &mvk_s[i]))) why = "mask";
         if (FAILED(d->CreateTexture2D(&ld, nullptr, &low_t)) || FAILED(d->CreateShaderResourceView(low_t, nullptr, &low_s)) || FAILED(d->CreateRenderTargetView(low_t, nullptr, &low_r))) why = "mask";
     }
@@ -634,7 +694,7 @@ static struct
 } prof;
 static int prof_index(ID3D11PixelShader *p)
 {
-    ID3D11PixelShader *all[] = {ps_down, ps_motion, ps_move, ps_hold, ps_low, ps_mix, ps_acc, ps_btw};
+    ID3D11PixelShader *all[] = {ps_guard, ps_down, ps_motion, ps_move, ps_hold, ps_low, ps_mix, ps_acc, ps_btw};
     for (int i = 0; i < 8; i++) if (all[i] == p) return i;
     return 8;
 }
@@ -685,7 +745,7 @@ static void draw_pass(ID3D11DeviceContext *c, ID3D11PixelShader *p, ID3D11Render
 {
     const bool timed = prof.now && prof.n < 12 && prof.ts[2 * prof.n + 1];
     if (timed) { prof.ps[prof.n] = p; c->End(prof.ts[2 * prof.n]); }
-    ID3D11ShaderResourceView *none[8] = {};
+    ID3D11ShaderResourceView *none[9] = {};
     ID3D11RenderTargetView *nort = nullptr;
     D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -700,7 +760,7 @@ static void draw_pass(ID3D11DeviceContext *c, ID3D11PixelShader *p, ID3D11Render
     c->Draw(3, 0);
     if (timed) c->End(prof.ts[2 * prof.n++ + 1]);
     c->OMSetRenderTargets(1, &nort, nullptr);
-    c->PSSetShaderResources(0, 8, none);
+    c->PSSetShaderResources(0, 9, none);
 }
 bool nr_between(ID3D11DeviceContext *c, ID3D11ShaderResourceView *made, ID3D11RenderTargetView *target, int a, int b, float f, bool hud, const NrLook &look)
 {
@@ -731,15 +791,18 @@ struct Cb { float w, h, pw, ph, power, hud, sx, sy, detail, tone, keep, blend, s
 static Result think(ID3D11DeviceContext4 *c)
 {
     think_due = false;
+    ID3D12CommandQueue *const q = work_queue ? work_queue : queue; // shadows: the network's own queue where there is one
+    ID3D12GraphicsCommandList *const l12 = work_queue ? work_list : list;
+    ID3D12CommandAllocator *const al = work_queue ? work_alloc[turn] : alloc[turn];
     c->Signal(fence11, ++value);
     c->Flush();
-    queue->Wait(fence12, value);
-    alloc[turn]->Reset();
-    list->Reset(alloc[turn], nullptr);
+    q->Wait(fence12, value);
+    al->Reset();
+    l12->Reset(al, nullptr);
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, common = D3D12_RESOURCE_STATE_COMMON, write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    turn_over(in.d, common, read);
-    turn_over(mv.d, common, read);
-    for (int i = 0; i < layers_now; i++) turn_over(outs[i].d, common, write);
+    turn_over(in.d, common, read, l12);
+    turn_over(mv.d, common, read, l12);
+    for (int i = 0; i < layers_now; i++) turn_over(outs[i].d, common, write, l12);
     put(params, SET_D3D12, "DLSSNR.Depth", (ID3D12Resource *)depth);
     put(params, SET_D3D12, "DLSSNR.MVec", (ID3D12Resource *)mv.d);
     auto ui = [](const char *n, unsigned v) { put(params, SET_UI, n, v); };
@@ -762,26 +825,28 @@ static Result think(ID3D11DeviceContext4 *c)
     put(params, SET_F, "DLSSNR.SkinStructureStrength", think_skin);
     put(params, SET_F, "DLSSNR.MVecScaleX", 1.f);
     put(params, SET_F, "DLSSNR.MVecScaleY", 1.f);
-    if (queries) list->EndQuery(queries, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)turn * 2);
+    if (queries) l12->EndQuery(queries, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)turn * 2);
     Result r = 1;
     int read_now = 0; // the first ones are read already
     for (int i = 0; i < layers_now && !failed(r); i++)
     {
-        if (i) { turn_over(outs[i - 1].d, write, read); read_now = i; }
+        if (i) { turn_over(outs[i - 1].d, write, read, l12); read_now = i; }
         put(params, SET_D3D12, "DLSSNR.Color", (ID3D12Resource *)(i ? outs[i - 1].d : in.d));
         put(params, SET_D3D12, "DLSSNR.Output", (ID3D12Resource *)outs[i].d);
-        r = ngx.eval(list, feature[i], params, nullptr);
+        r = ngx.eval(l12, feature[i], params, nullptr);
     }
     if (queries)
     {
-        list->EndQuery(queries, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)turn * 2 + 1);
-        list->ResolveQueryData(queries, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)turn * 2, 2, query_back, (UINT64)turn * 16);
+        l12->EndQuery(queries, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)turn * 2 + 1);
+        l12->ResolveQueryData(queries, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)turn * 2, 2, query_back, (UINT64)turn * 16);
     }
-    turn_over(in.d, read, common);
-    turn_over(mv.d, read, common);
-    for (int i = 0; i < layers_now; i++) turn_over(outs[i].d, i < read_now ? read : write, common);
-    send();
-    queue->Signal(fence12, ++value);
+    turn_over(in.d, read, common, l12);
+    turn_over(mv.d, read, common, l12);
+    for (int i = 0; i < layers_now; i++) turn_over(outs[i].d, i < read_now ? read : write, common, l12);
+    l12->Close();
+    ID3D12CommandList *done[1] = {l12};
+    q->ExecuteCommandLists(1, done);
+    q->Signal(fence12, ++value);
     value_of[turn] = pending_value = value;
     turn = (turn + 1) % 3;
     if (value_of[turn] && freq && query_back) // the oldest one is done
@@ -823,11 +888,88 @@ void nr_think(ID3D11DeviceContext4 *c)
     if (ready && think_due && fence12->GetCompletedValue() >= value_of[turn]) think(c);
     ReleaseSRWLockExclusive(&lock);
 }
+// An original while the network is behind (look.every > 1), see cum above. Nothing is waited for, on the graphics card neither.
+static bool share(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, const NrLook &look, int key)
+{
+    Cb k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, mw > 0 ? (float)nw / (float)mw : 0.f, mh > 0 ? (float)nh / (float)mh : 0.f, look.detail, look.tone, look.keep, 1, look.smooth, {0, 0, 0}};
+    auto use = [&] { c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0); };
+    if (!share_on) // from the ordinary way: what the network has is the picture before this one
+    {
+        if (think_due && fence12->GetCompletedValue() < value_of[turn]) return false;
+        if (think_due && failed(think(c))) return false;
+        if (pending) collect(c);
+    }
+    use();
+    draw_pass(c, ps_down, own_in.r, nw, nh, {full});
+    draw_pass(c, ps_motion, own_mv.r, nw, nh, {nullptr, nullptr, nullptr, nullptr, motion});
+    c->CopyResource(mvk_t[key], own_mv.t);
+    auto follow = [&](int &m) { draw_pass(c, ps_cum, cum[cum_x].r, nw, nh, {cum[m].s, nullptr, nullptr, nullptr, own_mv.s}); std::swap(m, cum_x); };
+    if (!share_on)
+    {
+        cum_c = 0; cum_l = 1; cum_x = 2;
+        c->CopyResource(cum[cum_c].t, own_mv.t);
+        since = look.every;
+        cum_new = false;
+    }
+    else
+    {
+        follow(cum_c);
+        if (cum_new) { c->CopyResource(cum[cum_l].t, own_mv.t); cum_new = false; }
+        else if (pending || think_due) follow(cum_l);
+        if (pending && fence12->GetCompletedValue() >= pending_value) // its answer is there
+        {
+            collect(c);
+            std::swap(cum_c, cum_l);
+            use();
+        }
+    }
+    share_on = true;
+    InterlockedIncrement(&st_share);
+    draw_pass(c, ps_move, acc_r[key], nw, nh, {net_s[net_turn], own_in.s, nullptr, nullptr, cum[cum_c].s});
+    if (hud)
+    {
+        hold_turn ^= 1;
+        ID3D11ShaderResourceView *none = nullptr;
+        c->VSSetShaderResources(3, 1, &hud);
+        draw_pass(c, ps_hold, hold_r[hold_turn], W / 4, H / 4, {hold_s[hold_turn ^ 1], nullptr, nullptr, hud});
+        c->VSSetShaderResources(3, 1, &none);
+    }
+    acc_ok[key] = true;
+    draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, own_in.s, acc_s[key]});
+    draw_pass(c, ps_mix, target, W, H, {full, own_in.s, acc_s[key], nullptr, nullptr, hold_s[hold_turn], low_s});
+    InterlockedIncrement(&st_runs);
+    since++;
+    if (think_due) // nobody came by to start it (nothing is made): now
+    {
+        if (fence12->GetCompletedValue() >= value_of[turn]) { think(c); InterlockedIncrement(&st_inline); }
+    }
+    else if (!pending && since >= look.every)
+    {
+        c->CopyResource(in.t, own_in.t);
+        c->CopyResource(mv.t, cum[cum_c].t); // back to the picture it looked at last
+        think_due = true;
+        think_reset = false;
+        think_skin = look.skin;
+        think_steady = look.steady;
+        think_blend = look.blend;
+        cum_new = true;
+        since = 0;
+        InterlockedIncrement(&st_age);
+    }
+    return true;
+}
 bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &look, int key)
 {
     if (!TryAcquireSRWLockExclusive(&lock)) return false; // being set up
     acc_ok[key] = false;
     prof_begin(c, 0);
+    if (ready && net_ok && !reset && motion && (look.every > 1 || (share_on && !cum_new)) && share(c, full, motion, mw, mh, hud, target, look, key))
+    {
+        prof_end(c, "original");
+        ReleaseSRWLockExclusive(&lock);
+        return true;
+    }
+    share_on = false;
     // 1.0.5 (12-02): three under way (the card cannot keep up): it waits a little instead of leaving this original without DLSS 5.
     // Skipped, the original and the made pictures on both sides of it went out without DLSS 5 while the rest had it: the colours
     // jumped and came back, now and then, with the same settings (whenever the game made the card busier).
@@ -845,7 +987,11 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
         static const bool old_move = GetEnvironmentVariableW(L"PKAPP_NR_MOVE_EDGE", nullptr, 0) == 0; // tests: PKAPP_NR_MOVE_EDGE=1, "fast" DLSS 5 with the edge test (12-12, not shown to help yet: off); pad.x is read only by move here
         Cb k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, mw > 0 ? (float)nw / (float)mw : 0.f, mh > 0 ? (float)nh / (float)mh : 0.f, look.detail, look.tone, look.keep, 1, look.smooth, {old_move ? 0.f : 1.f, 0, 0}};
         c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
+        static const bool lag_on = [] { wchar_t e[4]; return !(GetEnvironmentVariableW(L"PKAPP_NR_LAG", e, 4) && e[0] == L'0'); }(); // tests: 0 off
+        const bool had = prev_ok && !reset && motion && lag_on;
+        c->CopyResource(prev_in.t, in.t); // the original before, small (what the network was given last)
         draw_pass(c, ps_down, in.r, nw, nh, {full});
+        prev_ok = true;
         if (motion) draw_pass(c, ps_motion, mv.r, nw, nh, {nullptr, nullptr, nullptr, nullptr, motion});
         else { const float zero[4] = {}; c->ClearRenderTargetView(mv.r, zero); }
         c->CopyResource(mvk_t[key], mv.t);
@@ -876,6 +1022,11 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
                 c->VSSetShaderResources(3, 1, &none);
             }
             acc_ok[key] = true;
+            if (had && ps_guard && guard_o.r)
+            {
+                draw_pass(c, ps_guard, guard_o.r, nw, nh, {acc_s[key], in.s, nullptr, nullptr, mv.s, nullptr, nullptr, nullptr, prev_in.s});
+                c->CopyResource(acc_t[key], guard_o.t);
+            }
             draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, in.s, acc_s[key]});
             draw_pass(c, ps_mix, target, W, H, {full, in.s, acc_s[key], nullptr, nullptr, hold_s[hold_turn], low_s});
         }

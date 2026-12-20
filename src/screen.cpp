@@ -86,6 +86,17 @@ static HWND find_window(const std::wstring &key)
     return s.best;
 }
 
+long long screen_window_size(const std::wstring &path)
+{
+    HWND w = path.rfind(L"window:", 0) == 0 ? find_window(path.substr(7)) : nullptr;
+    RECT r{};
+    POINT o{};
+    if (!w || !GetClientRect(w, &r) || !ClientToScreen(w, &o)) return 0;
+    MONITORINFO mi = {sizeof mi};
+    GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi);
+    const bool fills = o.x <= mi.rcMonitor.left && o.y <= mi.rcMonitor.top && o.x + r.right >= mi.rcMonitor.right && o.y + r.bottom >= mi.rcMonitor.bottom;
+    return (long long)r.right * r.bottom + (fills ? 1LL << 40 : 0);
+}
 std::vector<Device> screen_devices()
 {
     std::vector<Device> out;
@@ -228,11 +239,24 @@ DWORD WINAPI ScreenCapture::run_sound(void *self) { CoInitializeEx(nullptr, COIN
 template <class T> static void drop(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
 void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &key, volatile LONG *stop, CaptureSink *sink, void (*set_format)(void *, const VideoFormat &), void *self); // wgc.cpp
+void gamelink_loop(volatile LONG *stop, CaptureSink *sink, void (*set_format)(void *, const VideoFormat &), void *self); // gamelink.cpp
 void ScreenCapture::loop()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     bool win = path.rfind(L"window:", 0) == 0;
     std::wstring key = path.substr(7);
+    // 12-15 tests (PKAPP_GAMELINK=1): the pictures come from the game itself (game link plugin, shared textures), not the window
+    static const bool link = GetEnvironmentVariableW(L"PKAPP_GAMELINK", nullptr, 0) > 0;
+    if (win && link)
+    {
+        gamelink_loop(&stop, sink, [](void *me, const VideoFormat &f) {
+            ScreenCapture *c = (ScreenCapture *)me;
+            AcquireSRWLockExclusive(&c->fl);
+            c->vf = f;
+            ReleaseSRWLockExclusive(&c->fl);
+        }, this);
+        return;
+    }
     if (win) // the window by itself (Windows Graphics Capture), not the part of the monitor it lies on
     {
         screen_window_loop(find_window, key, &stop, sink, [](void *me, const VideoFormat &f) {

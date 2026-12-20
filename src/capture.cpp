@@ -99,6 +99,7 @@ class SinkFilter final : public IBaseFilter, public IPin, public IMemInputPin
 {
 public:
     SinkFilter(bool video, CaptureSink *s) : is_video(video), out(s) {}
+    bool camera = false; // a webcam or a virtual camera
 
     // IUnknown (filter and pin are one object)
     STDMETHODIMP QueryInterface(REFIID id, void **p) override
@@ -251,7 +252,7 @@ public:
             }
             o->on_video(data, (size_t)size, vf, arrival, device);
             AcquireSRWLockExclusive(&gate);
-            if (state != State_Stopped && out) out->on_buffer(data, (size_t)size, vf);
+            if (state != State_Stopped && out && !camera) out->on_buffer(data, (size_t)size, vf); // 12-16: a camera's buffer is gone after this (crash when it was read later)
             ReleaseSRWLockExclusive(&gate);
             // 3070 test build (12-01): the driver's thread waits here; a long wait on the program's side would show up as a card that
             // stops sending pictures
@@ -383,6 +384,14 @@ template <class F> static void each_device(F f, const GUID &category = CLSID_Vid
     }
     de->Release();
 }
+// 12-16: no capture card plugged in, first start: a camera with a Korean name was taken for a card (only English words were looked for).
+bool camera_name(const std::wstring &name)
+{
+    if (name.empty()) return true;
+    for (const wchar_t *card : {L"Cam Link", L"Capture", L"AVerMedia", L"Elgato"}) if (wcsstr(name.c_str(), card)) return false;
+    for (const wchar_t *t : {L"Virtual", L"OBS", L"VTube", L"cam", L"CAM", L"Cam", L"카메라", L"캠", L"가상"}) if (wcsstr(name.c_str(), t)) return true;
+    return false;
+}
 std::vector<Device> capture_devices()
 {
     std::vector<Device> list;
@@ -483,7 +492,7 @@ std::wstring Capture::open(const std::wstring &path, const VideoFormat &wanted, 
         if (d.path != path) return false;
         m->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&source));
         vname = d.name;
-        logf("capture: device %ls", d.name.c_str());
+        logf("capture: device %s", utf8(d.name).c_str()); // %ls writes nothing for Korean names
         return true;
     });
     if (!source) return fail(L"캡처 장치를 찾지 못했어요", L"Capture device not found", E_FAIL);
@@ -585,6 +594,7 @@ std::wstring Capture::open(const std::wstring &path, const VideoFormat &wanted, 
         neg->Release();
     }
     vs = new SinkFilter(true, sink);
+    vs->camera = camera_name(vname);
     graph->AddFilter(vs, L"video sink");
     hr = graph->ConnectDirect(pin, static_cast<IPin *>(vs), best);
     if (FAILED(hr)) hr = graph->ConnectDirect(pin, static_cast<IPin *>(vs), nullptr);

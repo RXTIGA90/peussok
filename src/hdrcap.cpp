@@ -88,16 +88,16 @@ float monitor_sdr_white(HMONITOR m) { return m ? known_of(m).white : 1.f; }
 
 // ---- the conversion ----
 static const char src_hlsl[] =
-    "Texture2D<float4> t:register(t0);cbuffer C:register(b0){float white;float3 pad;};"
+    "Texture2D<float4> t:register(t0);cbuffer C:register(b0){float white;float keep;float2 pad;};"
     "float4 vs(uint i:SV_VertexID):SV_Position{float2 u=float2((i<<1)&2,i&2);return float4(u*float2(2,-2)+float2(-1,1),0,1);}"
     // scRGB is linear sRGB/BT.709 with 1 = 80 nits. Windows' SDR white -> 1; above 0.9 a soft shoulder up to 1 instead of a clip (SDR
     // white itself lands at 0.96 linear, 251 of 255), the colour kept (scaled as a whole); outside the sRGB gamut (negative parts) clipped;
     // then the sRGB curve.
     "float3 enc(float3 c){return c<=0.0031308?12.92*c:1.055*pow(c,1.0/2.4)-0.055;}"
-    "float4 ps(float4 p:SV_Position):SV_Target{float3 c=max(t.Load(int3(p.xy,0)).rgb/white,0);"
+    "float4 ps(float4 p:SV_Position):SV_Target{if(keep>0.5)return float4(saturate(t.Load(int3(p.xy,0)).rgb),1);float3 c=max(t.Load(int3(p.xy,0)).rgb/white,0);"
     " float m=max(c.r,max(c.g,c.b));if(m>0.9){float s=0.9+0.1*(1-exp(-(m-0.9)/0.1));c*=s/m;}"
     " return float4(enc(saturate(c)),1);}";
-bool HdrToSdr::make(ID3D11Device *d, int nw, int nh)
+bool HdrToSdr::make(ID3D11Device *d, int nw, int nh, DXGI_FORMAT nf)
 {
     if (d != dev)
     {
@@ -117,19 +117,20 @@ bool HdrToSdr::make(ID3D11Device *d, int nw, int nh)
         dev->CreateBuffer(&bd, nullptr, &cb);
     }
     if (!vs || !ps || !cb) return false;
-    if (nw == w && nh == h && out) return true;
+    if (nw == w && nh == h && nf == fmt && out) return true;
     out_(rtv);
     out_(srv);
     out_(out);
     out_(in);
     w = nw;
     h = nh;
+    fmt = nf;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = (UINT)w;
     td.Height = (UINT)h;
     td.MipLevels = td.ArraySize = 1;
     td.SampleDesc.Count = 1;
-    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.Format = fmt;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     bool ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &in)) && SUCCEEDED(dev->CreateShaderResourceView(in, nullptr, &srv));
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -142,11 +143,13 @@ ID3D11Texture2D *HdrToSdr::convert(ID3D11DeviceContext *c, ID3D11Texture2D *src,
 {
     ID3D11Device *d = nullptr;
     c->GetDevice(&d);
-    bool ok = d && make(d, (int)(box.right - box.left), (int)(box.bottom - box.top));
+    D3D11_TEXTURE2D_DESC sd{};
+    src->GetDesc(&sd);
+    bool ok = d && make(d, (int)(box.right - box.left), (int)(box.bottom - box.top), sd.Format);
     out_(d);
     if (!ok) return nullptr;
     c->CopySubresourceRegion(in, 0, 0, 0, 0, src, 0, &box);
-    float k[4] = {white > 0.1f ? white : 1.f, 0, 0, 0};
+    float k[4] = {white > 0.1f ? white : 1.f, white < 0 ? 1.f : 0.f, 0, 0}; // white < 0: an SDR picture in another format (12-15 game link: 10-bit), only made BGRA8
     c->UpdateSubresource(cb, 0, nullptr, k, 0, 0);
     // what the frame device's other passes may have left bound and expect to find again
     ID3D11InputLayout *il = nullptr;

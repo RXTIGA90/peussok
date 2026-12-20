@@ -74,7 +74,7 @@ if (Test-Path $short) { Remove-Item $short -Recurse -Force }
 $src = Join-Path $short "peussok-src-$V"
 # 1.0.4 (12-03): whole paths. A bare name also left out every folder of that name below (engine-src\engine: the engine's own
 # source; toolchain\zig\lib\std\Build in a kit zipped the same way, so zig could not build)
-$skip = 'toolchain', 'build', 'dist', 'engine', 'data', 'bench', 'engine-src\toolchain', 'engine-src\build' | ForEach-Object { Join-Path $root $_ }
+$skip = 'toolchain', 'build', 'dist', 'engine', 'data', 'bench', 'engine-src\toolchain', 'engine-src\build', 'res\toolchain' | ForEach-Object { Join-Path $root $_ }
 robocopy $root $src /E /NFL /NDL /NJH /NJS /NP /XD @skip /XF nvngx_dlssnr.dll *.bak *.bak-* *백업 | Out-Null # the runtime files beside the source stay out
 $srczip = Join-Path $Out "peussok-src-$V.zip"
 if (Test-Path $srczip) { Remove-Item $srczip }

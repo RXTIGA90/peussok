@@ -61,19 +61,22 @@ static const char out_src[] =
     " float3 l=pow(saturate(c),2.2);float y=max(l.r,max(l.g,l.b));float up=max(0,y-0.5)*2;float gain=1+(peak/white-1)*up*up;l*=gain*white;"
     " l=mul(float3x3(0.6274,0.3293,0.0433,0.0691,0.9195,0.0114,0.0164,0.0880,0.8956),l)/10000.0;"
     " float3 p=pow(saturate(l),0.1593017578125);return pow((0.8359375+18.8515625*p)/(1+18.6875*p),78.84375);}"
-    "float3 picture(float3 c){float3 o=sent(c);if(pqin>0.5)o=hdr>0.5?c:sdr_of_pq(c);return o;}";
-static const char ps_show_src[] = "Texture2D t:register(t0);SamplerState s:register(s0);float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return float4(picture(t.Sample(s,uv).rgb),1);}";
+    "Texture2D Hud:register(t1);SamplerState s:register(s0);" // 12-15 game link: the game's HUD, its colour already multiplied by its alpha; nothing bound reads 0
+    // blended in linear light, as the game does it (checked against its back buffer: 0.2 of 255 apart on average)
+    "float3 to_l(float3 x){return x<=0.04045?x/12.92:pow((x+0.055)/1.055,2.4);}float3 to_s(float3 x){return x<=0.0031308?x*12.92:1.055*pow(max(x,1e-9),1/2.4)-0.055;}"
+    "float3 picture(float3 c,float2 uv){float4 hd=Hud.SampleLevel(s,uv,0);if(hd.a>0)c=to_s(to_l(c)*(1-hd.a)+hd.a*to_l(saturate(hd.rgb/hd.a)));float3 o=sent(c);if(pqin>0.5)o=hdr>0.5?c:sdr_of_pq(c);return o;}";
+static const char ps_show_src[] = "Texture2D t:register(t0);float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return float4(picture(t.Sample(s,uv).rgb,uv),1);}";
 // Bicubic scale (5 taps) and contrast adaptive sharpen; k0.x = strength.
 static const char ps_sharp_src[] =
-    "Texture2D t:register(t0);SamplerState s:register(s0);cbuffer C:register(b0){float4 k0;};"
+    "Texture2D t:register(t0);cbuffer C:register(b0){float4 k0;};"
     "float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{uint W,H;t.GetDimensions(W,H);float2 sz=float2(W,H),d=1.0/sz;"
     "float2 q=uv*sz-0.5,f=frac(q),i=floor(q);"
     "float2 w0=f*(-0.5+f*(1.0-0.5*f)),w1=1.0+f*f*(-2.5+1.5*f),w2=f*(0.5+f*(2.0-1.5*f)),w3=f*f*(-0.5+0.5*f),w12=w1+w2;"
     "float2 a=(i-0.5)*d,c=(i+2.5)*d,b=(i+0.5+w2/w12)*d;float wc=w12.x*w12.y,wl=w0.x*w12.y,wr=w3.x*w12.y,wt=w12.x*w0.y,wb=w12.x*w3.y;"
     "float3 cc=t.SampleLevel(s,b,0).rgb,l=t.SampleLevel(s,float2(a.x,b.y),0).rgb,r=t.SampleLevel(s,float2(c.x,b.y),0).rgb,u=t.SampleLevel(s,float2(b.x,a.y),0).rgb,dn=t.SampleLevel(s,float2(b.x,c.y),0).rgb;"
     "float3 col=(cc*wc+l*wl+r*wr+u*wt+dn*wb)/(wc+wl+wr+wt+wb);float3 mn=min(col,min(min(l,r),min(u,dn))),mx=max(col,max(max(l,r),max(u,dn)));"
-    "float3 amp=sqrt(saturate(min(mn,1.0-mx)/max(mx,1e-4))),k=-k0.x*amp;return float4(picture(saturate((col+k*(l+r+u+dn))/(1.0+4.0*k))),1);}";
-static const char ps_label_src[] = "Texture2D t:register(t0);SamplerState s:register(s0);float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{float2 v=t.Sample(s,uv).rg;return float4(sent(v.rrr),max(v.r,v.g*0.8));}";
+    "float3 amp=sqrt(saturate(min(mn,1.0-mx)/max(mx,1e-4))),k=-k0.x*amp;return float4(picture(saturate((col+k*(l+r+u+dn))/(1.0+4.0*k)),uv),1);}";
+static const char ps_label_src[] = "Texture2D t:register(t0);float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{float2 v=t.Sample(s,uv).rg;return float4(sent(v.rrr),max(v.r,v.g*0.8));}";
 // HUD protection: per pixel, how many originals in a row kept their colour; pixels that stayed long enough (and their
 // neighbours) come from the original. Same rule as the plugin.
 static const char hud_src[] =
@@ -486,6 +489,48 @@ static int flow_base(int model) { (void)model; return (int64_t)W * H >= 2560LL *
 static int engine_family() { return engine_model >= 0 ? model_by_id(engine_model)->family : -1; }
 // Motion check of made pictures: asked for, or where the picture matters most with a model that leaves ghosts beside moving figures.
 static bool nr_wanted();
+// 12-16 (user): DLSS 5 looks at every original while it can; behind, at every second to sixth one (nr.cpp share), so that the originals
+// keep their rate. Judged once a second (setup thread): what one original costs the card against the time there is for it.
+static volatile int nr_every_now = 1;
+int video_nr_every() { return nr_every_now; }
+static void nr_share_judge(double nr_one, double gen, double every_ms)
+{
+    static const int fixed = [] { wchar_t v[4] = L""; return GetEnvironmentVariableW(L"PKAPP_NR_SHARE", v, 4) ? _wtoi(v) : -1; }(); // tests: 0 off, 1-6 fixed
+    if (fixed >= 0) { nr_every_now = std::max(1, std::min(6, fixed)); return; }
+    static ULONGLONG at;
+    static int up, down, hold = 5;
+    static ULONGLONG lowered_at;
+    const ULONGLONG t = GetTickCount64();
+    if (!tune.nr || nr_one <= 0) { nr_every_now = 1; up = down = 0; return; }
+    if (t - at < 1000) return;
+    at = t;
+    const int now = nr_every_now;
+    auto need = [&](int k) { return nr_one / k + gen + 0.5; };
+    // only while DLSS 5 is a real part of it (over an eighth of the time): where making alone is too slow, looking less often helps nobody
+    // (5080 1080p VFG high: 3 ms + 24 ms, every sixth one and still behind, and the VFG quality was judged 15 s later for it)
+    static LONG64 src_was, skip_was;
+    const LONG64 came = num.sources - src_was, missed = num.skipped - skip_was;
+    src_was = num.sources; skip_was = num.skipped;
+    const bool behind = came >= 10 && came < 1000 && missed * 20 > came; // originals really skipped (over one in twenty), whatever the sum says
+    // 12-17 (user, capture card, 30 fps game, 4x, DLSS 5 normal: "wobbles"): originals were skipped for another reason (7.2 + 8.8 ms of
+    // 33.7, the card half idle), DLSS 5 went to every second one and never came back. Skipped originals count only while the card's
+    // work is a real part of the time between them.
+    const bool busy_behind = behind && need(now) > 0.6 * every_ms, busy_after = behind && need(now - 1) > 0.6 * every_ms;
+    up = (busy_behind || need(now) > 0.92 * every_ms) && nr_one / now > 0.12 * every_ms ? up + 1 : 0;
+    down = now > 1 && !busy_after && need(now - 1) < 0.72 * every_ms ? down + 1 : 0;
+    int next = now;
+    if (up >= 2 && now < 6) next = now + 1;
+    else if (down >= hold) next = now - 1;
+    if (next == now) return;
+    if (next < now) lowered_at = t;
+    else
+    {
+        if (lowered_at && t - lowered_at < 20000) hold = std::min(60, hold * 3); // too much at once again: the next try later
+    }
+    up = down = 0;
+    nr_every_now = next;
+    logf("nr: looks at every %d. original now (%.1f ms for one, %.1f to make, %.1f between originals)", next, nr_one, gen, every_ms);
+}
 static ID3D11ShaderResourceView *original_view(int slot);
 static bool repair_on() { return tune.repair || (!bench_running && !tune.early && tune.share >= 50 && tune.mult == 2 && (engine_family() == FAMILY_FSR3 || engine_family() == FAMILY_AMDFG)); }
 static void fill_mult(int &m, const ModelInfo *info) { m = tune.mult; if (m < 2 || m > 4 || (m > 2 && !info->multi)) m = 2; }
@@ -598,7 +643,8 @@ static Known known[16];
 static int known_count;
 static uint64_t mark;
 static bool no_stream;
-static struct { int buffer = -1, set, slot = -1, rows; unsigned done, seen; uint64_t hash[CopyPool::MAX_PIECES], last[CopyPool::MAX_PIECES]; bool differs; } stream;
+static bool stream_lost; // the driver took a buffer away: not read early until the device is opened again
+static struct { int buffer = -1, set, slot = -1, rows; unsigned done, seen; uint64_t hash[CopyPool::MAX_PIECES], last[CopyPool::MAX_PIECES]; bool differs; LONGLONG full_at; } stream;
 static HANDLE stream_wake, stream_handle;
 
 // Starting early: the engine starts when most of the picture is there; the lines still missing are guessed from the motion before
@@ -614,7 +660,7 @@ static double engine_ms = 4;     // how long an engine takes
 // picture, 33 of 60 made a second). With the switch: engine_ms is the engine alone, and 2x does not look for a gap the pictures
 // cannot have (half the original's time shorter than the work), as 3x / 4x.
 static double last_engine_wall = 0;
-static int gap2_kind() { static const int v = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_GAP2", e, 4) && e[0] >= L'1' && e[0] <= L'2' ? e[0] - L'0' : 0; }(); return v; }
+static int gap2_kind() { static const int v = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_GAP2", e, 4) && e[0] >= L'0' && e[0] <= L'2' ? e[0] - L'0' : 1; }(); return v; } // 12-17: on (5080, 4K 60 fps 2x: VFG high 47 -> 117 fps shown, DLSS FG 60 -> 117); 0: as before
 static bool gap2() { return gap2_kind() != 0; } // 2: engine_ms only, the gap is still looked for
 // 12-10 (test, PKAPP_EARLY_FIRST=1): the first made picture of a 3x / 4x pair alone. With VFG two models ("from the middle") the
 // first call makes the high middle one too (4K 5080: about 13.5 ms, while engine_ms, the average of the pair, is about 5), so the
@@ -794,6 +840,60 @@ static bool make_textures(int from, int to)
     ReleaseSRWLockExclusive(&tex_lock.l);
     if (!ok) logf("video: textures failed");
     return ok;
+}
+// 12-15 (game link, HUD apart): the pictures come without the HUD, so the engines, DLSS 5 and the sharpening never see it; the game's
+// HUD of each original is kept here under its arrival time and laid over the picture by the presenter. A made picture gets the HUD
+// of the newer original (its arrival), so the HUD is never older than without generation.
+enum { HUDS = 6 };
+static ID3D11Texture2D *link_hud[HUDS];
+static HANDLE link_hud_nt[HUDS];
+static volatile LONGLONG link_hud_at[HUDS];
+static int link_hud_w, link_hud_h, link_hud_next;
+static volatile LONG link_hud_gen, link_hud_now; // now: the picture that is coming in has its HUD apart
+static void link_hud_free()
+{
+    AcquireSRWLockExclusive(&tex_lock.l);
+    for (int i = 0; i < HUDS; i++) { if (link_hud_nt[i]) CloseHandle(link_hud_nt[i]); link_hud_nt[i] = nullptr; release(link_hud[i]); link_hud_at[i] = 0; }
+    link_hud_w = link_hud_h = 0;
+    InterlockedIncrement(&link_hud_gen);
+    ReleaseSRWLockExclusive(&tex_lock.l);
+}
+void video_link_hud(ID3D11Texture2D *ui, const D3D11_BOX &box, LONGLONG arrival, bool srgb) // srgb: the values are read as sRGB. Capture thread, before video_on_texture with the same arrival; ui null: this picture has its HUD in it
+{
+    InterlockedExchange(&link_hud_now, ui != nullptr);
+    if (!ui || !dev) return;
+    const int w = (int)(box.right - box.left), h = (int)(box.bottom - box.top);
+    static bool is_srgb;
+    if (w != link_hud_w || h != link_hud_h || srgb != is_srgb)
+    {
+        link_hud_free();
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = d.ArraySize = 1; d.Format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1;
+        is_srgb = srgb;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+        bool ok = true;
+        AcquireSRWLockExclusive(&tex_lock.l);
+        for (int i = 0; ok && i < HUDS; i++)
+        {
+            IDXGIResource1 *x = nullptr;
+            ok = SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &link_hud[i])) && SUCCEEDED(link_hud[i]->QueryInterface(IID_PPV_ARGS(&x))) &&
+                 SUCCEEDED(x->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &link_hud_nt[i]));
+            release(x);
+        }
+        link_hud_w = w; link_hud_h = h;
+        InterlockedIncrement(&link_hud_gen);
+        ReleaseSRWLockExclusive(&tex_lock.l);
+        logf("game link: HUD apart %dx%d%s", w, h, ok ? "" : " failed");
+    }
+    const int i = link_hud_next;
+    link_hud_next = (i + 1) % HUDS;
+    if (!link_hud[i]) return;
+    link_hud_at[i] = 0;
+    AcquireSRWLockExclusive(&gl.l);
+    ctx->CopySubresourceRegion(link_hud[i], 0, 0, 0, 0, ui, 0, &box); // done before the picture itself is (the same context, waited for before it is posted)
+    ReleaseSRWLockExclusive(&gl.l);
+    link_hud_at[i] = arrival;
 }
 static void free_input()
 {
@@ -1337,6 +1437,18 @@ static void stream_step() // one look
 {
     if (!tex[0] || !known_count) return;
     bool planar = planeUV != nullptr;
+    // 12-16: a driver may take a buffer away without a word (a camera did: crash on reading it). Looked at first; then no early reading.
+    for (int i = 0; i < known_count; i++)
+    {
+        MEMORY_BASIC_INFORMATION mi;
+        // 12-17: asked about its end, not its start: Windows counts all pages from there on (8 buffers of 4K NV12: 137 us at every look, now 2)
+        if (VirtualQuery(known[i].p + frame_bytes(fmt) - 1, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) && (uint8_t *)mi.AllocationBase <= known[i].p) continue;
+        logf("video: driver buffer %d is gone, pictures are no longer read early", i + 1);
+        known_count = 0;
+        stream.buffer = -1;
+        stream_lost = true;
+        return;
+    }
     if (stream.buffer < 0)
     {
         for (int i = 0; i < known_count; i++)
@@ -1376,6 +1488,7 @@ static void stream_step() // one look
     if (planar && rows < H) rows = std::max(0, rows - 4) & ~1; // the chroma row below is needed too
     AcquireSRWLockExclusive(&gl.l);
     if (stream.slot >= 0 && !fmt.bottom_up && rows > stream.rows) { convert_rows(stream.slot, stream.rows, rows); stream.rows = rows; }
+    if (rows >= H && !stream.full_at) stream.full_at = qpc(); // 12-17 test: the whole picture is in the driver's buffer
     ctx->Flush();
     ReleaseSRWLockExclusive(&gl.l);
     if (stream.slot >= 0 && stream.rows && early_wanted()) early_start(stream.slot, stream.rows, p);
@@ -1405,7 +1518,7 @@ void video_buffer(uint8_t *data, size_t size, const VideoFormat &f)
 {
     if (stop_all) return;
     Hold hold(pic_lock);
-    if (f.pixel != fmt.pixel || f.w != W || f.h != H || size < frame_bytes(f) || !tex[0] || no_stream) return;
+    if (f.pixel != fmt.pixel || f.w != W || f.h != H || size < frame_bytes(f) || !tex[0] || no_stream || stream_lost) return;
     int i = 0;
     while (i < known_count && known[i].p != data) ++i;
     if (i == known_count)
@@ -1432,6 +1545,7 @@ void video_buffers_gone()
     Hold hold(pic_lock);
     known_count = 0;
     stream.buffer = -1;
+    stream_lost = false;
 }
 // ---- trial: DLSS 5 on the originals ----
 static bool raw_used[INPUTS + 2];
@@ -1463,7 +1577,7 @@ static NrStep nr_step_of()
 }
 // Skin, 0 to 100: how young. 0: all the structure the network gives people. More: less of it, and the skin is smoothed as well.
 static float nr_skin_of() { return std::max(0.f, 1.f - (float)tune.nr_skin / 50.f * 0.7f); }
-static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0}; }
+static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0, nr_every_now}; }
 // A made picture between the originals a and b, with what the network changed in both: the model never sees that, so made pictures and
 // originals differ no more than without it. Worker.
 static bool nr_will(int a, int b) { return have_nr && raw_used[raw_of(a)] && raw_used[raw_of(b)]; }
@@ -1785,7 +1899,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         // into the input texture first (the samples are read from it); the conversion below takes it as if it had been uploaded
         AcquireSRWLockExclusive(&gl.l);
         LONGLONG c0 = qpc();
-        if (f.white > 0) // 1.0.4: an HDR desktop, taken as scRGB: brought back to SDR first (hdrcap.cpp)
+        if (f.white != 0) // 1.0.4: an HDR desktop, taken as scRGB: brought back to SDR first (hdrcap.cpp); 12-15: < 0, a 10-bit SDR picture of the game link
         {
             static HdrToSdr hdr;
             ID3D11Texture2D *sdr = hdr.convert(ctx, gsrc, *gbox, f.white);
@@ -1810,7 +1924,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     }
     else { take_samples(data, f); if (cpu_exact) cpu_signature(data, f); else sig_now.clear(); }
     static const bool keep_repeats = GetEnvironmentVariableW(L"PKAPP_KEEP_REPEATS", nullptr, 0) != 0; // tests: every picture the card sends counts (a 30 fps game on 60 Hz as 60)
-    if (!keep_repeats && same_picture()) { early_end(EARLY_NOTHING); stream.buffer = -1; return; } // the game has not drawn a new picture
+    if (!keep_repeats && !(gsrc && link_hud_now) /* the HUD alone may have changed */ && same_picture()) { early_end(EARLY_NOTHING); stream.buffer = -1; return; } // the game has not drawn a new picture
     std::swap(sample_now, sample_last);
     std::swap(sig_now, sig_last);
     num.sources = num.sources + 1;
@@ -1842,6 +1956,19 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     bool streamed = stream.buffer >= 0 && known[stream.buffer].p == data;
     if (streamed) stream_check();
     else { stream.done = stream.seen = 0; stream.set = band_set; band_set = (band_set + 1) % 3; }
+    { // 12-17 test (PKAPP_FULLAT): how long after the whole picture was in the buffer the driver handed it over
+        static const bool on = GetEnvironmentVariableW(L"PKAPP_FULLAT", nullptr, 0) != 0;
+        static double sum, mx; static int n, none;
+        if (on)
+        {
+            static int hist[6], ns, part;
+            if (streamed && stream.full_at) { double g = ms_of(arrival - stream.full_at); sum += g; mx = std::max(mx, g); n++; hist[g < 1 ? 0 : g < 4 ? 1 : g < 8 ? 2 : g < 12 ? 3 : g < 15 ? 4 : 5]++; }
+            else { none++; if (!streamed) ns++; else part++; }
+            if (n + none >= 120) { logf("fullat: <1 %d, 1-4 %d, 4-8 %d, 8-12 %d, 12-15 %d, 15+ %d ms | not watched %d, partly %d, rows %d", hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], ns, part, stream.rows); for (int &h : hist) h = 0; ns = part = 0; }
+            if (n + none >= 120) { logf("fullat: %d of %d seen whole before the hand-over, %.2f ms earlier on average, at most %.2f", n, n + none, n ? sum / n : 0.0, mx); sum = mx = 0; n = none = 0; }
+        }
+        stream.full_at = 0;
+    }
     if (stream.slot != slot || !streamed) stream.rows = 0;
     stream.buffer = -1;
     AcquireSRWLockExclusive(&gl.l);
@@ -1940,19 +2067,41 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         // there while the new shot keeps moving that much. The usual change itself is not raised: it also decides the fast pairs
         // (hard_pair: kept from the early start, 3x/4x care) and the next real cut; raising it at once made fast shots smear and break.
         static bool new_shot;
-        const bool jump = d > 2.2 * std::max(usual, 8.0);
+        // 12-17 (user, capture card: "drops and wobbles in the middle", log: 12 "cuts" in 0.7 s, usual 0.3-2.4): a game that mixes 60 and
+        // 30 fps sends near-same pictures between the new ones. Those pairs brought the usual change down to almost nothing, so every
+        // real pair after them was "2.2x the usual", a cut, and nothing was made (originals only). A near-same pair now tells nothing.
+        static const bool old_rule = GetEnvironmentVariableW(L"PKAPP_CUT_OLD", nullptr, 0) != 0; // tests: as before
+        const bool same = !old_rule && d < 1.0;
+        const bool jump = !same && d > 2.2 * std::max(usual, 8.0);
         bool turn = false; // a turn goes on like a new shot: its next pairs are not checked again (one of them, 0.78, was cut)
+        static const double pan_max = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_PAN", e, 16) ? _wtof(e) : 0.75; }();
+        static const double over_max = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_PAN_OVER", e, 16) ? _wtof(e) : 0.6; }();
         if (jump && !new_shot && d <= level)
         {
-            static const double pan_max = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_PAN", e, 16) ? _wtof(e) : 0.75; }();
             const double r = pan_ratio(sample_of[slot], sample_of[cur]);
             turn = r < pan_max;
             logf("video: %s (d %.1f, usual %.1f, shifted %.2f)", turn ? "a fast turn, not a cut" : "a jump: cut", d, usual, r);
         }
-        cut = d > level || (jump && !new_shot && !turn);
+        else if (!old_rule && d > level && d <= 2 * level) // 12-17 (race, 4x): a fast flowing road went over the fixed level too; a turn fits shifted
+        {
+            const double r = pan_ratio(sample_of[slot], sample_of[cur]);
+            turn = r < over_max;
+            logf("video: %s (d %.1f over %d, shifted %.2f)", turn ? "a fast turn, not a cut" : "a jump: cut", d, level, r);
+        }
+        // 12-17 (same log): a 60 fps game whose picture moved at 30 sent small and big pairs in turn; each small one ended the "new
+        // shot", so the next big one was a cut again (12 in 0.7 s, nothing made). Real cuts under the fixed level do not come twice
+        // within half a second of another big pair: there it is the motion of the shot (after a still the usual change grows slowly,
+        // so the jumps go on for seconds; the time counts from the last big pair, not from the cut).
+        static LONGLONG jump_at;
+        const LONGLONG tq = qpc();
+        const bool again = !old_rule && jump_at && tq - jump_at < qpc_freq / 2;
+        const bool jump_cut = jump && !new_shot && !turn && !again;
+        if (jump && !new_shot && again && d <= level) turn = true; // goes on as a new shot, like a turn
+        cut = (d > level && !turn) || jump_cut;
+        if (jump) jump_at = tq;
         if (cut || turn) new_shot = true;
-        else if (!jump) new_shot = false;
-        usual = 0.9 * usual + 0.1 * std::min(d, 2 * usual + 1);
+        else if (!jump && !same) new_shot = false;
+        if (!same) usual = 0.9 * usual + 0.1 * std::min(d, 2 * usual + 1);
     }
     if (pres_log() && cur >= 0) logf("plog pair d=%.1f usual=%.1f level=%d cut=%d cut_next=%d", sample_difference(sample_of[slot], sample_of[cur]), usual_change, level, cut, (int)cut_next);
     if (cut) { num.cuts = num.cuts + 1; static int every = GetEnvironmentVariableW(L"PKAPP_GTLOG", nullptr, 0) ? 1 : 0; if (every) logf("cut"); }
@@ -2531,7 +2680,10 @@ static void speed_check(double took)
         { // 12-11: lowered at another source frame rate (a menu at 60 fps): back to high after 5 s at this one
             static ULONGLONG other_since;
             const int f = vfg_fps_now();
-            if (tune.vfg_q == 3 && (vfg_low_h == H || vfg_mix_low) && vfg_drop_fps && f && f != vfg_drop_fps)
+            // 12-16 (3070, 4K 73 fps): lowered 2 s after the start while the rate was still read as 40; at the real 70 high was tried
+            // again, heavier than before (58 ms for 13.7): 3 s of stutter and two more engine restarts. Only a lower rate leaves
+            // high more time, so only that tries it again.
+            if (tune.vfg_q == 3 && (vfg_low_h == H || vfg_mix_low) && vfg_drop_fps && f && f < vfg_drop_fps)
             {
                 if (!other_since) other_since = tnow;
                 else if (tnow - other_since > 5000) { other_since = 0; vfg_try_high("the source frame rate is another now"); vfg_drop_fps = 0; }
@@ -2610,7 +2762,7 @@ static void speed_check(double took)
             {
                 const LONG64 s2 = num.sources - m_src0, k2 = num.skipped - m_skip0;
                 m_at = tnow; m_src0 = num.sources; m_skip0 = num.skipped;
-                m_win = s2 >= 20 && k2 * 10 > s2 ? m_win + 1 : 0;
+                m_win = s2 >= 20 && k2 * (nr_wanted() && nr_every_now > 1 ? 20 : 10) > s2 ? m_win + 1 : nr_wanted() && nr_every_now > 1 ? std::max(0, m_win - 1) : 0; // 12-17: DLSS 5 already looked at less often and still one in twelve skipped (Monster Hunter World 45 fps, 79 of 89 shown): one in twenty
                 if (m_win >= 3)
                 {
                     m_win = 0; slow_count = 0; vfg_grace = GetTickCount64() + 4000;
@@ -2640,7 +2792,7 @@ static void speed_check(double took)
             }
         }
     }
-    const double again = took + (num.too_slow && !extra && nr_wanted() ? nr_ms() : 0.0);
+    const double again = took + (num.too_slow && !extra && nr_wanted() ? nr_ms() / nr_every_now : 0.0);
     const int fewest = (engine_family() == FAMILY_VFG || engine_family() == FAMILY_RIFE) ? 2 : 3;
     static const bool no_slow = GetEnvironmentVariableW(L"PKAPP_NO_SLOW", nullptr, 0) != 0; // tests
     if (GetTickCount64() < vfg_grace) slow_count = 0;
@@ -3433,6 +3585,8 @@ static DWORD WINAPI setup_main(void *)
           // On a 3070 with 4K pictures: "Fast" 720p ~9 ms, "Normal" 1080p 38 fps shown, "Full" 13 fps.
             static ULONGLONG slow_since;
             double one = nr_ms();
+            nr_share_judge(one, tune.on ? std::max(1, (int)mult_now - 1) * (engine_ms + 1.0) : 0.0, src_ms); // engine_ms: one made picture; 1.0: its DLSS 5 and HUD passes
+            one /= nr_every_now;
             // 12-03 (3070 PC, Switch 60 fps): DLSS 5 20 ms + VFG 16 ms per original filled the card (96%), the capture thread came late and the
             // driver dropped pictures: 60 -> 40 came in, with no repeats. The check above looked at the interval of what still came in
             // (47 ms, so 20 ms seemed little). Now also: the card's pictures lost (under 85% of the signal) while DLSS 5 takes a third of it.
@@ -3937,7 +4091,28 @@ static DWORD WINAPI present_main(void *)
     D3D11_BUFFER_DESC cbd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     d->CreateBuffer(&cbd, nullptr, &cb);
     num.tearing = tearing;
-    auto draw = [&](int t, int made) {
+    // 12-15 game link: the HUD that belongs to a picture, opened on this device
+    ID3D11ShaderResourceView *hud_srv[HUDS]{};
+    LONG hud_gen_now = 0;
+    LONGLONG last_arr = 0;
+    auto hud_of = [&](LONGLONG arrival) -> ID3D11ShaderResourceView * {
+        if (hud_gen_now != link_hud_gen)
+        {
+            for (auto &s : hud_srv) release(s);
+            AcquireSRWLockShared(&tex_lock.l);
+            hud_gen_now = link_hud_gen;
+            for (int i = 0; i < HUDS; i++)
+            {
+                ID3D11Texture2D *t = nullptr;
+                if (link_hud_nt[i] && SUCCEEDED(d1->OpenSharedResource1(link_hud_nt[i], IID_PPV_ARGS(&t)))) d->CreateShaderResourceView(t, nullptr, &hud_srv[i]);
+                release(t);
+            }
+            ReleaseSRWLockShared(&tex_lock.l);
+        }
+        if (arrival) for (int i = 0; i < HUDS; i++) if (link_hud_at[i] == arrival) return hud_srv[i];
+        return nullptr;
+    };
+    auto draw = [&](int t, int made, LONGLONG arrival) {
         float black[4] = {0, 0, 0, 1};
         c->ClearRenderTargetView(back, black);
         c->OMSetRenderTargets(1, &back, nullptr);
@@ -3967,8 +4142,10 @@ static DWORD WINAPI present_main(void *)
                 c->PSSetShader(sharp, nullptr, 0);
             }
             else c->PSSetShader(show, nullptr, 0);
-            c->PSSetShaderResources(0, 1, &srv[t]);
+            ID3D11ShaderResourceView *two[2] = {srv[t], hud_of(arrival)}, *off[2] = {};
+            c->PSSetShaderResources(0, 2, two);
             c->Draw(3, 0);
+            if (two[1]) c->PSSetShaderResources(0, 2, off);
         }
         AcquireSRWLockShared(&label_lock.l);
         int lw = label_w, lh = label_h;
@@ -3996,8 +4173,12 @@ static DWORD WINAPI present_main(void *)
         if (queue_now != queue && dd) { queue_now = queue; dd->SetMaximumFrameLatency((UINT)std::min<LONG>(3, std::max<LONG>(1, queue_now))); }
         // 11-30: when Windows composes (a window), a picture posted just before a refresh is taken at that refresh or the next,
         // by chance: 30 fps came out 25-44 ms apart. Posted that close, it waits until just after the refresh instead.
+        // 12-18 (user: "is it G-SYNC that makes 3x less smooth?"): not with G-SYNC working (vrr 2). Windows then follows each
+        // picture, also a composed one, and this wait (up to 2.5 ms, only when pictures come more than 9.4 ms apart) made 3x of a
+        // 30 fps game uneven: refreshes 7.3 / 14.9 ms (sd 2.5) instead of 11.1 (sd 0.2-0.5), and 2x of 35-55 fps the same; 4x
+        // (8.3 ms apart) never waited. Full screen over everything is usually not composed, so it showed mostly in tests.
         static LONGLONG posted;
-        if (num.composed == 1 && !getenv("PKAPP_NO_PHASE"))
+        if (num.composed == 1 && num.vrr != 2 && !getenv("PKAPP_NO_PHASE"))
         {
             DWM_TIMING_INFO ti = {}; ti.cbSize = sizeof ti;
             LONGLONG now = qpc();
@@ -4061,7 +4242,7 @@ static DWORD WINAPI present_main(void *)
         wait_until(again[0]);
         memmove(again, again + 1, sizeof(LONGLONG) * 7);
         --again_n;
-        if (last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made); present(); out_note(); }
+        if (last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made, last_arr); present(); out_note(); }
         return true;
     };
     // 12-13 (user: "the G-SYNC flicker in full screen came back, more often"; 57 min on a 5080, 4x of 30 fps): 1,139 times the
@@ -4082,7 +4263,7 @@ static DWORD WINAPI present_main(void *)
         if (now >= at)
         {
             drawn = 0;
-            draw(last_tex, last_made);
+            draw(last_tex, last_made, last_arr);
             present();
             out_note();
             last_present = qpc();
@@ -4181,7 +4362,7 @@ static DWORD WINAPI present_main(void *)
             {
                 InterlockedExchange(&redraw, 0);
                 drawn = 0;
-                draw(num.sources && ms_of(qpc() - num.last_arrival) < 3000 ? last_tex : -1, last_made);
+                draw(num.sources && ms_of(qpc() - num.last_arrival) < 3000 ? last_tex : -1, last_made, last_arr);
                 if (!present()) InterlockedExchange(&redraw, 1);
             }
             if (repeat(0)) continue;
@@ -4191,7 +4372,7 @@ static DWORD WINAPI present_main(void *)
                 LONGLONG now = qpc();
                 if (now >= keep_at)
                 {
-                    if (ct_expect && now > ct_expect && now - keep_at < ticks_of(2.0) && last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made); present(); last_present = qpc(); }
+                    if (ct_expect && now > ct_expect && now - keep_at < ticks_of(2.0) && last_tex >= 0 && srv[last_tex]) { drawn = 0; draw(last_tex, last_made, last_arr); present(); last_present = qpc(); }
                     keep_at += ticks_of(keep_step());
                     continue;
                 }
@@ -4207,7 +4388,7 @@ static DWORD WINAPI present_main(void *)
             if (hold(it.due)) continue;
             if (it.order != drawn && srv[it.tex] && ms_of(it.due - qpc()) > 0.4) // drawn now, so that only the flip is left
             {
-                draw(it.tex, it.made);
+                draw(it.tex, it.made, it.arrival);
                 c->Flush();
                 drawn = it.order;
             }
@@ -4230,7 +4411,7 @@ static DWORD WINAPI present_main(void *)
         shown_order = it.order;
         if (now - it.due > qpc_freq / 1000) num.late = num.late + 1;
         if (pres_log()) logf("plog show made=%d order=%llu late=%.1f dropped=%d", it.made, (unsigned long long)it.order, ms_of(now - it.due), take);
-        if (it.order != drawn) draw(it.tex, it.made);
+        if (it.order != drawn) draw(it.tex, it.made, it.arrival);
         drawn = 0;
         last_present = qpc();
         if (present())
@@ -4288,7 +4469,41 @@ static DWORD WINAPI present_main(void *)
                 }
             }
             rec_pq = pq_input;
-            if (rec_on()) rec_frame(d, c, srv[it.tex], W, H, 1000.0 / std::max(4.0, src_ms) * (rec_made && tune.on && engine_family() >= 0 ? (double)mult_now : 1.0), last_present, it.made != 0);
+            ID3D11ShaderResourceView *rec_pic = srv[it.tex];
+            if (rec_on() && hud_of(it.arrival)) // the file gets the HUD too: both into one picture first
+            {
+                static ID3D11Texture2D *rt; static ID3D11RenderTargetView *rr; static ID3D11ShaderResourceView *rs; static int rw, rh;
+                if (rw != W || rh != H || !rs)
+                {
+                    release(rr); release(rs); release(rt);
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = (UINT)(rw = W); td.Height = (UINT)(rh = H); td.MipLevels = td.ArraySize = 1; td.SampleDesc.Count = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                    if (FAILED(d->CreateTexture2D(&td, nullptr, &rt)) || FAILED(d->CreateRenderTargetView(rt, nullptr, &rr)) || FAILED(d->CreateShaderResourceView(rt, nullptr, &rs))) { release(rr); release(rs); release(rt); }
+                }
+                if (rs)
+                {
+                    float sdr[4] = {0, 200, 200, 0};
+                    c->UpdateSubresource(cb_out, 0, nullptr, sdr, 0, 0);
+                    out_now[0] = -1;
+                    ID3D11ShaderResourceView *two[2] = {srv[it.tex], hud_of(it.arrival)}, *off[2] = {};
+                    D3D11_VIEWPORT v = {0, 0, (float)W, (float)H, 0, 1};
+                    c->OMSetRenderTargets(1, &rr, nullptr);
+                    c->RSSetViewports(1, &v);
+                    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    c->VSSetShader(vs, nullptr, 0);
+                    c->PSSetShader(show, nullptr, 0);
+                    c->PSSetSamplers(0, 1, &smp);
+                    c->PSSetConstantBuffers(1, 1, &cb_out);
+                    c->PSSetShaderResources(0, 2, two);
+                    c->Draw(3, 0);
+                    c->PSSetShaderResources(0, 2, off);
+                    ID3D11RenderTargetView *no = nullptr;
+                    c->OMSetRenderTargets(1, &no, nullptr);
+                    rec_pic = rs;
+                }
+            }
+            if (rec_on()) rec_frame(d, c, rec_pic, W, H, 1000.0 / std::max(4.0, src_ms) * (rec_made && tune.on && engine_family() >= 0 ? (double)mult_now : 1.0), last_present, it.made != 0);
         }
         else InterlockedExchange(&redraw, 1); // if nothing follows, it is shown after all
         if (!it.made) SetEvent(shown_event);
@@ -4296,6 +4511,7 @@ static DWORD WINAPI present_main(void *)
         hold_n = 0;
         if (held && GetTickCount64() - held_said > 10000) { held_said = GetTickCount64(); logf("present: the last picture shown again %ld times (the next one was late, G-SYNC kept even)", held); }
         last_tex = it.tex;
+        last_arr = it.arrival;
         last_made = it.made;
         // Variable refresh: below some rate the driver shows every picture twice by itself, and the original then has to wait behind the
         // second showing of the made picture. Shown again here, in the long gap after the original, the rate stays above that.
@@ -4333,6 +4549,7 @@ static DWORD WINAPI present_main(void *)
         }
     }
     for (auto &s : srv) release(s);
+    for (auto &s : hud_srv) release(s);
     AcquireSRWLockExclusive(&label_lock.l);
     present_dev = nullptr;
     release(label_srv);
@@ -4425,6 +4642,52 @@ static IDXGIAdapter1 *gpu_pick(IDXGIFactory6 *f, HWND w)
     return a;
 }
 
+// 12-16 (two cards, 5080 + 3070): NVIDIA VFG takes the first CUDA card whatever was chosen ("engine uses another graphics card",
+// only originals shown), and the RTX 30 checks (vfg_ampere.cpp, dlssg_ampere.cpp) ask that first card too. With two NVIDIA cards
+// or more, CUDA is shown only the chosen one in this process. It reads this when it is loaded, so it has to come before that;
+// another card in the settings is taken at the next start anyway. One NVIDIA card: nothing is set.
+static bool gpu_bus(const LUID &luid, unsigned long long *at) // PCI bus, device, function as one number
+{
+    struct Open { LUID luid; UINT handle; } o = {luid, 0};
+    struct Query { UINT handle; int type; void *data; UINT size; } q;
+    struct Address { UINT bus, device, function; } pci = {};
+    typedef LONG(APIENTRY * Call)(void *);
+    HMODULE g = GetModuleHandleW(L"gdi32.dll");
+    auto open = reinterpret_cast<Call>(reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTOpenAdapterFromLuid")));
+    auto query = reinterpret_cast<Call>(reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTQueryAdapterInfo")));
+    auto shut = reinterpret_cast<Call>(reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTCloseAdapter")));
+    if (!open || !query || !shut || open(&o)) return false;
+    q = {o.handle, 6 /* KMTQAITYPE_ADAPTERADDRESS */, &pci, sizeof pci};
+    const bool ok = query(&q) == 0;
+    shut(&o.handle);
+    *at = (unsigned long long)pci.bus << 32 | pci.device << 8 | pci.function;
+    return ok;
+}
+static void cuda_take_card(const DXGI_ADAPTER_DESC1 &chosen)
+{
+    if (chosen.VendorId != 0x10DE) return;
+    unsigned long long mine = 0, at = 0;
+    if (!gpu_bus(chosen.AdapterLuid, &mine)) { logf("video: CUDA card not set (no PCI address)"); return; }
+    IDXGIFactory1 *f = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return;
+    std::map<unsigned long long, int> cards; // in bus order, as CUDA counts them with CUDA_DEVICE_ORDER=PCI_BUS_ID
+    IDXGIAdapter1 *a = nullptr;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) == S_OK; i++)
+    {
+        DXGI_ADAPTER_DESC1 d;
+        if (gpu_real(a) && SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x10DE && gpu_bus(d.AdapterLuid, &at)) cards[at] = 1;
+        release(a);
+    }
+    release(f);
+    if (cards.size() < 2 || !cards.count(mine)) return;
+    const int n = (int)std::distance(cards.begin(), cards.find(mine));
+    wchar_t v[8];
+    swprintf(v, 8, L"%d", n);
+    SetEnvironmentVariableW(L"CUDA_DEVICE_ORDER", L"PCI_BUS_ID");
+    SetEnvironmentVariableW(L"CUDA_VISIBLE_DEVICES", v);
+    logf("video: CUDA shown card %d of %zu only%s", n, cards.size(), GetModuleHandleW(L"nvcuda.dll") ? " (too late: CUDA is loaded already)" : "");
+}
+
 // ---- start and stop ----
 bool video_start(HWND w)
 {
@@ -4442,6 +4705,7 @@ bool video_start(HWND w)
         swprintf(l, 24, L"%08lx%08lx", (unsigned long)ad.AdapterLuid.HighPart, (unsigned long)ad.AdapterLuid.LowPart);
         SetEnvironmentVariableW(L"PK_GPU_LUID", l);
         engine_want_gpu(reinterpret_cast<const uint8_t *>(&ad.AdapterLuid));
+        cuda_take_card(ad); // NVIDIA VFG and the RTX 30 checks
     }
     if (FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) return false;
     // screen capture (Desktop Duplication, Windows Graphics Capture) works on this device from its own thread
@@ -4534,6 +4798,7 @@ void video_stop() // the capture must be closed first
     pool.finish();
     if (!ended) { logf("video: a thread did not stop"); return; } // the process ends next; never free what a thread still uses
     AcquireSRWLockExclusive(&gl.l);
+    link_hud_free();
     free_textures(0, TEXTURES);
     free_input();
     for (auto &x : query) release(x);

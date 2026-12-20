@@ -12,6 +12,7 @@
 #include <algorithm>
 
 // tests (PKAPP_SCRTIME): how long each step of a screen picture takes
+void gamelink_identify(ID3D11Texture2D *t, int x0, int y0, int w, int h, LONGLONG composed, LONGLONG got);
 static bool wgc_stats_on() { static const bool on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) > 0; return on; }
 struct StepTimes
 {
@@ -292,6 +293,8 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
                 D3D11_BOX box = {(UINT)x0, (UINT)y0, 0, (UINT)(x0 + w), (UINT)(y0 + h), 1};
                 LONGLONG t0 = qpc();
                 sink->on_texture(tex, box, v, got);
+                static const bool diag = GetEnvironmentVariableW(L"PKAPP_GLDIAG", nullptr, 0) > 0; // tests: which presented picture it is (gamelink.cpp)
+                if (diag) gamelink_identify(tex, x0, y0, w, h, when, got);
                 static StepTimes st("wgc times");
                 st.add(t0, t0, t0, qpc(), qpc(), got);
                 out_(tex);

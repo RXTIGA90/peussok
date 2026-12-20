@@ -614,10 +614,12 @@ static void power(Col &c, float r)
         d_arc(cx, cy, r, trouble ? 1.f : gauge, fade(ring, 70), 14);
         d_arc(cx, cy, r, trouble ? 1.f : gauge, ring, 8);
     }
-    if (trouble) text(F_HEAD, TEXT, cx - r, cy - 16, 2 * r, 34, A_CENTER, app.problem.empty() ? tr(L"신호 대기", L"No signal") : tr(L"확인 필요", L"Check needed"));
+    if (trouble) text(F_HEAD, TEXT, cx - r, cy - 16, 2 * r, 34, A_CENTER, app.problem.empty() ? tr(L"신호 대기", L"No signal") : app.device.empty() ? tr(L"게임 고르기", L"Choose a game") : app.device.rfind(L"window:", 0) == 0 ? tr(L"게임 기다림", L"Waiting") : tr(L"확인 필요", L"Check needed"));
     else if (on)
     {
-        text(F_BIG, TEXT, cx - r, cy - 44, 2 * r, 42, A_CENTER, num.engine_state == 1 ? std::wstring(tr(L"준비 중", L"Loading")) : fmt(L"%.0f fps", app_source_fps() * (1 + gauge * ((model_by_id(tune.model)->multi ? (double)tune.mult : 2.0) - 1))));
+        text(F_BIG, TEXT, cx - r, cy - 44, 2 * r, 42, A_CENTER, num.engine_state == 1 ? std::wstring(tr(L"준비 중", L"Loading")) : fmt(L"%.0f fps", num.engine_state == 2 && gauge > 0.99f && app_shown_fps() > 0 ? app_shown_fps() : app_source_fps() * (1 + gauge * ((model_by_id(tune.model)->multi ? (double)tune.mult : 2.0) - 1))));
+        // 12-18 (user: "실제 장수로 바꿔"): the number was the game's rate times the multiplier, so a game at 24 fps showed 95 while
+        // 119 pictures a second reached the screen. Once made pictures are shown it is the real count (the ring still fills as before).
         text(F_SMALL, SOFT, cx - r, cy - 2, 2 * r, 22, A_CENTER, num.engine_state == -1 ? std::wstring(tr(L"이 모델은 안 돼요", L"Model not available")) : fmt(tr(L"원본 %.0f fps", L"Source %.0f fps"), app_source_fps()));
     }
     else
@@ -707,11 +709,13 @@ static bool nr_row(Col &c)
     bool on = there > 0 && tune.nr;
     int now = held ? held : (int)tune.nr_layers;
     double one = nr_ms(), fps = app_source_fps();
-    bool heavy = one > 0 && fps > 10 && one > 400.0 / fps; // the model needs its time too
+    const int every = video_nr_every();
+    bool heavy = one > 0 && fps > 10 && one / every > 400.0 / fps; // the model needs its time too
     if (there < 0) say = tr(L"파일을 찾는 중", L"Looking for the file");
     else if (!there) say = tr(L"프쏙 폴더에 DLSS 5 파일이 없어요", L"The DLSS 5 file is missing from the PEUSSOK folder");
     else if (!on) say = tr(L"게임 화면을 실사 느낌으로 (RTX 30 이상)", L"Neural rendering (RTX 30 and newer)");
     else if (!e.empty()) say = fmt(tr(L"쓸 수 없어요: %hs", L"Not available: %hs"), e.c_str());
+    else if (one > 0 && every > 1) say = fmt(tr(L"작동 중 · %.1f ms · 원본 %d장마다 (프레임 지키기)", L"Active · %.1f ms · every %d originals (keeps the frame rate)"), one, every);
     else say = one > 0 ? fmt(tr(L"작동 중 · %.1f ms", L"Active · %.1f ms"), one) : std::wstring(tr(L"준비 중", L"Loading"));
     float y = card_row(c, L"\xE793", tr(L"DLSS 5", L"DLSS 5"), say, on ? 176.f : 60.f);
     if (on)
@@ -806,10 +810,77 @@ static void model_card(Col &c)
     if (flip) { open = !open; gui.mode = MOVE; repaint_all(); }
     c.y += h + 6;
 }
+// 12-16 (user: "프쏙을 캡쳐보드 없어도 사용 할 수 있게 만들어줘"): with no capture card the home page lists the open windows, the ones that
+// fill a monitor first (games). One press takes that window and lays the made pictures over it. The choice is kept, so from then on
+// only the game has to be started. True: the page has changed, nothing more is drawn now.
+static bool pc_game(Col &c, bool &listed)
+{
+    const bool win = app.device.rfind(L"window:", 0) == 0;
+    bool none = app.device.empty();
+    if (!none && !win && !app.problem.empty() && app.device.rfind(L"screen:", 0) != 0) // the card chosen before is not plugged in now
+    {
+        none = true;
+        for (const Device &d : app.devices) if (d.path == app.device) none = false;
+    }
+    static bool choosing;
+    if (!none && !win) { choosing = false; return false; }
+    if (win && !choosing)
+    {
+        if (app.problem.empty()) note(c, app.overlay ? tr(L"게임 창을 누르면 생성된 화면이 그 위에 겹쳐져요 · Ctrl+Alt+O 켜고 끄기", L"Click the game: the made picture lies over it · Ctrl+Alt+O on/off")
+                                 : tr(L"게임 위에 겹쳐 보기가 꺼져 있어요 · Ctrl+Alt+O로 켜요", L"Showing over the game is off · Ctrl+Alt+O turns it on"), 2);
+        if (button(c.x, c.y, c.w, 36, tr(L"다른 PC 게임 고르기", L"Choose another PC game"), false, true, L"\xE7FC")) { choosing = true; app_refresh_devices(); repaint_all(); return true; }
+        c.y += 44;
+        return false;
+    }
+    listed = true;
+    heading(c, tr(L"PC 게임 고르기", L"Choose a PC game"));
+    if (none) note(c, tr(L"캡처보드가 없어도 돼요. 게임을 '전체 창(보더리스)'으로 켜고 아래에서 고르세요", L"No capture card is needed. Run the game borderless and choose it here"), 2);
+    struct Pick { std::wstring path, title; long long size; };
+    static std::vector<Pick> list; // looked up once a second: the page is drawn many times a second
+    static ULONGLONG looked;
+    if (gui.mode == PAINT && GetTickCount64() - looked > 1000)
+    {
+        looked = GetTickCount64();
+        list.clear();
+        for (const Device &d : app.devices)
+        {
+            if (d.path.rfind(L"window:", 0) != 0) continue;
+            const size_t bar = d.path.find(L'|');
+            list.push_back({d.path, bar == std::wstring::npos ? d.name : d.path.substr(bar + 1), screen_window_size(d.path)});
+        }
+        std::stable_sort(list.begin(), list.end(), [](const Pick &a, const Pick &b) { return a.size > b.size; });
+        if (list.size() > 6) list.resize(6); // all of them: the Input tab
+    }
+    if (list.empty()) note(c, tr(L"열려 있는 창이 없어요. 게임을 켜면 몇 초 안에 나와요", L"No open window. A game shows up here a few seconds after it starts"), 2);
+    for (const Pick &p : std::vector<Pick>(list)) // a copy: choosing one may look the list up again
+    {
+        std::wstring t = p.title.size() > 30 ? p.title.substr(0, 29) + L"…" : p.title;
+        if (button(c.x, c.y, c.w, 40, t, p.path == app.device, true, L"\xE7FC"))
+        {
+            choosing = false;
+            app.device = p.path;
+            app.want = VideoFormat();
+            app.want_rate = false;
+            app.overlay = true;
+            tuning_save();
+            app_open();
+            if (!tune.on) app_generation(true);
+            repaint_all();
+            return true;
+        }
+        c.y += 46;
+    }
+    if (win && button(c.x, c.y, c.w, 36, tr(L"그대로 두기", L"Keep the one in use"))) { choosing = false; repaint_all(); return true; }
+    if (none && button(c.x, c.y, c.w, 36, tr(L"캡처보드 다시 찾기", L"Search for the capture card again"), false, true, L"\xE72C")) { app_refresh_devices(); app_open(); repaint_all(); return true; }
+    c.y += 48;
+    return false;
+}
 static void page_home(Col &c)
 {
     power(c, 84);
-    if (!app.problem.empty())
+    bool listed = false; // the list has the button to look for the card again
+    if (pc_game(c, listed)) return;
+    if (!app.problem.empty() && !listed && app.device.rfind(L"window:", 0) != 0)
     {
         note(c, app.problem, 2, AMBER);
         if (button(c.x, c.y, c.w, 36, tr(L"캡처보드 다시 찾기", L"Search for the capture card again"))) { app_refresh_devices(); app_open(); }
@@ -890,6 +961,58 @@ static void model_rows(Col &c)
     c.y += 4;
 }
 static int choice_row(Col &c, const wchar_t *icon, const std::wstring &t, const std::vector<std::wstring> &names, int now, const std::wstring &d);
+// 12-09 (1.1.2 dual GPU): only with two graphics cards or more; taken at the next start (video.cpp gpu_pick).
+// 12-16 (user): on the Input tab too, where the PC game is chosen; a button starts the program again with the new card
+static void gpu_card(Col &c)
+{
+    static const std::vector<std::wstring> cards = video_gpu_names();
+    if (cards.size() > 1)
+    {
+        heading(c, tr(L"그래픽카드", L"Graphics card"));
+        const std::wstring chosen = ini_text(L"gpu_name", L"");
+        static const std::wstring started = chosen; // what this run was started with
+        std::vector<std::wstring> names = {tr(L"자동 (모니터가 연결된 카드)", L"Automatic (the card the monitor is on)")};
+        int now = 0;
+        for (const auto &n : cards) { if (n == chosen) now = (int)names.size(); names.push_back(n); }
+        if (!chosen.empty() && now == 0) { now = (int)names.size(); names.push_back(chosen + tr(L" (없음)", L" (not there)")); }
+        std::wstring used;
+        if (IDXGIAdapter1 *a = video_adapter()) { DXGI_ADAPTER_DESC1 d; if (SUCCEEDED(a->GetDesc1(&d))) used = d.Description; }
+        for (const wchar_t *cut : {L"NVIDIA GeForce ", L"AMD Radeon ", L"Intel(R) ", L"NVIDIA ", L"AMD "}) if (used.rfind(cut, 0) == 0) { used = used.substr(wcslen(cut)); break; }
+        row_value = used; // 12-12: the card in use, in green
+        int r = choice_row(c, L"\xE7F4", tr(L"생성할 그래픽카드", L"Card for frame generation"), names, now,
+                           tr(L"바꾸면 다음 실행부터 적용돼요 · 게임은 Windows 그래픽 설정에서 다른 카드로 정하세요", L"Takes effect at the next start · set the game to the other card in Windows graphics settings"));
+        if (r >= 0 && r != now && r <= (int)cards.size()) { ini_set(L"gpu_name", r == 0 ? std::wstring() : cards[(size_t)r - 1]); repaint_all(); }
+        if (chosen != started)
+        {
+            if (button(c.x, c.y, c.w, 36, app.recording ? tr(L"녹화가 끝나면 다시 켜서 적용", L"Restart after the recording to apply") : tr(L"다시 켜서 적용", L"Restart to apply"), true, !app.recording, L"\xE72C")) { tuning_save(); guard_again(); }
+            c.y += 44;
+        }
+    }
+}
+// 12-12 (user): the card's clock kept up while this program runs (vrr.cpp vrr_max_perf), on by default
+// 12-17 (user): on the Input tab, with the card for frame generation
+static void gpu_clock(Col &c)
+{
+        static const bool nv = [] { IDXGIAdapter1 *a = video_adapter(); DXGI_ADAPTER_DESC1 d; return a && SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x10DE; }();
+        if (nv)
+        {
+            heading(c, tr(L"그래픽카드 클럭", L"Graphics card clock"));
+            static volatile LONG perf = -1;
+            static std::wstring bad;
+            if (perf < 0) perf = ini_int(L"max_perf", 1) != 0;
+            row_right = 66;
+            const std::wstring d = bad.empty() ? std::wstring(tr(L"프쏙이 켜져 있는 동안만 그래픽카드 클럭을 높게 유지해요 · 다른 프로그램은 그대로 · 권장: 켬", L"Keeps the card's clock up only while Peussok runs · other programs stay as they are · recommended: on"))
+                                               : fmt(tr(L"드라이버 설정을 바꾸지 못했어요 (%ls)", L"The driver setting could not be changed (%ls)"), bad.c_str());
+            float y = card_row(c, L"\xE945", tr(L"그래픽카드 최대 성능", L"Graphics card at full speed"), d);
+            if (toggle(c.x + c.w - 58, y + 18 - card_more / 2, perf != 0))
+            {
+                const bool on = !perf;
+                bad = vrr_max_perf(on);
+                if (bad.empty()) { perf = on; ini_set(L"max_perf", on ? 1 : 0); }
+                repaint_all();
+            }
+        }
+}
 static void page_generate(Col &c)
 {
     row_right = 66;
@@ -923,46 +1046,6 @@ static void page_generate(Col &c)
         const std::wstring now_name = !now ? std::wstring() : !wcscmp(now, L"low") ? qn[1] : !wcscmp(now, L"medium") ? qn[2] : qn[3];
         int q = segment_row(c, L"\xE7C2", tr(L"VFG 화질", L"VFG quality"), d, qn, shown, 1 << 30, tune.vfg_q == 3 && !now_name.empty() ? qn[0] + tr(L" · 지금 ", L" · now ") + now_name : std::wstring());
         if (q >= 0) set(tune.vfg_q, q == 0 ? 3 : q - 1);
-    }
-    { // 12-09 (1.1.2 dual GPU): only with two graphics cards or more; taken at the next start (video.cpp gpu_pick)
-        static const std::vector<std::wstring> cards = video_gpu_names();
-        if (cards.size() > 1)
-        {
-            heading(c, tr(L"그래픽카드", L"Graphics card"));
-            const std::wstring chosen = ini_text(L"gpu_name", L"");
-            std::vector<std::wstring> names = {tr(L"자동 (모니터가 연결된 카드)", L"Automatic (the card the monitor is on)")};
-            int now = 0;
-            for (const auto &n : cards) { if (n == chosen) now = (int)names.size(); names.push_back(n); }
-            if (!chosen.empty() && now == 0) { now = (int)names.size(); names.push_back(chosen + tr(L" (없음)", L" (not there)")); }
-            std::wstring used;
-            if (IDXGIAdapter1 *a = video_adapter()) { DXGI_ADAPTER_DESC1 d; if (SUCCEEDED(a->GetDesc1(&d))) used = d.Description; }
-            for (const wchar_t *cut : {L"NVIDIA GeForce ", L"AMD Radeon ", L"Intel(R) ", L"NVIDIA ", L"AMD "}) if (used.rfind(cut, 0) == 0) { used = used.substr(wcslen(cut)); break; }
-            row_value = used; // 12-12: the card in use, in green
-            int r = choice_row(c, L"\xE7F4", tr(L"생성할 그래픽카드", L"Card for frame generation"), names, now,
-                               tr(L"바꾸면 다음 실행부터 적용돼요 · 게임은 Windows 그래픽 설정에서 다른 카드로 정하세요", L"Takes effect at the next start · set the game to the other card in Windows graphics settings"));
-            if (r >= 0 && r != now && r <= (int)cards.size()) { ini_set(L"gpu_name", r == 0 ? std::wstring() : cards[(size_t)r - 1]); repaint_all(); }
-        }
-    }
-    { // 12-12 (user): the card's clock kept up while this program runs (vrr.cpp vrr_max_perf), on by default
-        static const bool nv = [] { IDXGIAdapter1 *a = video_adapter(); DXGI_ADAPTER_DESC1 d; return a && SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x10DE; }();
-        if (nv)
-        {
-            heading(c, tr(L"그래픽카드 클럭", L"Graphics card clock"));
-            static volatile LONG perf = -1;
-            static std::wstring bad;
-            if (perf < 0) perf = ini_int(L"max_perf", 1) != 0;
-            row_right = 66;
-            const std::wstring d = bad.empty() ? std::wstring(tr(L"프쏙이 켜져 있는 동안만 그래픽카드 클럭을 높게 유지해요 · 다른 프로그램은 그대로 · 권장: 켬", L"Keeps the card's clock up only while Peussok runs · other programs stay as they are · recommended: on"))
-                                               : fmt(tr(L"드라이버 설정을 바꾸지 못했어요 (%ls)", L"The driver setting could not be changed (%ls)"), bad.c_str());
-            float y = card_row(c, L"\xE945", tr(L"그래픽카드 최대 성능", L"Graphics card at full speed"), d);
-            if (toggle(c.x + c.w - 58, y + 18 - card_more / 2, perf != 0))
-            {
-                const bool on = !perf;
-                bad = vrr_max_perf(on);
-                if (bad.empty()) { perf = on; ini_set(L"max_perf", on ? 1 : 0); }
-                repaint_all();
-            }
-        }
     }
     heading(c, tr(L"지연 · 모델마다 따로 저장", L"Latency (kept per model)"));
     double refresh = num.hz_mhz ? 1000000.0 / num.hz_mhz : 0, share = num.share.get();
@@ -1201,6 +1284,8 @@ static void page_input(Col &c)
     if (button(c.x, c.y, c.w, 36, kind == 2 ? tr(L"창 목록 새로 고침", L"Refresh the window list") : kind == 1 ? tr(L"모니터 다시 찾기", L"Search monitors again") : tr(L"캡처보드 다시 찾기", L"Search for cards again"), false, true, L"\xE72C")) { app_refresh_devices(); app_open(); return; }
     c.y += 44;
     if (!app.problem.empty()) note(c, app.problem, 2, AMBER);
+    gpu_card(c);
+    gpu_clock(c); // 12-17 (user): moved here from the Generation tab
     if (scr)
     {
         // a monitor or a window: nothing to choose, the picture comes as it is shown
