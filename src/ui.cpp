@@ -738,7 +738,7 @@ static bool nr_row(Col &c)
         }
         text(F_BODY, TEXT, c.x + 50, y + 118, 170, 26, A_LEFT, tr(L"피부 부드럽게", L"Softer skin"));
         text(F_BOLD, ACCENT_HI, c.x + c.w - 190, y + 118, 176, 26, A_RIGHT, tune.nr_skin ? fmt(L"%ld%%", tune.nr_skin) : std::wstring(tr(L"끔", L"Off")));
-        n = slider(21, c.x + 44, y + 144, c.w - 58, 0, 100, 50, tune.nr_skin);
+        n = slider(21, c.x + 44, y + 144, c.w - 58, 0, 100, 0, tune.nr_skin);
         if (gui.changed) InterlockedExchange(&tune.nr_skin, n);
         if (gui.released) tuning_save();
     }
@@ -1126,10 +1126,10 @@ static void page_picture(Col &c)
         c.y += 44;
         if (how)
         {
-            std::wstring s = tr(L"DLSS 5 파일(nvngx_dlssnr.dll)은 프쏙 폴더에 들어 있고, 모든 카드(RTX 30 이상)에서 이 파일을 써요.\n\n"
+            std::wstring s = tr(L"DLSS 5 파일(nvngx_dlssnr.dll)은 프쏙 폴더에 들어 있어요. 모든 그래픽카드가 이 파일을 써요. RTX 50에서 NVIDIA 원본 파일을 쓰고 싶으면 프로그램 폴더 안 nr-original 폴더에 넣으세요.\n\n"
                                 L"파일이 없어졌다면 프쏙을 다시 받아서 그 파일을 Peussok.exe가 있는 폴더에 넣으세요. 다음에 켤 때 바로 써요. (아래 '프로그램 폴더 열기')\n\n"
                                 L"출처를 모르는 파일은 넣지 마세요. 최신 NVIDIA 드라이버가 필요해요.",
-                                L"The DLSS 5 file (nvngx_dlssnr.dll) comes with PEUSSOK and is used on every card (RTX 30 and newer).\n\n"
+                                L"The DLSS 5 file (nvngx_dlssnr.dll) comes with PEUSSOK. Every card uses this file. To use NVIDIA's original file on an RTX 50 card, put it in the nr-original folder inside the program folder.\n\n"
                                 L"If it is missing, download PEUSSOK again and put that file in the folder of Peussok.exe. It is used on the next start (Open program folder below).\n\n"
                                 L"Do not use files of unknown origin. Needs a current NVIDIA driver.");
             float th = std::ceil(d_height(F_SMALL, s, c.w - 8)) + 4;

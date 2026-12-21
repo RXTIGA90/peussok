@@ -31,7 +31,7 @@ struct Tuning
     volatile LONG overlay = 0;     // 12-11: see-through HUD protection (the Orin NX rule), off unless asked
     volatile LONG repair = 0;      // trial: motion check of made pictures (faces)
     volatile LONG early = 0;       // start before the last lines are there: 0 no, 1 up to 20%, 2 up to 32% of the picture is guessed
-    volatile LONG nr = 0, nr_style = 0, nr_power = 100, nr_size = 1, nr_layers = 2, nr_detail = 100, nr_tone = 100, nr_keep = 0, nr_skin = 50, nr_steady = 90, nr_fast = 1, nr_order = 0; // trial: DLSS 5; style 0 its own, 1 natural, 2 cinematic; strength %; size 0 720, 1 1080 lines, 2 as the picture
+    volatile LONG nr = 0, nr_style = 0, nr_power = 100, nr_size = 1, nr_layers = 2, nr_detail = 100, nr_tone = 100, nr_keep = 0, nr_skin = 0, nr_steady = 90, nr_fast = 0, nr_order = 0; // trial: DLSS 5; style 0 its own, 1 natural, 2 cinematic; strength %; size 0 720, 1 1080 lines, 2 as the picture
     volatile LONG hdr_in = 0;        // P010 read as HDR10 (PQ, BT.2020) (1). 0: as an ordinary picture: the GC573 already turns a console's HDR into SDR
     volatile LONG hdr = 0, hdr_white = 200, hdr_boost = 50; // HDR output; brightness of ordinary white in nits, how far highlights go (% of the way to the monitor's peak)
     volatile LONG text = 1;        // text protection: works from the third picture a text is on screen

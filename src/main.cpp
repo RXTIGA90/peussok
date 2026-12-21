@@ -194,6 +194,16 @@ void tuning_load()
         if (tune.vfg_q == 1) InterlockedExchange(&tune.vfg_q, 3);
         ini_set(L"vfgq_v2", 1);
     }
+    // 12-21 (user): DLSS 5 like the comparison with others: no skin softening (the auto mask off, real skin), no fast mode (it moved
+    // last frame's change with the motion, shading swam off moving shadows). Once; a choice made after this stays.
+    if (!global_protect() && !ini_int(L"nr_v2", 0))
+    {
+        InterlockedExchange(&tune.nr_skin, 0);
+        InterlockedExchange(&tune.nr_fast, 0);
+        ini_set(L"nr_skin", 0);
+        ini_set(L"nr_fast", 0);
+        ini_set(L"nr_v2", 1);
+    }
     // 1.1.1 (12-05, user): the making time got its own card (bit 11) beside latency; it shows where latency was shown
     if (!ini_int(L"cards_v2", 0))
     {
