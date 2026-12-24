@@ -186,6 +186,7 @@ PC에서 프쏙만 켤 때 기준입니다. 30 → 60은 30fps 게임을 60fps�
 
 - 같은 PC에서 게임도 하면 더 좋은 GPU가 필요합니다.
 - 내부에서 확인한 결과입니다. 실제 성능은 PC에 따라 다를 수 있습니다.
+- GPU별 자세한 결과는 [GPU 사양표](https://rxtiga90.github.io/spec.html)에 있습니다.
 
 시험한 환경: RTX 5080 + AVerMedia GC573 (4K), RTX 3070 (1080p, 144Hz 모니터), 저렴한 USB 캡처보드 (1080p 30fps), RX 6600·RTX 3050 Ti Laptop (벤치마크).
 다른 캡처보드·그래픽카드에서 써 보시고 [Issues](https://github.com/RXTIGA90/peussok/issues)에 결과를 알려 주시면 큰 도움이 됩니다.

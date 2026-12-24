@@ -186,6 +186,7 @@ For a PC that runs only PEUSSOK. 30 → 60 means a 30 fps game shown at 60 fps.
 
 - Running the game on the same PC needs a faster GPU.
 - These are results from our own internal checks. Actual performance may vary from PC to PC.
+- Detailed results for each GPU: [GPU table (Korean)](https://rxtiga90.github.io/spec.html)
 
 Tested on: RTX 5080 + AVerMedia GC573 (4K), RTX 3070 (1080p, 144 Hz monitor), a cheap USB capture card (1080p 30 fps), RX 6600 and RTX 3050 Ti Laptop (benchmark).
 If you try other capture cards or graphics cards, please share your results in [Issues](https://github.com/RXTIGA90/peussok/issues).
