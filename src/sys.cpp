@@ -94,13 +94,53 @@ struct Nvml
 };
 static Nvml nvml;
 // 12-03: for gpu_wake (gpuwake.cpp), from its own thread: an NVML handle of its own, opened on first use
+static bool km_clock(float &mhz, float &max_mhz);
+// AMD's driver answers 0 MHz to Windows (seen on a Radeon of a Ryzen 9000); its own library (atiadlxx.dll, part of the driver) has
+// the clock. It has no highest clock that is really reached, so that is the highest one seen; gpuwake.cpp loads the card once for it.
+static bool amd_clock(float &mhz, float &max_mhz)
+{
+    struct Sensor { int supported, value; };
+    struct Log { int size; Sensor s[256]; };
+    static int(*read)(void *, int, Log *);
+    static void *ctx;
+    static int count;
+    static volatile LONG seen;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID *) -> BOOL {
+        DXGI_ADAPTER_DESC d{};
+        if (!video_adapter() || FAILED(video_adapter()->GetDesc(&d)) || d.VendorId != 0x1002) return TRUE;
+        HMODULE m = LoadLibraryExW(L"atiadlxx.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        int(*create)(void *(__stdcall *)(int), int, void **) = nullptr;
+        int(*number)(void *, int *) = nullptr;
+        if (!m) return TRUE;
+        entry(create, m, "ADL2_Main_Control_Create");
+        entry(number, m, "ADL2_Adapter_NumberOfAdapters_Get");
+        entry(read, m, "ADL2_New_QueryPMLogData_Get");
+        if (!create || !number || !read || create([](int n) -> void * { return malloc((size_t)n); }, 1, &ctx) || number(ctx, &count)) read = nullptr;
+        return TRUE; }, nullptr, nullptr);
+    if (!read) return false;
+    int best = 0;
+    for (int i = 0; i < count && i < 32; i++) // one entry per output of a card; the fastest one (a processor's own graphics beside the card is slower)
+    {
+        Log l{};
+        if (!read(ctx, i, &l) && l.s[1].supported) best = std::max(best, l.s[1].value); // 1: the graphics clock, MHz
+    }
+    if (best <= 0) return false;
+    if (best > seen) InterlockedExchange(&seen, best);
+    mhz = (float)best;
+    max_mhz = (float)seen;
+    return true;
+}
 bool sys_gpu_clock(float &mhz, float &max_mhz)
 {
     static Nvml n;
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID p, PVOID *) -> BOOL { static_cast<Nvml *>(p)->open(info.gpu); return TRUE; }, &n, nullptr);
     unsigned v = 0, m = 0;
-    if (!n.dev || !n.clock || !n.max_clock || n.clock(n.dev, 0, &v) || n.max_clock(n.dev, 0, &m) || !m) return false;
+    // 12-23 (RX 6600: FSR 3.1 at 35 ms and the card 17-27% busy, RIFE 4K 10.8 ms at 2x but 6.5 ms at 3x): the clock was read from
+    // NVIDIA's library only, so a card of another maker was never woken. Now the clock Task Manager shows.
+    if (!n.dev) return amd_clock(mhz, max_mhz) || km_clock(mhz, max_mhz);
+    if (!n.clock || !n.max_clock || n.clock(n.dev, 0, &v) || n.max_clock(n.dev, 0, &m) || !m) return false;
     mhz = (float)v;
     max_mhz = (float)m;
     return true;
@@ -121,6 +161,15 @@ static void km_open(LUID l)
     entry(km_query, g, "D3DKMTQueryAdapterInfo");
     KmAdapter a = {l, 0};
     if (open && km_query && open(&a) >= 0) km_handle = a.handle;
+}
+static bool km_clock(float &mhz, float &max_mhz)
+{
+    KmNode n{};
+    KmQuery q = {km_handle, 61, &n, sizeof n};
+    if (!km_handle || !km_query || km_query(&q) < 0 || !n.freq || !n.max) return false;
+    mhz = (float)((double)n.freq / 1e6);
+    max_mhz = (float)((double)n.max / 1e6);
+    return true;
 }
 static void km_read(SysLive &s)
 {

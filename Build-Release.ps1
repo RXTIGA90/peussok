@@ -54,6 +54,9 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $portable, [IO.Compression.CompressionLevel]::Optimal, $true)
 "portable: {0:N0} MB" -f ((Get-Item $portable).Length / 1MB)
 
+# 12-23: the installer has the version in its own files; 1.1.8 to 1.2.0 were still shown as 1.1.1 in the list of installed apps
+foreach ($f in 'Setup.cs', 'Uninstall.cs') { if (-not (Select-String -Path "$root\installer\$f" -SimpleMatch "$V.0" -Quiet)) { throw "installer\$f is not version $V" } }
+if (-not (Select-String -Path "$root\installer\Setup.cs" -SimpleMatch "Version = `"$V`"" -Quiet)) { throw "installer\Setup.cs is not version $V" }
 # 4. installer: the same folder without portable.txt; the VFG runtime as "nvidia-vfg\" (it goes to %LOCALAPPDATA%\Peussok)
 $inst = Join-Path $b 'stage\install'
 New-Item -ItemType Directory -Force $inst | Out-Null

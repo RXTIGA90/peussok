@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "engine.h"
+#include "nr.h"
+#include <dxgi.h>
 
 const ModelInfo models[] = {
     {9, FAMILY_VFG, L"NVIDIA VFG", L"", 4, 5, true, true},
@@ -63,7 +65,13 @@ std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
               get(fn_import, prefix + "_ctx_import") && get(fn_generate, prefix + "_ctx_generate") && get(fn_ctx_destroy, prefix + "_ctx_destroy") &&
               get(fn_error, m.family == FAMILY_RIFE ? "pk_gpu_bench_error" : prefix + "_error");
     fn_flow = nullptr;
-    if (m.family == FAMILY_RIFE) get(fn_flow, prefix + "_ctx_set_flow");
+    fn_protect_want = nullptr; fn_protect = nullptr; fn_flow_size = nullptr; fn_import_flow = nullptr;
+    if (m.family == FAMILY_RIFE)
+    {
+        get(fn_flow, prefix + "_ctx_set_flow");
+        get(fn_protect_want, prefix + "_ctx_protect_want"); get(fn_protect, prefix + "_ctx_protect");
+        get(fn_flow_size, prefix + "_ctx_flow_size"); get(fn_import_flow, prefix + "_ctx_import_flow");
+    }
     if (!ok) return "engine exports missing";
     std::wstring dir = folder() + L"\\" + m.dir;
     if (m.family == FAMILY_FSR3)
@@ -116,7 +124,7 @@ std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
     }
     else
     {
-        if (m.family == FAMILY_DLSSG) { dir = dlssg_folder(); dlssg_ampere_prepare(dir); } // RTX 30 (dlssg_ampere.cpp)
+        if (m.family == FAMILY_DLSSG) { dir = dlssg_folder(); dlssg_ampere_prepare(dir); if (nr_built()) nr_before_dlssg(); } // RTX 30 (dlssg_ampere.cpp)
         void *(*c)(int, const wchar_t *, int, int, uint8_t *) = nullptr;
         if (get(c, prefix + "_ctx_create")) ctx = c(m.family, dir.c_str(), w, h, id);
         if (m.family == FAMILY_DLSSG) dlssg_ampere_report(); // the kernels are loaded with the context; again on close
@@ -231,6 +239,24 @@ int nvidia_rtx()
                 int n = _wtoi(p + 4);
                 best = wcsstr(d.DeviceString, L"Quadro") ? 20 : n >= 2000 && n < 10000 ? n / 1000 * 10 : 1;
             }
+        }
+        // 12-22 (user, an RTX 3050 Ti laptop: VFG and DLSS FG "NVIDIA RTX only"): in a laptop the screen hangs on the graphics of the
+        // CPU and Windows does not list the RTX card as a display device. The list of graphics cards has it.
+        IDXGIFactory1 *f = nullptr;
+        if (!best && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))))
+        {
+            IDXGIAdapter1 *a = nullptr;
+            for (UINT i = 0; f->EnumAdapters1(i, &a) == S_OK; i++)
+            {
+                DXGI_ADAPTER_DESC1 x{};
+                a->GetDesc1(&x);
+                a->Release();
+                const wchar_t *p = x.VendorId == 0x10DE ? wcsstr(x.Description, L"RTX ") : nullptr;
+                if (!p) continue;
+                const int n = _wtoi(p + 4), g = wcsstr(x.Description, L"Quadro") ? 20 : n >= 2000 && n < 10000 ? n / 1000 * 10 : 1;
+                if (g > best) best = g;
+            }
+            f->Release();
         }
         return best;
     }();

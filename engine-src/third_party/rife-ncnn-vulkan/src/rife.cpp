@@ -27,6 +27,7 @@
 
 #include "rife_ops.h"
 #include "rife_fused.h"
+#include "rife_protect.h"
 
 DEFINE_LAYER_CREATOR(Warp)
 #include "rife_tagged_cache.h"
@@ -64,6 +65,9 @@ RIFE::~RIFE()
         delete rife_postproc4;
         delete rife_down;
         delete rife_tail;
+        delete rife_small;
+        delete rife_cells;
+        delete rife_flowout;
         delete rife_postproc;
         delete rife_flow_tta_avg;
         delete rife_flow_tta_temporal_avg;
@@ -328,6 +332,17 @@ int RIFE::load(const std::string& modeldir)
             pipe = new ncnn::Pipeline(vkdev);
             pipe->set_optimal_local_size_xyz(8, 8, 1);
             if (compile_spirv_module(text, size, opt, code) || pipe->create(code.data(), code.size() * 4, none)) { delete pipe; pipe = nullptr; }
+        }
+        const char* text[3] = {rife_small_comp, rife_cells_comp, rife_flowout_comp};
+        const int size[3] = {(int)sizeof(rife_small_comp) - 1, (int)sizeof(rife_cells_comp) - 1, (int)sizeof(rife_flowout_comp) - 1};
+        ncnn::Pipeline** pipes[3] = {&rife_small, &rife_cells, &rife_flowout};
+        for (int i = 0; i < 3; i++) // 12-23: failing here only leaves the protection out
+        {
+            std::vector<uint32_t> code;
+            ncnn::Pipeline* pipe = new ncnn::Pipeline(vkdev);
+            pipe->set_optimal_local_size_xyz(8, 8, 1);
+            if (compile_spirv_module(text[i], size[i], opt, code) || pipe->create(code.data(), code.size() * 4, none)) { delete pipe; pipe = nullptr; }
+            *pipes[i] = pipe;
         }
     }
 

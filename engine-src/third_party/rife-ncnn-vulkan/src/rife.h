@@ -3,6 +3,8 @@
 #ifndef RIFE_H
 #define RIFE_H
 
+#include <vector>
+#include <cstdint>
 #include <string>
 #include <stdint.h>
 struct RifeTaggedCache;
@@ -36,6 +38,12 @@ public:
     // 11-18 internal GPU path: BGRA frames already on the GPU (D3D11 shared texture imported in Vulkan).
     int process_v4_gpu(const ncnn::VkMat& a,const ncnn::VkMat& b,float t,ncnn::VkMat& packed,uint64_t aid,uint64_t bid) const;
     ncnn::VulkanDevice* device() const { return vkdev; }
+    // 12-23 rife_protect.h. protect_want: bit 0 the cells, bit 1 the motion for a shared texture; from the next process_v4_gpu on.
+    int protect_want = 0;
+    mutable std::vector<uint32_t> cells; // of the last pair: same | fit << 8; empty: not measured
+    mutable int cells_w = 0, cells_h = 0, motion_w = 0, flow_w = 0, flow_h = 0; // flow_w 0: no motion written
+    mutable uint64_t cells_a = 0, cells_b = 0;
+    ncnn::VkMat* protect_flow() const; // flow_w x 2 flow_h, 8 bytes each
     bool flow_half = false;
     // 1.6.5: flow size relative to the image when flow_half is set (0.5 UHD, 0.75 QHD; padding 64 / 128).
     float flow_scale = 0.5f;
@@ -56,6 +64,7 @@ private:
     ncnn::Pipeline* rife_postproc4 = nullptr; // BGRA output (tagged path)
     ncnn::Pipeline* rife_down = nullptr; // 2.4.0 GPU path: bytes -> flow network input (rife_fused.h)
     ncnn::Pipeline* rife_tail = nullptr; // 2.4.0 GPU path: warp and blend to bytes (rife_fused.h)
+    ncnn::Pipeline *rife_small = nullptr, *rife_cells = nullptr, *rife_flowout = nullptr; // 12-23 rife_protect.h
     ncnn::Pipeline* rife_flow_tta_avg;
     ncnn::Pipeline* rife_flow_tta_temporal_avg;
     ncnn::Pipeline* rife_out_tta_temporal_avg;

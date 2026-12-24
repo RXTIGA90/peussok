@@ -674,7 +674,8 @@ static void watch()
     static LONG64 made;
     ULONGLONG now = GetTickCount64();
     if (video_lost()) guard_restart("the graphics device is gone");
-    if (video_stuck_seconds() > std::max(1.5, num.generate.get() * 0.008)) guard_restart("a picture is stuck in the engine");
+    if (video_stuck_seconds() > (bench_running ? 12.0 : std::max(1.5, num.generate.get() * 0.008))) // 12-23: a card out of memory takes seconds for a picture; in the benchmark that is a result ("too slow"), not a fault
+        guard_restart("a picture is stuck in the engine");
     if (num.engine_state != 1) loading = 0;
     else if (!loading) loading = now;
     else if (now - loading > 60000) guard_restart("the engine does not finish loading");
@@ -686,10 +687,28 @@ static void watch()
 }
 // 1.1.2: the overlay follows the game window (also on the 66 ms timer, so it keeps up while the window is moved)
 static void overlay_step() { RECT none{}; overlay_tick(app.overlay && screen.running(), screen.running() ? screen.area() : none); }
+// 12-23 (user: "켜 줘"; RX 6600, FSR 3.1 1080p: 65-74 of 180 pictures lost at the clock AMD's driver chose, none while kept busy):
+// with FSR a card of another maker is kept at its clock as long as pictures are made. Not with RIFE: it got slower beside it.
+static void hold_step()
+{
+    static LONG64 made;
+    static ULONGLONG made_at;
+    static bool held;
+    if (bench_running) { held = false; made_at = 0; return; } // the benchmark switches it itself
+    const ULONGLONG now = GetTickCount64();
+    if (num.made_count != made) { made = num.made_count; made_at = now; }
+    const int family = num.engine_state == 2 && num.engine_model >= 0 ? model_by_id(num.engine_model)->family : -1;
+    const bool on = tune.on && app.signal && (family == FAMILY_FSR3 || family == FAMILY_AMDFG) && made_at && now - made_at < 10000 && gpu_hold_possible();
+    if (on == held) return;
+    held = on;
+    gpu_hold(on);
+    logf("gpu-hold: %s", on ? "on with FSR" : "off");
+}
 static void tick()
 {
     count_rates();
     watch();
+    hold_step();
     watch_above();
     bool signal = ms_of(qpc() - num.last_arrival) < 1500 && num.captured > 0;
     if (signal != app.signal) { app.signal = signal; logf("app: signal %d", signal); if (!signal) video_no_signal(); }
@@ -942,6 +961,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     }
     wchar_t fake[32]; // tests: no capture card, no sound, no visible window
     bool testing = GetEnvironmentVariableW(L"PKAPP_FAKE", fake, 32) != 0;
+    { wchar_t e[4]; if (GetEnvironmentVariableW(L"PKAPP_HOLD", e, 4) && e[0] == L'2') gpu_hold(true); } // tests
     if (!testing) audio_start();
     sys_start();
     bench_load();
@@ -976,7 +996,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     app.testing = testing;
     SetTimer(app.window, 1, 250, nullptr);
     SetTimer(app.window, 2, 66, nullptr);
-    if (wcsstr(cmd, L"--bench")) { app.bench_page = true; app_bench(wcsstr(cmd, L"--bench-full") != nullptr); app_screen_changed(); }
+    if ((guard_recovered() || guard_unclean()) && !testing && bench_part_there()) { capture.close(); screen.close(); if (bench_resume()) { app.bench_page = true; app_screen_changed(); } }
+    else bench_part_drop(); // closed or ended by the person: not wanted any more
+    if (wcsstr(cmd, L"--bench") && !bench_running) { app.bench_page = true; app_bench(wcsstr(cmd, L"--bench-full") != nullptr); app_screen_changed(); }
     { // tests: PKAPP_REC = "start seconds", records from then on for that long
         wchar_t v[32];
         if (GetEnvironmentVariableW(L"PKAPP_REC", v, 32))

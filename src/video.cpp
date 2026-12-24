@@ -6,6 +6,7 @@
 #include "vrr.h"
 #include "bench.h"
 #include "nr.h"
+#include "hudlayer.h"
 #include "hdr.h"
 #include "rec.h"
 #include "overlay.h"
@@ -111,15 +112,29 @@ static const char hud_src[] =
     " bool quiet=rd>=2.0*me;bool core=CellR[id.xy].x>0&&dens>=8&&m>=0.3*max(1.0,n-s)&&quiet;uint mem=Mem[id.xy];mem=core?15u:(mem?mem-1u:0u);Mem[id.xy]=mem;ActOut[id.xy]=(core||(mem>0&&rd>=24&&quiet))?1u:0u;}"
     "RWTexture2D<float> BlockOut:register(u0);"
     "[numthreads(8,8,1)]void cs_block(uint3 id:SV_DispatchThreadID){if(id.x>=CW||id.y>=CH)return;float o=0;[unroll]for(int y=-5;y<=5;y++)[unroll]for(int x=-5;x<=5;x++){int2 p=clamp(int2(id.xy)+int2(x,y),int2(0,0),int2(CW-1,CH-1));if(ActR[p])o=max(o,saturate((6.0-length(float2(x,y)))/3.0));}BlockOut[id.xy]=o;}"
-    "cbuffer F:register(b2){uint useHud;uint useText;uint useFix;uint textClamp;float2 full;float2 fpad2;float4 fx;};Texture2D<float> OvW:register(t12);Texture2D<float2> FixM:register(t10);Texture2D<float2> FixW:register(t11);Texture2D<float4> Prev:register(t8);Texture2D<float> BlockR:register(t9);"
-    "float4 ps_compose(float4 p:SV_Position):SV_Target{int2 q=int2(p.xy);if(useHud&&MapR[q])return float4(Org[q].rgb,1);float3 g=Gen[q].rgb;"
-    " if(useFix){float2 u=p.xy/full;float2 gs;FixW.GetDimensions(gs.x,gs.y);int2 n=int2(u*gs);float w=FixW.SampleLevel(lin,u,0).x;if(w>0.01){float2 f=FixM[n];float k=FixW[n].y,T=fx.x;float3 a=Prev.SampleLevel(lin,(p.xy-T*f)/full,0).rgb,b=Org.SampleLevel(lin,(p.xy+(1.0-T)*f)/full,0).rgb;g=lerp(g,k<0.25?lerp(a,b,T):k<0.75?a:b,w);}}"
+    "cbuffer F:register(b2){uint useHud;uint useText;uint useFix;uint textClamp;float2 full;float2 fpad2;float4 fx;float4 popBox;float4 popOpt;};Texture2D<float4> Rf:register(t13);Texture2D<float> HudA:register(t14),HudB:register(t15);Texture2D<float> OvW:register(t12);Texture2D<float2> FixM:register(t10);Texture2D<float2> FixW:register(t11);Texture2D<float4> Prev:register(t8);Texture2D<float> BlockR:register(t9);"
+    // how much the place p of an original belongs to something that stands on the screen: HUD, a stroke of a protected text, see-through HUD
+    "float held(float2 p){int2 c=clamp(int2(p),int2(0,0),int2(full)-1);if(useHud&&MapR[c])return 1;float w=0;"
+    " if(useText){float b=BlockR.SampleLevel(lin,p/(float2(CW,CH)*4.0*STEP),0);if(b>0.0&&(Bits[min(c/(int)STEP,int2(DW,DH)-1)]&2u)){float3 d=abs(Prev[c].rgb-Org[c].rgb);w=b*saturate((0.10-max(d.r,max(d.g,d.b)))/0.05);}}"
+    " if(fpad2.x>0.5)w=max(w,OvW.SampleLevel(lin,p/full,0));return w;}"
+    "float4 ps_compose(float4 p:SV_Position):SV_Target{int2 q=int2(p.xy);float pt=0;"
+    // a replaced panel: before and after everything else, or the averages below would mix the old letters in again
+    " if(popOpt.x>0.5){float2 l=p.xy-popBox.xy,h=popBox.zw-p.xy;if(popBox.x<=0)l.x=1e9;if(popBox.y<=0)l.y=1e9;if(popBox.z>=full.x)h.x=1e9;if(popBox.w>=full.y)h.y=1e9;"
+    "  pt=saturate(min(min(l.x,l.y),min(h.x,h.y))/popOpt.y);if(popOpt.w>0.5&&pt>0)return float4(lerp(Org[q].rgb,float3(1,0.8,0),0.35),1);if(pt>=1)return float4(Org[q].rgb,1);}"
+    " if(useHud&&MapR[q])return float4(Org[q].rgb,1);float3 g=Gen[q].rgb;"
+    // RIFE made this pixel from the older original at p+f.xy (share m) and the newer at p+f.zw. Where one of these lies on the HUD but
+    // p does not, a piece of the HUD was dragged here: made again from the other one, or from the originals in place when both do.
+    " if(popOpt.z>0.5){uint2 rs;Rf.GetDimensions(rs.x,rs.y);float2 u=p.xy/full;float hh=rs.y*0.5,y=clamp(u.y*hh,0.5,hh-0.5)/rs.y;float4 f=Rf.SampleLevel(lin,float2(u.x,y),0);"
+    "  if(max(max(abs(f.x),abs(f.y)),max(abs(f.z),abs(f.w)))>1.0){float2 pa=p.xy+f.xy,pb=p.xy+f.zw;float wa=held(pa),wb=held(pb);if(max(wa,wb)>0.02){"
+    "   float m=Rf.SampleLevel(lin,float2(u.x,y+0.5),0).x,ua=m*(1-wa),ub=(1-m)*(1-wb),k=ua+ub;float3 a=Prev.SampleLevel(lin,pa/full,0).rgb,b=Org.SampleLevel(lin,pb/full,0).rgb;"
+    "   float3 r=lerp((Prev[q].rgb+Org[q].rgb)*0.5,(a*ua+b*ub)/max(k,1e-4),saturate(k*4.0));float w=saturate(max(m*wa,(1-m)*wb)*4.0);if(popOpt.w>0.5&&w>0.3)return float4(1,0,1,1);g=lerp(g,r,w);}}}"
+    " if(useFix){float2 u=p.xy/full;float2 gs;FixW.GetDimensions(gs.x,gs.y);int2 n=int2(u*gs);float w=FixW.SampleLevel(lin,u,0).x;if(w>0.01&&fx.z>0.5){float h=0;[loop]for(int i=0;i<25;i++){float2 z=u+(float2(i%5,i/5)-2)*8/full;h=max(h,max(HudA.SampleLevel(lin,z,0),HudB.SampleLevel(lin,z,0)));}if(fx.z>1.5){return float4(h,w,0,1);}w*=1-smoothstep(0.1,0.4,h);}if(w>0.01){float2 f=FixM[n];float k=FixW[n].y,T=fx.x;float3 a=Prev.SampleLevel(lin,(p.xy-T*f)/full,0).rgb,b=Org.SampleLevel(lin,(p.xy+(1.0-T)*f)/full,0).rgb;g=lerp(g,k<0.25?lerp(a,b,T):k<0.75?a:b,w);}}"
     " if(useText){int2 e=q/(int)STEP;float wt=BlockR.SampleLevel(lin,p.xy/(float2(CW,CH)*4.0*STEP),0);if(wt>0.0){float3 a=Prev[q].rgb,b=Org[q].rgb,v=abs(a-b);bool near=false;"
     "  if(max(v.r,max(v.g,v.b))<=6.0/255.0){[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++)near=near||(Bits[clamp(e+int2(x,y),int2(0,0),int2(DW-1,DH-1))]&2u);}"
     "  float3 lo=min(a,b),hi=max(a,b);if(!near&&textClamp==2u){[unroll]for(int y=-2;y<=2;y++)[unroll]for(int x=-2;x<=2;x++){int2 r=clamp(q+int2(x,y)*2,int2(0,0),int2(full)-1);float3 c=Prev[r].rgb,d=Org[r].rgb;lo=min(lo,min(c,d));hi=max(hi,max(c,d));}}"
     "  g=lerp(g,near?(a+b)*0.5:(textClamp?clamp(g,lo-8.0/255.0,hi+8.0/255.0):g),wt);}}"
-    " if(fpad2.x>0.5){float w=OvW.SampleLevel(lin,p.xy/full,0);if(w>0.0){if(fpad2.x>1.5&&w>0.3)return float4(1,0,1,1);float3 o1=Prev[q].rgb,o2=Org[q].rgb,od=abs(o1-o2);if(fpad2.y>0.5)w*=saturate((0.30-max(od.r,max(od.g,od.b)))/0.12);g=lerp(g,(o1+o2)*0.5,w);}}"
-    " return float4(g,1);}";
+    " if(fpad2.x>0.5){float w=OvW.SampleLevel(lin,p.xy/full,0);if(w>0.0){if(fpad2.x>1.5&&w>0.3)return float4(1,0,1,1);float3 o1=Prev[q].rgb,o2=Org[q].rgb,od=abs(o1-o2);if(fpad2.y>0.5)w*=saturate((fx.y-max(od.r,max(od.g,od.b)))/(0.4*fx.y));g=lerp(g,(o1+o2)*0.5,w);}}"
+    " return float4(pt>0?lerp(g,Org[q].rgb,pt):g,1);}";
 // 12-10 (test, PKAPP_OVERLAY=1, 2 shows it in magenta): see-through HUD (a mini map, a panel over the game) changes colour with the
 // picture behind it, so the HUD protection above (pixels that keep their colour) does not see it, and a made picture drags its
 // lines and its face along with the background. The rule of the Orin NX build (user's own, handover 12-10): an edge that stays
@@ -308,11 +323,20 @@ static bool have_multi, have_nr;
 
 // capture side
 static int cur = -1, prev = -1, next_out, next_set;
+static volatile bool hl_used; // the engine reads the originals without their moving HUD
 static uint64_t ids[INPUTS], next_id;
 // 12-07: motion vectors for AMD FSR FG (a shared R16G16_FLOAT texture, engine slot 5) and which pair the motion search last saw
 static ID3D11Texture2D *mv_tex;
 static ID3D11UnorderedAccessView *mv_uav;
 static HANDLE mv_nt;
+// 12-23 (user: letters break with RIFE on an RX 6600; solved before on the user's Jetson build): RIFE's motion and mask for the
+// protections, RIFE only (the other models do not tell their motion). Text: a panel replaced between two originals comes from the
+// newer one (pop_rule, pop_box). HUD, text and see-through HUD: pieces RIFE dragged out of them are taken out (rf_s).
+static ID3D11Texture2D *rf_tex;
+static ID3D11ShaderResourceView *rf_s;
+static int pop_rule, pop_box[4];
+static bool rf_now; // rf_s belongs to the made picture
+static int rife_protect_mode() { static const int m = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"PKAPP_RIFE_PROTECT", v, 4) ? _wtoi(v) : 1; }(); return m; } // tests: 0 off, 2 shown in colour, 3 only the panels, 4 only the pieces
 static ID3D11Texture2D *dp_tex; // 12-07 evening: the depth made from the motion (extra_depth_out), slot 6
 static ID3D11UnorderedAccessView *dp_uav;
 static HANDLE dp_nt;
@@ -1098,12 +1122,43 @@ static double sample_difference(const std::vector<uint8_t> &a, const std::vector
     for (size_t i = fmt.pixel == Pixel::p010 ? 1 : 0; i < a.size(); i += 32, n++) sum += (unsigned)abs((int)a[i] - (int)b[i]);
     return (double)sum / (double)n;
 }
+// 12-24 (demo video: four fast turns counted as cuts, 0.78-0.96 as a whole): near and far things and the sides of a turn go at their own
+// speeds. The same in 6 x 4 parts, each with its own shift: those turns 0.43-0.49, five real cuts 0.64-0.79, 120 pairs of other scenes 0.59 at least
+static double parts_ratio(const std::vector<float> &a, const std::vector<float> &b, int gw, int gh)
+{
+    if (gw < 24 || gh < 16) return 1;
+    double fit = 0, still = 0;
+    for (int py = 0; py < 4; py++)
+        for (int px = 0; px < 6; px++)
+        {
+            const int y0 = gh * py / 4, y1 = gh * (py + 1) / 4, x0 = gw * px / 6, x1 = gw * (px + 1) / 6, area = (y1 - y0) * (x1 - x0);
+            float best = 1e9f, zero = 0;
+            for (int dy = -5; dy <= 5; dy++)
+                for (int dx = -gw / 10; dx <= gw / 10; dx++)
+                {
+                    const int ya = std::max(y0, -dy), yb = std::min(y1, gh - dy), xa = std::max(x0, -dx), xb = std::min(x1, gw - dx);
+                    if (ya >= yb || xa >= xb || (yb - ya) * (xb - xa) * 2 < area) continue;
+                    float s = 0;
+                    for (int y = ya; y < yb; y++)
+                    {
+                        const float *p = &a[(size_t)y * gw], *q = &b[(size_t)(y + dy) * gw + dx];
+                        for (int x = xa; x < xb; x++) s += fabsf(p[x] - q[x]);
+                    }
+                    s /= (float)((yb - ya) * (xb - xa));
+                    if (!dx && !dy) zero = s;
+                    best = std::min(best, s);
+                }
+            fit += best * area;
+            still += zero * area;
+        }
+    return still > 0.5 * gw * gh ? fit / still : 1;
+}
 // 12-08 (sample video: the camera standing, then turning fast at once): the first turning pair changed more than 2.2x the usual
 // and counted as a cut, so no picture was made there (the real one between: 0.23 off, where a made one is 0.13-0.17). A turn moves
 // the whole picture: the samples, in blocks of 32 x 32 pixels, shifted by up to an eighth of the width and 3 blocks up or down,
 // then fit much better than unshifted (0.59-0.68 in that turn); two different scenes 0.84 at best (60 pairs of the sample), so under
 // 0.75 a jump is a turn. Returns best shifted / unshifted difference (1: no help).
-static double pan_ratio(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
+static double pan_ratio(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, double *parts)
 {
     // two kinds of samples: every eighth line of the picture (capture card, memory), or the picture made 8x smaller on the card (BGRA)
     const bool small = W >= 256 && H >= 128 && a.size() == (size_t)(W / 8) * (H / 8) * 4;
@@ -1128,6 +1183,7 @@ static double pan_ratio(const std::vector<uint8_t> &a, const std::vector<uint8_t
             ga[(size_t)gy * gw + gx] = (float)sa / per;
             gb[(size_t)gy * gw + gx] = (float)sb / per;
         }
+    *parts = parts_ratio(ga, gb, gw, gh);
     const int rx = gw / 8, ry = 3;
     double zero = 0, best = 1e9;
     for (int dy = -ry; dy <= ry; dy++)
@@ -1188,6 +1244,7 @@ static bool change_format(const VideoFormat &f)
     AcquireSRWLockExclusive(&item_lock.l);
     item_count = 0;
     ReleaseSRWLockExclusive(&item_lock.l);
+    hl_used = false;
     AcquireSRWLockExclusive(&gl.l);
     free_textures(0, TEXTURES);
     have_multi = have_nr = false;
@@ -1567,6 +1624,14 @@ static int shown_of(int slot)
     if (slot >= INPUTS && (slot < SPARE0 || slot >= MULTI0)) return slot;
     return have_nr && raw_used[raw_of(slot)] ? NRO0 + raw_of(slot) : slot;
 }
+// The original behind a picture that is shown, as the game drew it (without DLSS 5); -1: it is not there any more.
+static bool raw_changed[INPUTS + 2]; // DLSS 5 "before generation" wrote over it
+static int plain_of(int shown)
+{
+    int k = shown >= NRO0 && shown < NRM0 ? shown - NRO0 : shown < INPUTS ? shown : shown >= SPARE0 && shown < MULTI0 ? raw_of(shown) : -1;
+    if (k < 0 || k >= INPUTS + 2) return -1;
+    return raw_changed[k] ? NRO0 + k : k < INPUTS ? k : SPARE0 + k - INPUTS;
+}
 static ID3D11ShaderResourceView *original_view(int slot) { return srvTex[slot]; }
 // 1 to 5: 0.75, 1, 1.25, 1.5 and 2 layers. Above 1 the second layer is mixed in.
 struct NrStep { int layers; float power, blend; };
@@ -1599,12 +1664,95 @@ static int nr_finish(int t, int a, int b, float f, UINT64 owe = 0)
     debug_wait(1, ms_of(qpc() - w0));
     return done ? NRM0 + turn : t;
 }
+// 12-22 (a 5080 held at 1100 MHz, about an RTX 5060 Ti: 4K 60 fps 2x 57 fps shown, 119 without the HUD apart): on a card that does not
+// keep up the HUD goes back to the engine, before anything else is lowered; tried again only with plenty of time left.
+// 12-24 (a 5080 with DLSS 5 and 4x: 25 of 33 ms, and the icons broke as in 1.1.8): one hitch at the start or while a game loads was taken for a
+// card that does not keep up, and then it was off for a minute at least. To rest at once is right (being late went on for 5 s and more
+// otherwise), but it is tried again after 8 s; when that goes wrong soon the next wait is four times as long.
+static volatile LONG hl_rest;
+static ULONGLONG hl_rested_at;
+static double hl_ready_on;
+static ULONGLONG hl_again, hl_back_at, hl_wait = 8000;
+static bool hl_let_go() // false: it rests already, or is not in use
+{
+    if (!hl_used || hl_rest) return false;
+    const ULONGLONG t = GetTickCount64();
+    hl_ready_on = num.ready.get();
+    hl_wait = hl_back_at && t - hl_back_at < 30000 ? std::min<ULONGLONG>(hl_wait * 4, 600000) : 8000;
+    hl_again = t + hl_wait;
+    vfg_grace = std::max(vfg_grace, t + 2000);
+    InterlockedExchange(&hl_rest, 1);
+    hl_rested_at = t;
+    return true;
+}
+static void hl_watch()
+{
+    static LONG64 src0, skip0, drop0;
+    static ULONGLONG at;
+    static int bad, first; // first: windows since it began (shaders and the engine start in the first second)
+    if (!hl_used || bench_running || engine_family() != FAMILY_VFG || src_ms <= 0) { at = 0; return; }
+    const ULONGLONG t = GetTickCount64();
+    static LONG64 h_seen; const LONG64 h = (LONG64)W << 32 | H;
+    if (h != h_seen) { h_seen = h; hl_rest = 0; at = 0; bad = 0; } // another size: a new chance
+    if (!at || t - at > 3000) { at = t; src0 = num.sources; skip0 = num.skipped; drop0 = num.dropped; bad = 0; first = 0; return; }
+    if (t - at < 1000) return;
+    const LONG64 s = num.sources - src0, k = std::max<LONG64>(num.skipped - skip0, (num.dropped - drop0) / std::max(1, (int)tune.mult - 1));
+    at = t; src0 = num.sources; skip0 = num.skipped; drop0 = num.dropped;
+    if (s < 15) return;
+    static int test_rest = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_HL_REST", v, 8) ? _wtoi(v) : 0; }(); // tests: rests after that many seconds
+    if (test_rest > 0 && !--test_rest && hl_let_go()) { logf("hud layer: rests, a test"); return; }
+    if (!hl_rest)
+    {
+        if (++first <= 2 && num.made.get() < 0.9 * src_ms) return;
+        bad = k * 20 > s ? bad + 1 : 0;
+        if (bad < 2 && k * 5 <= s) return;
+        bad = 0;
+        hl_let_go();
+        logf("hud layer: rests, the card does not keep up (%lld of %lld originals, ready %.1f made %.1f of %.1f ms)", k, s, hl_ready_on, num.made.get(), src_ms);
+    }
+    else if (t > hl_again && k == 0)
+    {
+        const double cost = std::max(0.0, hl_ready_on - num.ready.get());
+        hl_again = t + 5000;
+        if (num.made.get() + cost > 0.7 * src_ms) return; // 5080 + DLSS 5: 4K 30 fps 4x 0.59, 60 fps 4x 0.89 (that went from 180 to 120 fps at each try)
+        hl_back_at = t;
+        InterlockedExchange(&hl_rest, 0);
+        first = 0;
+        logf("hud layer: again (made %.1f + %.1f of %.1f ms)", num.made.get(), cost, src_ms);
+    }
+}
+static bool hl_fed; // 12-21: hudlayer.cpp ran the motion search for this original already
 static int nr_fed_slot = -1; // 1.0.4: the original whose motion DLSS 5 fed last (the prediction of the early start uses it as it is)
+// 12-21: the moving HUD apart (hudlayer.cpp), before the original counts as converted: the worker's wait for it covers this too
+static void hud_apart(int slot, uint64_t id, int older, bool reset) // inside gl
+{
+    hl_fed = false;
+    if (!hl_used) return;
+    static bool rested;
+    if (hl_rest || bench_running) { hudlayer_plain(ctx, slot, id, tex[slot]); rested = true; return; }
+    if (rested) { rested = false; reset = true; }
+    ID3D11ShaderResourceView *motion = nullptr;
+    int mw = 0, mh = 0;
+    const bool predicting = tune.early && tune.on && pred && !repair_on();
+    const bool alone = !repair_on() && !predicting; // as nr_apply()
+    if (extra_init(dev) && extra_size(dev, ctx, W, H, alone ? 180 : extra_lines))
+    {
+        if (reset) extra_forget();
+        extra_feed(ctx, srvTex[slot], !alone && !predicting, alone);
+        hl_fed = true;
+        if (extra_ready()) motion = extra_motion(&mw, &mh);
+    }
+    const bool past = older >= 0 && !reset && motion;
+    hudlayer_feed(ctx, slot, id, tex[slot], srvTex[slot], past ? older : -1, past ? ids[older] : 0, past ? srvTex[older] : nullptr, motion, mw, mh);
+}
 static void nr_apply(int slot, bool reset, bool before) // on the frame device, inside gl; before: DLSS 5 "before generation" (nr_order 1)
 {
     int k = raw_of(slot);
-    raw_used[k] = nr_fed = false;
-    nr_fed_slot = -1;
+    raw_used[k] = raw_changed[k] = false;
+    nr_fed = hl_fed;
+    nr_fed_slot = hl_fed ? slot : -1;
+    const bool fed = hl_fed;
+    hl_fed = false;
     if (!nr_wanted() || !have_nr || !nr_ready(W, H) || !ctx4 || !fence) return;
     int mw = 0, mh = 0;
     ID3D11ShaderResourceView *motion = nullptr;
@@ -1615,9 +1763,9 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
     bool alone = !full_test && !repair_on() && engine_family() != FAMILY_EXTRA && !predicting; // nobody else needs the motion: a smaller search is enough (2.1 -> 0.6 ms at 4K)
     if (extra_init(dev) && extra_size(dev, ctx, W, H, alone ? 180 : extra_lines))
     {
-        if (reset) extra_forget();
+        if (reset && !fed) extra_forget();
         nr_fed = true;
-        extra_feed(ctx, srvTex[slot], !alone && !predicting && engine_family() != FAMILY_EXTRA, alone);
+        if (!fed) extra_feed(ctx, srvTex[slot], !alone && !predicting && engine_family() != FAMILY_EXTRA, alone);
         nr_fed_slot = slot;
         if (extra_ready()) motion = extra_motion(&mw, &mh);
     }
@@ -1627,7 +1775,20 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
     {
         // before generation: the original itself becomes the changed picture, so the model makes its pictures from
         // those. The network keeps its own small copy of the original, so nothing reads the changed one back into it.
+        // recording the originals only: the two change places, the game's own picture waits where the result was
+        static ID3D11Texture2D *keep;
+        bool kept = false;
+        if (rec_on() && !rec_made)
+        {
+            D3D11_TEXTURE2D_DESC a{}, b{};
+            tex[slot]->GetDesc(&a);
+            if (keep) { keep->GetDesc(&b); ID3D11Device *o = nullptr; keep->GetDevice(&o); if (o != dev || b.Width != a.Width || b.Height != a.Height || b.Format != a.Format) release(keep); if (o) o->Release(); }
+            a.BindFlags = 0; a.MiscFlags = 0; a.CPUAccessFlags = 0; a.Usage = D3D11_USAGE_DEFAULT;
+            kept = keep || SUCCEEDED(dev->CreateTexture2D(&a, nullptr, &keep));
+            if (kept) ctx->CopyResource(keep, tex[slot]);
+        }
         ctx->CopyResource(tex[slot], tex[NRO0 + k]);
+        if (kept) { ctx->CopyResource(tex[NRO0 + k], keep); raw_changed[k] = true; }
         raw_used[k] = false; // shown as it is now; nothing to lay over the made pictures
     }
 }
@@ -2032,9 +2193,12 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     // 1.0.5: with DLSS 5 in the default order the engines read the original as converted, so it counts as converted before DLSS 5
     // works on it (its network of the picture before included); what is shown waits for fence_shown (post()).
     const bool before = tune.nr_order == 1;
+    const bool nr_reset = cur < 0 || (cut_next && !aside_cut) || (tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut);
+    hl_fed = false;
+    if (!aside && tune.on) hud_apart(slot, next_id + 1, cur, nr_reset);
     const bool raw_first = fence && !aside && !before && nr_wanted() && have_nr;
     if (raw_first) { ctx4->Signal(fence, fence_of[slot] = ++fence_next); ctx->Flush(); }
-    nr_apply(slot, cur < 0 || (cut_next && !aside_cut) || (tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut), before);
+    nr_apply(slot, nr_reset, before);
     ctx->End(aside ? spare_query : query[slot]);
     if (fence && !aside)
     {
@@ -2076,17 +2240,20 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         bool turn = false; // a turn goes on like a new shot: its next pairs are not checked again (one of them, 0.78, was cut)
         static const double pan_max = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_PAN", e, 16) ? _wtof(e) : 0.75; }();
         static const double over_max = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_PAN_OVER", e, 16) ? _wtof(e) : 0.6; }();
+        static const double parts_max = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_PARTS", e, 16) ? _wtof(e) : 0.57; }();
         if (jump && !new_shot && d <= level)
         {
-            const double r = pan_ratio(sample_of[slot], sample_of[cur]);
-            turn = r < pan_max;
-            logf("video: %s (d %.1f, usual %.1f, shifted %.2f)", turn ? "a fast turn, not a cut" : "a jump: cut", d, usual, r);
+            double parts = 1;
+            const double r = pan_ratio(sample_of[slot], sample_of[cur], &parts);
+            turn = r < pan_max || parts < parts_max;
+            logf("video: %s (d %.1f, usual %.1f, shifted %.2f, in parts %.2f)", turn ? "a fast turn, not a cut" : "a jump: cut", d, usual, r, parts);
         }
         else if (!old_rule && d > level && d <= 2 * level) // 12-17 (race, 4x): a fast flowing road went over the fixed level too; a turn fits shifted
         {
-            const double r = pan_ratio(sample_of[slot], sample_of[cur]);
-            turn = r < over_max;
-            logf("video: %s (d %.1f over %d, shifted %.2f)", turn ? "a fast turn, not a cut" : "a jump: cut", d, level, r);
+            double parts = 1;
+            const double r = pan_ratio(sample_of[slot], sample_of[cur], &parts);
+            turn = r < over_max || parts < parts_max;
+            logf("video: %s (d %.1f over %d, shifted %.2f, in parts %.2f)", turn ? "a fast turn, not a cut" : "a jump: cut", d, level, r, parts);
         }
         // 12-17 (same log): a 60 fps game whose picture moved at 30 sent small and big pairs in turn; each small one ended the "new
         // shot", so the next big one was a cut again (12 in 0.7 s, nothing made). Real cuts under the fixed level do not come twice
@@ -2222,7 +2389,8 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     bool hud = tune.hud && hud_sources >= 31, text = tune.text && text_pairs >= 1;
     bool fix = repair_on() && extra_both_ready();
     const bool ov = ov_mode() && ov_pairs >= 1 && o_w.s;
-    if (!hud && !text && !fix && !ov) return false;
+    const bool drag = rf_now && rf_s && (hud || text || ov);
+    if (!hud && !text && !fix && !ov && !pop_rule) return false;
     AcquireSRWLockExclusive(&gl.l);
     D3D11_VIEWPORT vp = {0, 0, (float)W, (float)H, 0, 1};
     ID3D11ShaderResourceView *fm = nullptr, *fw = nullptr;
@@ -2233,7 +2401,16 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     const float at = half ? 0.5f : std::min(0.95f, std::max(0.05f, phase_now));
     if (fix) { extra_repair(ctx, srvTex[older], srvTex[original], srvTex[made], fam == FAMILY_AMDFG || fam == FAMILY_FSR3, at); extra_repair_views(&fm, &fw); }
     ID3D11ShaderResourceView *s[8] = {srvTex[made], srvTex[original], s_map, t_bits[text_turn].s, nullptr, nullptr, srvTex[older], t_block.s}, *none[10] = {}, *s2[2] = {fm, fw};
-    struct { UINT hud, text, fix, clamp; float w, h, pad2[2], fx[4]; } flags = {hud, text, fix, clamp_mode, (float)W, (float)H, {ov ? (float)ov_mode() : 0.f, ov_agree() ? 1.f : 0.f}, {at, 0, 0, 0}};
+    // 12-24 (user: icons of the map shimmer): where the originals differ much an icon moved, and the mean of both is a double one. The motion
+    // of VFG and the HUD layer know better there. PKAPP_OV_FAR: tests
+    static const float ov_far = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_OV_FAR", v, 8) ? (float)_wtof(v) : 0.14f; }();
+    // 12-24: the repair of faces and movement mixed the two originals where an icon of the map went its way: a double icon (in 1.1.8 too). PKAPP_FIX_HUD=1: before
+    static const bool fix_hud = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"PKAPP_FIX_HUD", v, 4) && v[0] != L'1'); }(); // 12-24: a map that turns at once was worse without it: only a test, 0: spare
+    static const bool fix_show = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"PKAPP_FIX_HUD", v, 4) && v[0] == L'2'; }();
+    ID3D11ShaderResourceView *hm[2] = {};
+    const bool spare = fix && !fix_hud && fam == FAMILY_VFG && hudlayer_pair(ids[older], original, ids[original]) && (hm[0] = hudlayer_mask(older)) && (hm[1] = hudlayer_mask(original));
+    static const bool ov_again = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"PKAPP_OV_AGAIN", v, 4) && v[0] == L'0'); }();
+    struct { UINT hud, text, fix, clamp; float w, h, pad2[2], fx[4], pop[4], opt[4]; } flags = {hud, text, fix, clamp_mode, (float)W, (float)H, {ov ? (float)ov_mode() : 0.f, ov_agree() ? 1.f : 0.f}, {at, fam == FAMILY_VFG && hudlayer_pair(ids[older], original, ids[original]) ? ov_far : 0.3f, spare ? fix_show ? 2.f : 1.f : 0.f, 0}, {(float)pop_box[0], (float)pop_box[1], (float)pop_box[2], (float)pop_box[3]}, {pop_rule ? 1.f : 0.f, std::max(2.f, 2.5f * W / 960), drag ? 1.f : 0.f, rife_protect_mode() == 2 ? 1.f : 0.f}};
     ID3D11Buffer *cb[2] = {cb_text, cb_flags};
     ctx->UpdateSubresource(cb_flags, 0, nullptr, &flags, 0, 0);
     ctx->PSSetConstantBuffers(1, 2, cb);
@@ -2243,6 +2420,8 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     ctx->PSSetShaderResources(2, 8, s);
     ctx->PSSetShaderResources(10, 2, s2);
     if (ov) ctx->PSSetShaderResources(12, 1, &o_w.s);
+    if (drag) ctx->PSSetShaderResources(13, 1, &rf_s);
+    if (spare) ctx->PSSetShaderResources(14, 2, hm);
     ctx->PSSetSamplers(0, 1, &linear);
     ctx->RSSetViewports(1, &vp);
     ctx->OMSetRenderTargets(1, &rtv[target], nullptr);
@@ -2251,6 +2430,9 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     ctx->OMSetRenderTargets(1, &nort, nullptr);
     ctx->PSSetShaderResources(2, 10, none);
     if (ov) ctx->PSSetShaderResources(12, 1, none);
+    if (drag) ctx->PSSetShaderResources(13, 1, none);
+    if (spare) ctx->PSSetShaderResources(14, 2, none);
+    if (ov_again && fam == FAMILY_VFG) hudlayer_paste(ctx, rtv[target], older, ids[older], original, ids[original], srvTex[older], srvTex[original], at, true); // the icons that move, whole again
     UINT64 mark = gpu_mark();
     ReleaseSRWLockExclusive(&gl.l);
     if (later && mark) { *later = mark; return true; }
@@ -2650,7 +2832,8 @@ static bool vfg_step_down(const char *why, double took, double src)
 }
 static void speed_check(double took)
 {
-    bool smaller = engine.can_flow() && !tune.flow && flow_level && flow_level < ((int64_t)W * H >= 2560LL * 1440 ? 3 : 2);
+    hl_watch();
+    bool smaller = engine.can_flow() && !tune.flow && flow_level && flow_level < 3; // 12-23: 1/8 below 1440p too (user: 1440p at 2x but 1080p "too slow"): better than no made picture
     bool extra = engine_family() == FAMILY_EXTRA; // due before half the interval is over
     double limit = extra ? 0.55 * src_ms : 1.1 * src_ms;
     if (took > limit) slow_count = slow_count + 1;
@@ -2843,7 +3026,17 @@ static void speed_check(double took)
                 }
                 if (good >= 3 && soft_m < tune.mult) { good = 0; soft_m = std::min((double)tune.mult, soft_m + 0.25); logf("video: %.2f pictures per original on average (room again: %lld of %lld)", soft_m, (long long)k, (long long)s); }
             }
-            else if (!num.too_slow && !extra && mult_now > fewest && s >= 20 && windows >= 2 && !no_slow && !mult_lower()) { windows = 0; if (vfg_step_down("originals skipped", took, src_ms)) { slow_count = 0; return; } mult_short(mult_now); }
+            else if (!num.too_slow && !extra && mult_now > fewest && s >= 20 && windows >= 2 && !no_slow && !mult_lower()) { windows = 0; if (vfg_step_down("originals skipped", took, src_ms)) { slow_count = 0; return; }
+                mult_short(mult_now);
+                // 12-22 (4K 30 fps 4x + DLSS 5 on a slow card): without the HUD apart 30 slow pairs in a row came at once and it settled at
+                // 3 pictures (89 fps shown); with it the start was heavier, it rested, and 4x went on with every other original lost (52)
+                if (hl_rested_at && t - hl_rested_at < 8000 && !GetEnvironmentVariableW(L"PKAPP_ORIG_ONLY", nullptr, 0))
+                {
+                    slow_cap = mult_now - 1; slow_rate = 1000.0 / src_ms; slow_count = 0;
+                    logf("video: %d pictures per original at most (the HUD rests and it is still too much; the setting is kept)", (int)slow_cap);
+                    return;
+                }
+            }
             else if (!num.too_slow && !extra && mult_now > fewest && s >= 20 && windows >= 2 && !no_slow)
             {
                 windows = 0;
@@ -2859,6 +3052,13 @@ static void speed_check(double took)
     // made 3 then 2 and showed 60). User: "그때만 장수 줄여줘": only where making would stop altogether, one picture fewer per original
     // is made instead (the setting is kept, the multiplier row and the home screen say so). PKAPP_ORIG_ONLY=1: originals only as before.
     static const bool orig_only = GetEnvironmentVariableW(L"PKAPP_ORIG_ONLY", nullptr, 0) != 0;
+    // 12-23 (5080, 4K 60 fps 4x + DLSS 5: 180 fps shown, 239 in 1.2.0): the HUD apart goes first here too, before a picture less is made
+    if (!num.too_slow && slow_count >= (smaller ? 900 : 30) && !extra && engine_family() == FAMILY_VFG && !bench_running && hl_let_go())
+    {
+        slow_count = 0;
+        logf("hud layer: rests, made pictures too slow (%.1f ms for %.1f)", took, src_ms);
+        return;
+    }
     if (!num.too_slow && slow_count >= (smaller ? 900 : 30) && !orig_only && !soft_mult() && !extra && !no_slow && mult_now > fewest)
     {
         slow_cap = mult_now - 1;
@@ -2879,10 +3079,8 @@ static void flow_check(double took)
 {
     speed_check(took);
     if (!engine.can_flow() || !flow_level) return;
-    bool large = (int64_t)W * H >= 2560LL * 1440;
     int user = tune.flow;
     auto set = [&](int level) {
-        if (level == 3 && !large) level = 2;
         if (!engine.set_flow(level)) { logf("engine: flow size failed %s", engine.error()); num.engine_state = -1; return; }
         flow_level = level;
         flow_n = 0;
@@ -2896,7 +3094,7 @@ static void flow_check(double took)
     if (flow_n == 6) { flow_ms = took; flow_since = GetTickCount64(); }
     else flow_ms = 0.95 * flow_ms + 0.05 * took;
     ULONGLONG held = GetTickCount64() - flow_since;
-    if (flow_ms > 0.85 * src_ms && held > (flow_ms > 1.4 * src_ms ? 5000u : 10000u) && flow_level < (large ? 3 : 2)) { set(flow_level + 1); ini_set(key, flow_level); }
+    if (flow_ms > 0.85 * src_ms && held > (flow_ms > 1.4 * src_ms ? 5000u : 10000u) && flow_level < 3) { set(flow_level + 1); ini_set(key, flow_level); }
     else if (flow_level > flow_base(engine_model) && !flow_raised && held > 15000 && 3.2 * flow_ms < 0.6 * src_ms) { flow_raised = true; set(flow_level - 1); ini_set(key, flow_level); }
 }
 // 1.1.0 (12-04): VFG beside DLSS FG costs a second engine on every fast pair. RTX 3070 (1080p, 6th replay sweep): at 30 fps fine
@@ -2997,6 +3195,30 @@ static void mv_free()
     if (dp_nt) { CloseHandle(dp_nt); dp_nt = nullptr; }
     mv_of = mv_from = 0;
 }
+static void rf_free() { rf_now = false; pop_rule = 0; release(rf_s); release(rf_tex); }
+static void rf_make() // 12-23: RIFE's motion, written by the engine with every picture
+{
+    int w = 0, h = 0;
+    if (!rife_protect_mode()) { logf("engine: protection by RIFE's motion off (test)"); return; }
+    if (!engine.flow_size(w, h)) { logf("engine: no protection by RIFE's motion in this engine file"); return; }
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = (UINT)w;
+    d.Height = (UINT)h;
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+    IDXGIResource1 *r = nullptr;
+    HANDLE share = nullptr;
+    const bool ok = SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &rf_tex)) && SUCCEEDED(rf_tex->QueryInterface(IID_PPV_ARGS(&r))) &&
+                    SUCCEEDED(r->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &share)) &&
+                    SUCCEEDED(dev->CreateShaderResourceView(rf_tex, nullptr, &rf_s)) && engine.import_flow(share);
+    release(r);
+    if (share) CloseHandle(share);
+    if (!ok) rf_free();
+    logf("engine: protection by RIFE's motion: replaced panels on, dragged HUD pieces %s (%dx%d)", ok ? "on" : "off (texture or import failed)", w, h / 2);
+}
 static bool mv_make(int w, int h) // after the five pictures are imported: the motion texture is slot 5
 {
     D3D11_TEXTURE2D_DESC d{};
@@ -3047,6 +3269,39 @@ static bool mv_make(int w, int h) // after the five pictures are imported: the m
     if (ok) extra_mv_warm(dev); // the device is free-threaded: no need to hold the drawing lock for this
     return ok;
 }
+// 12-23 (RX 6600: 30 ms a picture at every size and the card 17-27% busy): the card's own time of the motion for the engine beside the
+// time the program waited for it (benchmark and PKAPP_STATS). Alike: the card is slow. Far apart: the time goes into the waiting.
+struct CardTime
+{
+    ID3D11Query *dj = nullptr, *q[2] = {};
+    ID3D11Device *of = nullptr;
+    bool open = false, full = false;
+    double card = 0, wall = 0, before = 0;
+    int n = 0;
+    void begin()
+    {
+        if (of != dev) { release(dj); release(q[0]); release(q[1]); of = dev; full = false; D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}; dev->CreateQuery(&d, &dj); d.Query = D3D11_QUERY_TIMESTAMP; for (auto &x : q) dev->CreateQuery(&d, &x); }
+        open = dj && q[0] && q[1] && !full;
+        if (open) { ctx->Begin(dj); ctx->End(q[0]); }
+    }
+    void end() { if (open) { ctx->End(q[1]); ctx->End(dj); open = false; full = true; } }
+    void read(double waited, double first) // inside gl, after the wait
+    {
+        if (!full) return;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT f{};
+        UINT64 t[2] = {};
+        if (ctx->GetData(dj, &f, sizeof f, 0) != S_OK || ctx->GetData(q[0], &t[0], 8, 0) != S_OK || ctx->GetData(q[1], &t[1], 8, 0) != S_OK) return;
+        full = false;
+        if (!f.Disjoint && f.Frequency) { card += (double)(t[1] - t[0]) * 1000.0 / (double)f.Frequency; wall += waited; before += first; n++; }
+    }
+};
+static CardTime mv_time;
+void video_mv_time_say(const char *when)
+{
+    if (mv_time.n) logf("engine: motion for it %s: on the card %.2f ms, waited %.2f ms, for the work before it %.2f ms (%d)", when, mv_time.card / mv_time.n, mv_time.wall / mv_time.n, mv_time.before / mv_time.n, mv_time.n);
+    mv_time.card = mv_time.wall = mv_time.before = 0;
+    mv_time.n = 0;
+}
 // Before AMD FSR FG makes the picture between a and b: the motion of that pair, or zero (another pair, a cut, no motion search).
 static void mv_prepare(int a, uint64_t ida, int b, uint64_t idb)
 {
@@ -3063,13 +3318,21 @@ static void mv_prepare(int a, uint64_t ida, int b, uint64_t idb)
     ReleaseSRWLockExclusive(&gl.l);
     gpu_wait(m0);
     LONGLONG q1 = qpc();
+    static const bool stats = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
+    const bool look = stats || bench_on;
     AcquireSRWLockExclusive(&gl.l);
-    bool ok = mv_of == idb && mv_from == ida && ida && extra_motion_out(ctx, mv_uav, W, H, scale, srvTex[b], srvTex[a]);
+    if (look) mv_time.begin();
+    static const bool none = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_MV_N", v, 8) && _wtoi(v) == 0; }();
+    bool ok = !none && mv_of == idb && mv_from == ida && ida && extra_motion_out(ctx, mv_uav, W, H, scale, srvTex[b], srvTex[a]);
+    static const int again = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_MV_N", v, 8) ? _wtoi(v) : 1; }(); // tests: the same work n times, 0 none
+    for (int i = 1; ok && i < again; i++) extra_motion_out(ctx, mv_uav, W, H, scale, srvTex[b], srvTex[a]);
     if (!ok) { const FLOAT z[4] = {}; ctx->ClearUnorderedAccessViewFloat(mv_uav, z); }
     if (dp_uav && !(ok && extra_depth_out(ctx, dp_uav, W, H, dp_px()))) { const FLOAT one[4] = {1, 1, 1, 1}; ctx->ClearUnorderedAccessViewFloat(dp_uav, one); }
+    if (look) mv_time.end();
     UINT64 m = gpu_mark();
     ReleaseSRWLockExclusive(&gl.l);
     gpu_wait(m);
+    if (look) { const double w = ms_of(qpc() - q1); AcquireSRWLockExclusive(&gl.l); mv_time.read(w, ms_of(q1 - q0)); ReleaseSRWLockExclusive(&gl.l); if (mv_time.n >= 20) video_mv_time_say("(20 pairs)"); }
     w_before += ms_of(q1 - q0);
     w_ours += ms_of(qpc() - q1);
     if (ok) mv_used++; else mv_zero++;
@@ -3103,8 +3366,42 @@ static int engine_call(int a, uint64_t ida, int b, uint64_t idb, int out, float 
     else if (use_alt && feed_mode == 1 && fed != idb) { fed = idb; engine.generate(a, ida, b, idb, out, t); timed = true; }
     else if (!use_alt) fed = idb;
     if (timed) dlssg_took(ms_of(qpc() - d0));
+    const bool hl = !use_alt && hl_used && engine_family() == FAMILY_VFG;
+    if (hl && !(hudlayer_has(a, ida) && hudlayer_has(b, idb))) // started early, or generation just switched on: as they are
+    {
+        AcquireSRWLockExclusive(&gl.l);
+        if (!hudlayer_has(a, ida)) hudlayer_plain(ctx, a, ida, tex[a]);
+        if (!hudlayer_has(b, idb)) hudlayer_plain(ctx, b, idb, tex[b]);
+        UINT64 m = gpu_mark();
+        ReleaseSRWLockExclusive(&gl.l);
+        gpu_wait(m);
+    }
+    const bool hl_pair = hl && hudlayer_pair(ida, b, idb); // nothing taken out (it rests): the engine knows the older picture already
     if (!use_alt) d0 = qpc();
-    int r = e.generate(a, ida, b, idb, out, t);
+    // the older picture lost other things as the newer one of the pair before: a number of its own, so the engine reads it again
+    const bool rp = !use_alt && engine_family() == FAMILY_RIFE && rife_protect_mode();
+    pop_rule = 0;
+    rf_now = false;
+    if (rp) e.protect_want((tune.text && rife_protect_mode() != 4 ? 1 : 0) | (rf_s && (tune.hud || tune.text || ov_mode()) && rife_protect_mode() != 3 ? 2 : 0));
+    int r = e.generate(a, hl_pair ? ida | 1ull << 62 : ida, b, idb, out, t);
+    if (hl_pair && !r)
+    {
+        AcquireSRWLockExclusive(&gl.l);
+        UINT64 m = hudlayer_paste(ctx, rtv[out], a, ida, b, idb, srvTex[a], srvTex[b], t) && !per_pair_picture ? gpu_mark() : 0;
+        ReleaseSRWLockExclusive(&gl.l);
+        if (m) gpu_wait(m); // 2x shows this very picture; 3x and 4x copy it and wait there
+    }
+    if (rp && !r)
+    {
+        const int got = e.protect(pop_box);
+        pop_rule = got & 3;
+        rf_now = (got & 4) != 0;
+        static uint64_t seen;
+        static int found, told;
+        if (pop_rule && seen != idb) { seen = idb; found++; }
+        static LONGLONG said;
+        if (pop_rule && found != told && ms_of(qpc() - said) > 5000) { said = qpc(); told = found; logf("text: a panel was replaced, taken from the newer picture (box %d %d %d %d, %d so far)", pop_box[0], pop_box[1], pop_box[2], pop_box[3], found); }
+    }
     if (!use_alt && !r && alt_ok) dlssg_took(ms_of(qpc() - d0));
     if (!r)
     {
@@ -3517,6 +3814,8 @@ static int monitor_mhz();
 static DWORD WINAPI setup_main(void *)
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (tune.nr) nr_prepare();
+    if (const auto *m = model_by_id(tune.model); m && m->family == FAMILY_VFG) hudlayer_prepare(false);
     if (dev) extra_init(dev); // not while a picture waits
     int failed_model = -1, failed_h = 0;
     while (!stop_all)
@@ -3732,10 +4031,17 @@ static DWORD WINAPI setup_main(void *)
             DXGI_ADAPTER_DESC1 d;
             adapter->GetDesc1(&d);
             if (memcmp(&d.AdapterLuid, engine.luid(), 8)) why = "engine uses another graphics card";
+            hl_used = false;
+            bool hl = false;
+            if (why.empty() && info->family == FAMILY_VFG) hudlayer_prepare(true); // before the picture has to wait
+            if (why.empty() && info->family == FAMILY_VFG && hudlayer_on()) { AcquireSRWLockExclusive(&gl.l); hl = hudlayer_make(dev, w, h); ReleaseSRWLockExclusive(&gl.l); }
             for (int i = 0; why.empty() && i < 5; i++)
-                if (!engine.import(nt[i], i)) why = std::string("import: ") + engine.error();
+                if (!engine.import(hl && i < INPUTS ? hudlayer_handle(i) : nt[i], i)) why = std::string("import: ") + engine.error();
+            hl_used = hl && why.empty();
             if (!why.empty()) engine.close();
             mv_free();
+            rf_free();
+            if (why.empty() && info->family == FAMILY_RIFE) rf_make();
             // 12-07 (user's sample video, recorded off the screen beside Veyra): with our vectors the background behind a turning head
             // broke into square pieces; without them only a soft ghost was left. Picking per pixel among the nine vectors around
             // (extra.cpp, mvpick) did not take the pieces away. So they were off.
@@ -4469,7 +4775,9 @@ static DWORD WINAPI present_main(void *)
                 }
             }
             rec_pq = pq_input;
-            ID3D11ShaderResourceView *rec_pic = srv[it.tex];
+            // 12-22 (user): "originals only" is the game's own picture, without DLSS 5 (it was what is shown, less the made pictures)
+            const int rec_tex = !rec_made && !it.made && plain_of(it.tex) >= 0 ? plain_of(it.tex) : it.tex;
+            ID3D11ShaderResourceView *rec_pic = srv[rec_tex];
             if (rec_on() && hud_of(it.arrival)) // the file gets the HUD too: both into one picture first
             {
                 static ID3D11Texture2D *rt; static ID3D11RenderTargetView *rr; static ID3D11ShaderResourceView *rs; static int rw, rh;
@@ -4486,7 +4794,7 @@ static DWORD WINAPI present_main(void *)
                     float sdr[4] = {0, 200, 200, 0};
                     c->UpdateSubresource(cb_out, 0, nullptr, sdr, 0, 0);
                     out_now[0] = -1;
-                    ID3D11ShaderResourceView *two[2] = {srv[it.tex], hud_of(it.arrival)}, *off[2] = {};
+                    ID3D11ShaderResourceView *two[2] = {srv[rec_tex], hud_of(it.arrival)}, *off[2] = {};
                     D3D11_VIEWPORT v = {0, 0, (float)W, (float)H, 0, 1};
                     c->OMSetRenderTargets(1, &rr, nullptr);
                     c->RSSetViewports(1, &v);
@@ -4601,6 +4909,34 @@ std::vector<std::wstring> video_gpu_names()
     release(f);
     return v;
 }
+void video_wait_card()
+{
+    const std::wstring want = ini_text(L"gpu_name", L"");
+    if (want.empty()) return;
+    static const int gone = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_CARD_GONE", v, 8) ? _wtoi(v) : 0; }(); // tests: not there for so many ms
+    const ULONGLONG t0 = GetTickCount64();
+    for (int n = 0;; n++)
+    {
+        IDXGIFactory1 *f = nullptr; // a new one each time: a factory keeps the list it was made with
+        IDXGIAdapter1 *a = nullptr;
+        bool ok = false;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))))
+            for (UINT i = 0; !ok && f->EnumAdapters1(i, &a) == S_OK; i++)
+            {
+                DXGI_ADAPTER_DESC1 d;
+                ID3D11Device *t = nullptr; // listed is not enough: it has to open
+                if (gpu_real(a) && SUCCEEDED(a->GetDesc1(&d)) && want == d.Description && GetTickCount64() - t0 >= (ULONGLONG)gone)
+                    ok = SUCCEEDED(D3D11CreateDevice(a, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &t, nullptr, nullptr));
+                release(t);
+                release(a);
+            }
+        release(f);
+        const ULONGLONG t = GetTickCount64() - t0;
+        if (ok) { if (n) logf("video: the chosen graphics card came back after %llu ms", (unsigned long long)t); return; }
+        if (t > 25000) { logf("video: the chosen graphics card did not come back"); return; }
+        Sleep(400);
+    }
+}
 static IDXGIAdapter1 *gpu_pick(IDXGIFactory6 *f, HWND w)
 {
     IDXGIAdapter1 *a = nullptr;
@@ -4617,10 +4953,12 @@ static IDXGIAdapter1 *gpu_pick(IDXGIFactory6 *f, HWND w)
         for (UINT i = 0; f->EnumAdapters1(i, &a) == S_OK; i++)
         {
             DXGI_ADAPTER_DESC1 d;
-            if (gpu_real(a) && SUCCEEDED(a->GetDesc1(&d)) && want == d.Description) { gpu_how = L"chosen"; return a; }
+            static const bool gone = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_CARD_GONE", v, 8) && _wtoi(v) >= 30000; }(); // tests
+            if (gpu_real(a) && SUCCEEDED(a->GetDesc1(&d)) && want == d.Description && !(gone && (guard_recovered() || guard_unclean()))) { gpu_how = L"chosen"; return a; }
             release(a);
         }
         logf("video: the chosen graphics card \"%ls\" is not there", want.c_str());
+        guard_say(tr(L"고른 그래픽카드가 응답하지 않아 다른 카드로 켰어요 · 컴퓨터를 다시 시작해 주세요", L"The chosen graphics card does not answer; another one is used. Please restart the computer"));
     }
     // automatic: the card the monitor of this window is on (the pictures go out from it without a copy between cards)
     HMONITOR mon = MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY);
@@ -4712,7 +5050,7 @@ bool video_start(HWND w)
     ID3D11Multithread *mt = nullptr;
     if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&mt)))) { mt->SetMultithreadProtected(TRUE); release(mt); }
     IDXGIDevice *xd = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&xd)))) { xd->SetGPUThreadPriority(5); release(xd); }
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&xd)))) { if (!GetEnvironmentVariableW(L"PKAPP_PLAIN_PRIO", nullptr, 0)) xd->SetGPUThreadPriority(5); release(xd); }
     { // 1.0.5: the whole process (CUDA of VFG, Direct3D 12 of DLSS FG and DLSS 5 too) before other programs on the card: scheduling class HIGH
       // (REALTIME would need administrator rights). A game on the same card (screen input) gets the card after this program.
         static bool done;
@@ -4721,7 +5059,8 @@ bool video_start(HWND w)
             done = true;
             typedef LONG(APIENTRY * SetClass)(HANDLE, int);
             auto set_class = reinterpret_cast<SetClass>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass")));
-            LONG r = set_class ? set_class(GetCurrentProcess(), 4 /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */) : -1;
+            static const bool plain = GetEnvironmentVariableW(L"PKAPP_PLAIN_PRIO", nullptr, 0) != 0; // tests
+            LONG r = set_class && !plain ? set_class(GetCurrentProcess(), 4 /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */) : -1;
             logf("video: graphics card priority HIGH %s (%08lx)", r == 0 ? "set" : "not set", (unsigned long)r);
         }
     }
@@ -4752,7 +5091,7 @@ bool video_start(HWND w)
     dev->CreateBuffer(&b, nullptr, &cb_text);
     b.ByteWidth = 16;
     dev->CreateBuffer(&b, nullptr, &cb_hud);
-    b.ByteWidth = 48; // 12-11: + where the made picture lies
+    b.ByteWidth = 80; // 12-11: + where the made picture lies; 12-23: + the replaced panel
     dev->CreateBuffer(&b, nullptr, &cb_flags);
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;

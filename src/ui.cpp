@@ -100,7 +100,7 @@ static std::wstring fmt(const wchar_t *f, ...)
     return t;
 }
 static std::wstring num1(float v, const wchar_t *f) { return v < 0 ? std::wstring(L"—") : fmt(f, (double)v); }
-enum { MK_POWER, MK_PRESETS, MK_MODEL, MK_MULT, MK_DEVICE, MK_FULL, MK_RECORD, MK_RAIL_SCREEN, MK_RAIL_SOUND, MK_RAIL_BENCH, MK_RAIL_GUIDE, MK_RHYTHM, MK_COUNT };
+enum { MK_POWER, MK_PRESETS, MK_MODEL, MK_MULT, MK_DEVICE, MK_FULL, MK_RECORD, MK_RAIL_SCREEN, MK_RAIL_SOUND, MK_RAIL_BENCH, MK_RAIL_GUIDE, MK_RHYTHM, MK_CARD, MK_COUNT };
 static void mark(int i, float x, float y, float w, float h);
 static void set(volatile LONG &v, int x) { InterlockedExchange(&v, x); tuning_save(); }
 static void clip_to(float x, float y, float w, float h)
@@ -966,9 +966,10 @@ static int choice_row(Col &c, const wchar_t *icon, const std::wstring &t, const 
 static void gpu_card(Col &c)
 {
     static const std::vector<std::wstring> cards = video_gpu_names();
-    if (cards.size() > 1)
+    if (!cards.empty()) // 12-23 (user): on every PC, the guide points here
     {
         heading(c, tr(L"그래픽카드", L"Graphics card"));
+        const float top = c.y;
         const std::wstring chosen = ini_text(L"gpu_name", L"");
         static const std::wstring started = chosen; // what this run was started with
         std::vector<std::wstring> names = {tr(L"자동 (모니터가 연결된 카드)", L"Automatic (the card the monitor is on)")};
@@ -987,6 +988,7 @@ static void gpu_card(Col &c)
             if (button(c.x, c.y, c.w, 36, app.recording ? tr(L"녹화가 끝나면 다시 켜서 적용", L"Restart after the recording to apply") : tr(L"다시 켜서 적용", L"Restart to apply"), true, !app.recording, L"\xE72C")) { tuning_save(); guard_again(); }
             c.y += 44;
         }
+        mark(MK_CARD, c.x, top, c.w, c.y - top - 4); // the guide
     }
 }
 // 12-12 (user): the card's clock kept up while this program runs (vrr.cpp vrr_max_perf), on by default
@@ -1660,7 +1662,7 @@ static void page_record(Col &c)
     record_row(c);
     bool on = rec_on();
     if (on) note(c, tr(L"아래 설정은 다음 녹화부터 적용돼요", L"Changes below apply to the next recording"), 1, AMBER);
-    int k = segment_row(c, L"\xE7F4", tr(L"녹화 대상", L"What to record"), tr(L"보이는 그대로는 생성 프레임까지 녹화해요", L"As shown includes the made frames"), {tr(L"보이는 그대로", L"As shown"), tr(L"원본만", L"Originals only")}, rec_made ? 0 : 1);
+    int k = segment_row(c, L"\xE7F4", tr(L"녹화 대상", L"What to record"), rec_made ? tr(L"생성 프레임과 DLSS 5까지 화면 그대로 녹화해요", L"The made frames and DLSS 5 too, as on the screen") : tr(L"게임 화면만 녹화해요 · 생성 프레임과 DLSS 5는 빼요", L"The game's own picture: no made frames, no DLSS 5"), {tr(L"보이는 그대로", L"As shown"), tr(L"원본만", L"Originals only")}, rec_made ? 0 : 1);
     if (k >= 0) set(rec_made, k == 0);
     k = segment_row(c, L"\xE790", tr(L"코덱", L"Codec"), tr(L"HEVC가 더 깨끗해요 · 안 열리는 곳이 있으면 H.264", L"HEVC is cleaner · H.264 plays everywhere"), {tr(L"자동", L"Automatic"), L"HEVC", L"H.264"}, (int)rec_codec_pref);
     if (k >= 0) set(rec_codec_pref, k);
@@ -1687,7 +1689,7 @@ static void page_record(Col &c)
 }
 static float panel_width();
 // ---- user guide: the window goes dark, one place at a time is lit and explained (Next / Back / Skip) ----
-enum { M_NONE = -1, M_POWER = MK_POWER, M_PRESETS = MK_PRESETS, M_MODEL = MK_MODEL, M_MULT = MK_MULT, M_DEVICE = MK_DEVICE, M_FULL = MK_FULL, M_RECORD = MK_RECORD, M_RAIL_SCREEN = MK_RAIL_SCREEN, M_RAIL_SOUND = MK_RAIL_SOUND, M_RAIL_BENCH = MK_RAIL_BENCH, M_RAIL_GUIDE = MK_RAIL_GUIDE, M_RHYTHM = MK_RHYTHM, MARKS = MK_COUNT };
+enum { M_NONE = -1, M_POWER = MK_POWER, M_PRESETS = MK_PRESETS, M_MODEL = MK_MODEL, M_MULT = MK_MULT, M_DEVICE = MK_DEVICE, M_FULL = MK_FULL, M_RECORD = MK_RECORD, M_RAIL_SCREEN = MK_RAIL_SCREEN, M_RAIL_SOUND = MK_RAIL_SOUND, M_RAIL_BENCH = MK_RAIL_BENCH, M_RAIL_GUIDE = MK_RAIL_GUIDE, M_RHYTHM = MK_RHYTHM, M_CARD = MK_CARD, MARKS = MK_COUNT };
 static float marks[MARKS][4];
 static bool marked[MARKS];
 static void mark(int i, float x, float y, float w, float h) { marks[i][0] = x; marks[i][1] = y; marks[i][2] = w; marks[i][3] = h; marked[i] = true; }
@@ -1699,37 +1701,43 @@ static const GuideStep guide_steps[] = {
     {P_HOME, M_NONE, L"프쏙에 오신 걸 환영해요", L"Welcome to PEUSSOK",
      L"게임 화면의 프레임을 늘려서 더 부드럽게 보여 줘요. 캡처보드로 받은 콘솔 게임도, PC 게임 창도 돼요. 30fps 게임은 60fps 이상으로 보여요.\n\n먼저 입력을 고르고, 벤치마크로 이 컴퓨터에 맞는 설정을 넣은 다음 중요한 곳을 짧게 둘러볼게요.",
      L"PEUSSOK shows a game with more frames: a console through a capture card or a PC game window. A 30 fps game looks like 60 fps or more.\n\nFirst choose the input and let the benchmark set what suits this PC, then a short tour."},
-    {P_INPUT, M_DEVICE, L"1. 입력 고르기", L"1. Choose the input",
+    {P_INPUT, M_DEVICE, L"입력 고르기", L"Choose the input",
      L"왼쪽 '입력' 탭이에요. 콘솔이 연결된 캡처보드를 고르세요. 형식·해상도·초당 장수는 '자동'이 가장 좋아요.\n\nPC 게임이나 리모트 플레이는 입력 종류에서 '창'을 고르고 그 창을 고르세요. '게임 위에 겹쳐 보기'를 켜면 게임 창 위에 바로 보여요.", L"The Input tab on the left. Choose the card your console is connected to and leave the format on Automatic.\n\nFor a PC game or remote play, choose Window as the input type and pick its window. Turn on Show over the game to see it right over the game window."},
-    {P_HOME, M_RAIL_BENCH, L"2. 내 컴퓨터에 맞추기 (꼭 한 번)", L"2. Fit it to this PC (do this once)",
+    // 12-23 (user: "사용자 가이드 누르면 사용중인 그래픽카드 선택하라고 안내해줘"): on every PC
+    {P_INPUT, M_CARD, L"사용 중인 그래픽카드 고르기", L"Choose your graphics card",
+     L"'생성할 그래픽카드'에서 사용 중인 그래픽카드(GeForce RTX, Radeon RX)를 선택하고 '다시 켜서 적용'을 누르세요.\n\n노트북은 꼭 확인하세요. '자동'으로 두면 느린 내장 그래픽(Intel, Radeon Graphics)이 골라질 수 있어요.",
+     L"Choose your graphics card (GeForce RTX, Radeon RX) under Card for frame generation and press Restart to apply.\n\nCheck this on a laptop: Automatic may take the slow graphics of the processor (Intel, Radeon Graphics)."},
+    {P_HOME, M_RAIL_BENCH, L"내 컴퓨터에 맞추기 (꼭 한 번)", L"Fit it to this PC (do this once)",
      L"왼쪽 '벤치마크'에서 '전체'를 한 번 돌려 주세요. 모델마다 몇 배까지 되는지, NVIDIA VFG는 높음·보통·낮음 중 어디까지 되는지 재요 (몇 분 걸려요).\n\n끝나면 게임 프레임(30·60fps)을 고르고 '이 설정 쓰기'를 누르세요. 이 컴퓨터에 맞는 모델·배수·화질이 들어가요.",
      L"Run Full once in Benchmark on the left. It measures how far each model goes on this PC, and which NVIDIA VFG quality (high, medium, low) keeps up (a few minutes; the capture pauses meanwhile).\n\nThen pick your game's frame rate (30 or 60 fps) and press Use these settings: model, multiplier, quality and frame rhythm are set for this PC."},
-    {P_HOME, M_POWER, L"3. 켜고 끄기", L"3. On and off",
+    {P_HOME, M_POWER, L"켜고 끄기", L"On and off",
      L"가운데 원을 누르면 프레임 생성이 켜지고 꺼져요. 원 안에는 지금 보이는 fps와 원본 fps가 나와요. 단축키(기본 Ctrl+Alt+G)로도 돼요.", L"Click the circle to switch frame generation on or off. It shows the frames you see and the source frames. The hotkey (Ctrl+Alt+G by default) works too."},
-    {P_HOME, M_PRESETS, L"4. 반응과 화질 고르기", L"4. Response or quality",
+    {P_HOME, M_PRESETS, L"반응과 화질 고르기", L"Response or quality",
      L"모델을 고르면 그 모델에 맞는 프리셋이 자동으로 골라져요 (아래 '이 모델 권장'). 반응이 중요한 게임은 '초저지연', 부드러움이 중요하면 '화질 우선'을 고르세요. 바꾼 값은 모델마다 기억해요.", L"Choosing a model picks the preset that suits it ('recommended for this model' below). Instant for fast games, Quality for the smoothest motion. Your choice is kept per model."},
-    {P_HOME, M_PRESETS, L"5. 지연을 줄이려면", L"5. For the lowest latency",
+    {P_HOME, M_PRESETS, L"지연을 줄이려면", L"For the lowest latency",
      L"위 줄의 '지연'은 원본이 들어와서 화면에 나올 때까지의 시간이에요. 프리셋을 바꾸면 바로 달라져요. '생성'은 그래픽카드가 프레임을 만드는 시간이에요.\n\n지연을 줄이려면\n· '초저지연' 프리셋을 고르세요\n· 프레임 리듬을 '지연 우선'으로 (다음 단계)\n· 배수를 낮추세요 (4배 → 2배)\n· 전체 화면, G-SYNC·FreeSync를 켜세요",
      L"'Latency' in the line above is the time from an original coming in to the screen: it changes as soon as you pick a preset. 'Making' is the time the graphics card takes to make the frames.\n\nFor the lowest latency\n· pick Instant\n· set the frame rhythm to Latency first (next step)\n· use a lower multiplier (4x → 2x)\n· play in full screen with G-SYNC / FreeSync on"},
-    {P_HOME, M_RHYTHM, L"6. 프레임 리듬", L"6. Frame rhythm",
+    {P_HOME, M_RHYTHM, L"프레임 리듬", L"Frame rhythm",
      L"'고르게'(기본)는 모든 프레임을 같은 간격으로 보여 줘서 가장 부드러워요.\n\n'지연 우선'은 프레임이 준비되는 대로 바로 보여 줘서 지연이 짧아요 (NVIDIA VFG·RIFE에서 약 7 ms). 대신 조금 덜 고르게 보여요.\n\n반응이 중요한 게임은 '지연 우선'을 고르세요.",
      L"Even (the default) shows every frame at the same interval: the smoothest.\n\nLatency first shows each frame as soon as it is ready: shorter latency (about 7 ms with NVIDIA VFG and RIFE), a little less even.\n\nPick Latency first for games where response matters."},
-    {P_HOME, M_MODEL, L"7. 모델", L"7. Model",
+    {P_HOME, M_MODEL, L"모델", L"Model",
      L"프레임을 만드는 방법이에요. '추천'이 붙은 모델을 쓰세요. 모델을 고르면 그 모델에 맞는 권장 설정(지연·보호 기능)이 자동으로 들어가요.\n\nNVIDIA VFG·DLSS FG 파일은 프쏙에 함께 들어 있어서 따로 받을 필요가 없어요.", L"How the frames are made. Use the one marked Best here. Choosing a model also sets what suits it (latency and protection).\n\nThe NVIDIA VFG and DLSS FG files come with PEUSSOK: nothing to download."},
-    {P_HOME, M_MULT, L"8. 배수", L"8. Multiplier",
+    {P_HOME, M_MULT, L"배수", L"Multiplier",
      L"원본 한 장을 몇 장으로 늘릴지예요. 30fps 게임은 2배면 60, 4배면 120fps가 돼요. 모니터 주사율을 넘지 않게 고르세요 (60fps 게임은 2배).", L"How many frames per source frame: 30 fps becomes 60 with 2x, 120 with 4x. Stay within your monitor's refresh rate (2x for a 60 fps game)."},
-    {P_HOME, M_FULL, L"9. 전체 화면", L"9. Full screen",
+    {P_HOME, M_FULL, L"전체 화면", L"Full screen",
      L"게임은 전체 화면에서 하세요. 지연이 가장 짧아요. F11로도 바꿀 수 있고, Esc를 누르면 나와요.", L"Play in full screen: it has the lowest latency. F11 switches, Esc leaves."},
-    {P_HOME, M_RECORD, L"10. 녹화", L"10. Recording",
+    {P_HOME, M_RECORD, L"녹화", L"Recording",
      L"보이는 화면 그대로 소리와 함께 MP4로 저장해요. 다시 누르면 멈춰요. Ctrl+Alt+R로도 돼요. 그래픽카드 인코더를 써서 지연이 늘지 않아요.", L"Saves what you see, with sound, as MP4. Click again to stop. Ctrl+Alt+R works too. The graphics card's encoder is used, so latency does not grow."},
-    {P_SCREEN, M_RAIL_SCREEN, L"11. 화면 설정", L"11. Display settings",
+    {P_SCREEN, M_RAIL_SCREEN, L"화면 설정", L"Display settings",
      L"G-SYNC·FreeSync, HDR, 게임 화면 위 fps·지연 표시는 여기 있어요. 소리·녹화 설정은 그 아래 탭에 있어요.", L"G-SYNC/FreeSync, HDR and the on-screen fps and latency are here. Sound and recording have their own tabs below."},
     {P_HOME, M_RAIL_GUIDE, L"다 됐어요", L"All set",
      L"이 안내는 왼쪽 아래 '사용 가이드'에서 언제든 다시 볼 수 있어요. 자세한 내용은 설명서.txt에 있어요.", L"Open this tour again with Guide at the bottom left. More in the manual (설명서.txt / README.txt)."},
 };
 static const int GUIDE_STEPS = (int)(sizeof guide_steps / sizeof guide_steps[0]);
+static bool guide_has(int step) { static const bool any = !video_gpu_names().empty(); return guide_steps[step].mark != M_CARD || any; }
 static void guide_go(int step)
 {
+    if (step >= 0 && step < GUIDE_STEPS && !guide_has(step)) step += guide > step ? -1 : 1;
     if (step < 0 || step >= GUIDE_STEPS)
     {
         guide = -1;
@@ -1759,6 +1767,13 @@ static void guide_draw(float W, float H)
     const GuideStep &g = guide_steps[guide];
     bool hole = g.mark >= 0 && marked[g.mark];
     float hx = 0, hy = 0, hw = 0, hh = 0;
+    static int brought = -1; // a place further down its tab is scrolled into view once
+    if (hole && brought != guide)
+    {
+        brought = guide;
+        const float over = marks[g.mark][1] + marks[g.mark][3] - (H - 390);
+        if (g.mark == M_CARD && over > 0 && scroll_max[0] > 0) { scroll[0] = std::min(scroll_max[0], scroll[0] + over); repaint_all(); }
+    }
     if (hole) { hx = marks[g.mark][0] - 6; hy = marks[g.mark][1] - 6; hw = marks[g.mark][2] + 12; hh = marks[g.mark][3] + 12; }
     Ink dark = ink(0, 0, 0, 175);
     if (hole)
@@ -1790,8 +1805,10 @@ static void guide_draw(float W, float H)
     else cy = hy - 14 - chh;
     cy = std::min(std::max(TOP + 4.f, cy), H - chh - 12);
     box(cx, cy, cw, chh, 14, theme_shade(1.2f), ACCENT, 1.5f);
-    text(F_SMALL, SOFT, cx + 20, cy + 14, cw - 40, 20, A_LEFT, fmt(L"%d / %d", guide + 1, GUIDE_STEPS));
-    text(F_BOLD, TEXT, cx + 20, cy + 36, cw - 40, 26, A_LEFT, tr(g.t_ko, g.t_en));
+    int no = 0, all = 0; // the steps this PC has
+    for (int i = 0; i < GUIDE_STEPS; i++) if (guide_has(i)) { all++; if (i < guide) no++; }
+    text(F_SMALL, SOFT, cx + 20, cy + 14, cw - 40, 20, A_LEFT, fmt(L"%d / %d", no + 1, all));
+    text(F_BOLD, TEXT, cx + 20, cy + 36, cw - 40, 26, A_LEFT, no > 0 && no < all - 1 ? fmt(L"%d. %ls", no, tr(g.t_ko, g.t_en)) : std::wstring(tr(g.t_ko, g.t_en)));
     text(F_BODY, TEXT, cx + 20, cy + 68, cw - 40, 104 + more, A_WRAP, tr(g.b_ko, g.b_en));
     float by = cy + chh - 50;
     bool last = guide == GUIDE_STEPS - 1;
@@ -2086,7 +2103,15 @@ static void draw_bench(float W, float H)
     bool run = bench_running != 0;
     float x = RAIL + 12, w = W - RAIL - 32, y = TOP + 4, bx = x + w;
     text(F_TITLE, TEXT, x + 4, y, 400, 34, A_LEFT, tr(L"컴퓨터 성능 확인", L"Benchmark"));
-    text(F_SMALL, SOFT, x + 4, y + 36, w - 330, 22, A_LEFT, tr(L"60fps 테스트 영상으로 모델별 생성 시간을 측정해요. 측정하는 동안 캡처는 잠시 멈춰요.", L"Runs a 60 fps test image through the real pipeline. Capture pauses meanwhile."));
+    // 12-23 (user, a laptop with an RTX card: score 1): which card is measured has to be seen
+    static const std::vector<std::wstring> cards = video_gpu_names();
+    std::wstring rtx;
+    if (si.gpu.find(L"NVIDIA") == std::wstring::npos) for (const auto &n : cards) if (n.find(L"NVIDIA") != std::wstring::npos) rtx = n;
+    if (!run && r.valid && !r.gpu.empty() && r.gpu != si.gpu)
+        text(F_SMALL, AMBER, x + 4, y + 36, w - 360, 22, A_LEFT, fmt(tr(L"아래 결과는 %ls로 잰 것이고, 지금은 %ls로 켜져 있어요", L"These results are from %ls; now %ls is in use"), r.gpu.c_str(), si.gpu.c_str()));
+    else if (!rtx.empty())
+        text(F_SMALL, AMBER, x + 4, y + 36, w - 360, 22, A_LEFT, fmt(tr(L"지금은 %ls로 재요 · 입력 탭에서 %ls을(를) 고르세요", L"%ls is measured now; choose %ls on the Input tab"), si.gpu.c_str(), rtx.c_str()));
+    else text(F_SMALL, SOFT, x + 4, y + 36, w - 330, 22, A_LEFT, tr(L"60fps 테스트 영상으로 모델별 생성 시간을 측정해요. 측정하는 동안 캡처는 잠시 멈춰요.", L"Runs a 60 fps test image through the real pipeline. Capture pauses meanwhile."));
     if (run) { if (button(bx - 130, y + 10, 130, 42, tr(L"멈추기", L"Stop"), false, true, L"\xE71A")) bench_cancel(); }
     else
     {
@@ -2117,10 +2142,11 @@ static void draw_bench(float W, float H)
         text(F_SMALL, SOFT, sx + 18, y + 10, 120, 22, A_LEFT, tr(L"점수", L"Score"));
         text(F_HUGE, ACCENT_HI, sx + 18, y + 28, 190, 60, A_LEFT, fmt(L"%d", r.score));
         text(F_SMALL, SOFT, sx + 18, y + 92, 180, 20, A_LEFT, r.when + (r.full ? L"" : tr(L" · 빠르게", L" · quick")) + (r.game ? tr(L" · 게임 화면", L" · game") : L""));
-        text(F_SMALL, SOFT, sx + 18, y + 112, 190, 40, A_WRAP, tr(L"FSR 3.1·RIFE 4.6의 초당\n생성 프레임 수로 계산해요", L"Based on frames per second\nof FSR 3.1 and RIFE 4.6"));
+        text(F_SMALL, SOFT, sx + 18, y + 112, 190, 40, A_WRAP, fmt(tr(L"쓸 수 있는 모델 %d개의 평균\nRTX 5080 = 1000", L"Mean of the %d models it can use\nRTX 5080 = 1000"), r.scored));
         float rx = sx + 214, rw = cw - 230;
         text(F_SMALL, SOFT, rx, y + 10, rw, 22, A_LEFT, tr(L"추천 설정", L"Recommended"));
-        if (r.best_model >= 0)
+        int best_m, best_s;
+        if (bench_best(r, bench_fps, best_m, best_s))
         {
             // 1.0.5: settings for the game frame rate chosen below (30 / 60 / 120 fps), from what was measured:
             //   multiplier: the largest whose made pictures are all ready in time (mult30/60/120), never above the monitor's refresh;
@@ -2129,7 +2155,7 @@ static void draw_bench(float W, float H)
             //   start early: high when all made pictures fit in the last third of the picture coming in, low in the last fifth.
             //   Latency: even = made + (m-1)/m of the interval (+ room for a 2/3 cadence at 30 fps); latency first = made + the
             //   made pictures at 20% (at least a refresh each).
-            const BenchCell &b = r.cell[r.best_model][r.best_size];
+            const BenchCell &b = r.cell[best_m][best_s];
             const int fps = bench_fps;
             const double src = 1000.0 / fps, hz = r.monitor_hz > 0 ? (double)r.monitor_hz : 60.0, refresh = 1000.0 / hz;
             int m = std::min(fps == 30 ? b.mult30 : fps == 60 ? b.mult60 : b.mult120, std::max(1, (int)(hz / fps + 0.01)));
@@ -2140,14 +2166,14 @@ static void draw_bench(float W, float H)
             const double lat_fast = b.made + std::min((m - 1) * std::max(src / std::max(1, m) * 0.4, refresh + 0.1), (m - 1) * src / std::max(1, m)) + 0.5;
             if (m >= 2)
             {
-                text(F_HEAD, TEXT, rx, y + 28, rw, 28, A_LEFT, fmt(tr(L"%ls%ls · %ls · %d배 (%dfps 게임)", L"%ls%ls · %ls · %dx (%d fps game)"), model_by_id(r.model_id[r.best_model])->name, r.model_id[r.best_model] == 9 ? (std::wstring(L" ") + bench_vfg_q_name(bench_vfg_best_q(r, r.best_size, fps, m))).c_str() : L"", bench_size_name(r.best_size), m, fps));
+                text(F_HEAD, TEXT, rx, y + 28, rw, 28, A_LEFT, fmt(tr(L"%ls%ls · %ls · %d배 (%dfps 게임)", L"%ls%ls · %ls · %dx (%d fps game)"), model_by_id(r.model_id[best_m])->name, r.model_id[best_m] == 9 ? (std::wstring(L" ") + bench_vfg_q_name(bench_vfg_best_q(r, best_s, fps, m))).c_str() : L"", bench_size_name(best_s), m, fps));
                 text(F_SMALL, SOFT, rx, y + 56, rw, 22, A_LEFT, fmt(tr(L"프레임 리듬 %ls · 선행 생성 %ls · 화면 동기화 자동", L"Rhythm %ls · start early %ls · sync auto"), even ? tr(L"고르게", L"even") : tr(L"지연 우선", L"latency first"), early == 2 ? tr(L"강", L"high") : early == 1 ? tr(L"약", L"low") : tr(L"끔", L"off")));
                 text(F_SMALL, SOFT, rx, y + 78, rw, 22, A_LEFT, even ? fmt(tr(L"예상 지연 약 %.0f ms · 지연 우선이면 약 %.0f ms (덜 고름)", L"About %.0f ms; latency first about %.0f ms (less even)"), lat_even, lat_fast)
                                                                     : fmt(tr(L"예상 지연 약 %.0f ms · 고르게면 약 %.0f ms (더 부드러움)", L"About %.0f ms; even about %.0f ms (smoother)"), lat_fast, lat_even));
                 if (main_button(rx, y + 110, 124, 34, tr(L"이 설정 쓰기", L"Use these settings")))
                 {
-                    use_model(*model_by_id(r.model_id[r.best_model]));
-                    if (r.model_id[r.best_model] == 9) tune.vfg_q = bench_vfg_best_q(r, r.best_size, fps, m); // 12-11: the quality that keeps up
+                    use_model(*model_by_id(r.model_id[best_m]));
+                    if (r.model_id[best_m] == 9) tune.vfg_q = bench_vfg_best_q(r, best_s, fps, m); // 12-11: the quality that keeps up
                     tune.mult = m;
                     tune.pace = even ? 1 : 0;
                     tune.early = early;
@@ -2157,7 +2183,7 @@ static void draw_bench(float W, float H)
             }
             else text(F_BODY, AMBER, rx, y + 34, rw, 70, A_WRAP, fmt(tr(L"%dfps 게임은 이 모니터(%d Hz)에서 늘릴 여유가 없어요. 아래에서 다른 게임 프레임을 골라 보세요.", L"No room to multiply %d fps on this %d Hz monitor. Pick another game frame rate below."), fps, (int)hz));
         }
-        else text(F_BODY, AMBER, rx, y + 34, rw, 70, A_WRAP, tr(L"60fps를 2배로 만들 수 있는 모델이 없어요. 해상도를 낮추거나 30fps 게임에서 써 보세요.", L"No model can do 2x at 60 fps on this PC. Try a lower resolution or 30 fps games."));
+        else text(F_BODY, AMBER, rx, y + 34, rw, 70, A_WRAP, fmt(bench_fps == 30 ? tr(L"%dfps 게임을 2배로 만들 수 있는 모델이 없어요. 다른 프로그램을 끄고 다시 측정해 보세요.", L"No model can do 2x for a %d fps game on this PC. Close other programs and measure again.") : tr(L"%dfps 게임을 2배로 만들 수 있는 모델이 없어요. 아래에서 더 낮은 게임 프레임을 골라 보세요.", L"No model can do 2x for a %d fps game on this PC. Pick a lower game frame rate below."), bench_fps));
         if (button(rx + 132, y + 110, 124, 34, tr(L"결과 파일", L"Open results"), false, true, L"\xE8A5")) ShellExecuteW(nullptr, L"open", (data_dir() + L"\\benchmark.txt").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     else text(F_BODY, SOFT, sx + 18, y + 20, cw - 36, 110, A_WRAP, tr(L"아직 측정 기록이 없어요. 위의 \"빠르게\"나 \"전체\"를 누르면 모델별 사용 가능 여부, 최대 배수, 알맞은 해상도를 알려 줘요.", L"Not measured yet. Press Quick or Full to see which models work, up to which multiplier, and at which resolution."));
@@ -2184,7 +2210,10 @@ static void draw_bench(float W, float H)
         bool now = run && bench_model_now == m;
         if (now) fill(x + 1, ry + 1, 3, rh - 2, ACCENT);
         text(F_BOLD, now ? ACCENT_HI : TEXT, nx, ry + rh / 2 - 22, nw, 24, A_LEFT, model_by_id(r.model_id[m])->name);
-        text(F_SMALL, SOFT, nx, ry + rh / 2, nw, 20, A_LEFT, !r.reason[m].empty() ? r.reason[m] : r.model_id[m] == 9 || r.model_id[m] == 12 ? fmt(tr(L"VFG 보통 · 화질 %ls", L"VFG medium · quality %ls"), model_psnr(r.model_id[m])) : fmt(tr(L"화질 %ls", L"Quality %ls"), model_psnr(r.model_id[m])));
+        // 12-23 (user: the score per model, the ones that cannot be used left out)
+        const int out = r.valid && !run ? bench_out_why(r, m) : 3;
+        const std::wstring own = out == 0 ? fmt(tr(L" · %d점", L" · score %d"), r.model_score[m]) : out < 3 ? std::wstring(tr(L" · 점수 제외", L" · not scored")) : std::wstring();
+        text(F_SMALL, SOFT, nx, ry + rh / 2, nw, 20, A_LEFT, (!r.reason[m].empty() ? r.reason[m] : r.model_id[m] == 9 || r.model_id[m] == 12 ? fmt(tr(L"VFG 보통 · 화질 %ls", L"VFG medium · quality %ls"), model_psnr(r.model_id[m])) : fmt(tr(L"화질 %ls", L"Quality %ls"), model_psnr(r.model_id[m]))) + own);
         for (int i = 0; i < 3; i++)
         {
             const BenchCell &c = r.cell[m][i];
@@ -2195,9 +2224,9 @@ static void draw_bench(float W, float H)
                 text(F_BOLD, mult_color(k), cx, ry + rh / 2 - 22, colw - 8, 24, A_LEFT, k >= 2 ? fmt(tr(L"%d배 · %d fps", L"%dx · %d fps"), k, k * bench_fps) : std::wstring(tr(L"불가", L"Too slow")));
                 text(F_SMALL, SOFT, cx, ry + rh / 2, colw - 8, 20, A_LEFT, fmt(L"%.2f ms%ls · %.1f ms", (double)c.gen, c.flow == 2 ? L" (1/4)" : c.flow == 3 ? L" (1/8)" : L"", (double)c.latency));
             }
-            else text(F_SMALL, DIM, cx, ry, colw - 8, rh, A_LEFT, c.state == 2 ? tr(L"안 됨", L"Not possible") : now && bench_size_now == i ? tr(L"측정 중…", L"Measuring…") : L"—");
+            else text(F_SMALL, DIM, cx, ry, colw - 8, rh, A_LEFT, c.state == 4 ? tr(L"메모리 부족", L"Low memory") : c.state == 3 ? tr(L"멈춤", L"Stopped") : c.state == 2 ? tr(L"안 됨", L"Not possible") : now && bench_size_now == i ? tr(L"측정 중…", L"Measuring…") : L"—");
         }
-        int best = r.valid ? bench_recommended_size(r, m) : -1;
+        int best = r.valid ? bench_recommended_size(r, m, bench_fps) : -1;
         text(F_BOLD, best >= 0 ? TEXT : DIM, nx + nw + 3 * colw, ry, lw, rh, A_LEFT, best >= 0 ? bench_size_name(best) : r.valid ? tr(L"없음", L"None") : L"—");
     }
     for (int k = 0; k < vrows; k++)
@@ -2221,7 +2250,7 @@ static void draw_bench(float W, float H)
                 text(F_BOLD, mult_color(n), cx, ry + rh / 2 - 22, colw - 8, 24, A_LEFT, n >= 2 ? fmt(tr(L"%d배 · %d fps", L"%dx · %d fps"), n, n * bench_fps) : std::wstring(tr(L"불가", L"Too slow")));
                 text(F_SMALL, SOFT, cx, ry + rh / 2, colw - 8, 20, A_LEFT, fmt(L"%.2f ms · %.1f ms", (double)c.gen, (double)c.latency));
             }
-            else text(F_SMALL, DIM, cx, ry, colw - 8, rh, A_LEFT, c.state == 2 ? tr(L"안 됨", L"Not possible") : now && bench_size_now == i ? tr(L"측정 중…", L"Measuring…") : L"—");
+            else text(F_SMALL, DIM, cx, ry, colw - 8, rh, A_LEFT, c.state == 4 ? tr(L"메모리 부족", L"Low memory") : c.state == 3 ? tr(L"멈춤", L"Stopped") : c.state == 2 ? tr(L"안 됨", L"Not possible") : now && bench_size_now == i ? tr(L"측정 중…", L"Measuring…") : L"—");
         }
         text(F_BOLD, best >= 0 ? TEXT : DIM, nx + nw + 3 * colw, ry, lw, rh, A_LEFT, best >= 0 ? bench_size_name(best) : r.valid && r.vfg_q[k][2].state ? tr(L"없음", L"None") : L"—");
     }
@@ -2249,7 +2278,7 @@ static void draw_bench(float W, float H)
                 else text(F_BOLD, mult_color(k), cx, ry + rh / 2 - 22, colw - 8, 24, A_LEFT, k >= 2 ? fmt(tr(L"%d배 · %d fps", L"%dx · %d fps"), k, k * bench_fps) : std::wstring(tr(L"불가", L"Too slow")));
                 text(F_SMALL, SOFT, cx, ry + rh / 2, colw - 8, 20, A_LEFT, fmt(tr(L"DLSS 5 %.1f ms", L"DLSS 5 %.1f ms"), (double)n.ms));
             }
-            else text(F_SMALL, DIM, cx, ry, colw - 8, rh, A_LEFT, n.state == 2 ? tr(L"안 됨", L"Not possible") : now && bench_size_now == i ? tr(L"측정 중…", L"Measuring…") : r.valid && !r.full && i < 2 ? tr(L"전체에서 측정", L"In the full run") : L"—");
+            else text(F_SMALL, DIM, cx, ry, colw - 8, rh, A_LEFT, n.state == 4 ? tr(L"메모리 부족", L"Low memory") : n.state == 3 ? tr(L"멈춤", L"Stopped") : n.state == 2 ? tr(L"안 됨", L"Not possible") : now && bench_size_now == i ? tr(L"측정 중…", L"Measuring…") : r.valid && !r.full && i < 2 ? tr(L"전체에서 측정", L"In the full run") : L"—");
         }
         text(F_BOLD, best >= 0 ? TEXT : DIM, nx + nw + 3 * colw, ry, lw, rh, A_LEFT, best >= 0 ? bench_size_name(best) : r.valid && r.nr_model >= 0 && bench_fps != 120 ? tr(L"없음", L"None") : L"—");
     }

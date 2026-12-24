@@ -204,6 +204,10 @@ static const char par_src[] =
     "[numthreads(128,1,1)]void coarse_par(uint3 g:SV_GroupID,uint t:SV_GroupIndex){int2 o=int2(g.xy)*4;float best=1e9;uint bi=0xffffffff;"
     " [loop]for(uint i=t;i<209;i+=128){float2 v=float2((int)(i%19)-9,(int)(i/19)-5);float c=cost(o,v)+lambda*0.5*length(v);if(c<best){best=c;bi=i;}}"
     " keep(t,best,bi);if(t==0){uint i=pi[0];VOut[g.xy]=float2((int)(i%19)-9,(int)(i/19)-5);}}\n"
+    /* 12-23: the same pick as medoid (the first lowest), each candidate on its own thread */
+    "[numthreads(128,1,1)]void medoid_par(uint t:SV_GroupIndex){float best=1e9;uint bi=0xffffffff;"
+    " [loop]for(uint i=t;i<GW*GH;i+=128){float2 a=VIn[int2(i%GW,i/GW)];float s=0;[loop]for(uint j=0;j<GW*GH;j++){float2 b=VIn[int2(j%GW,j/GW)];s+=abs(a.x-b.x)+abs(a.y-b.y);}if(s<best){best=s;bi=i;}}"
+    " keep(t,best,bi);if(t==0){uint i=pi[0];VOut[int2(0,0)]=i==0xffffffff?float2(0,0):VIn[int2(i%GW,i/GW)]/float2(LW,LH);}}\n"
     "RWTexture2D<float4> WOut:register(u0);"
     "[numthreads(128,1,1)]void reach_wide(uint3 g:SV_GroupID,uint t:SV_GroupIndex){if(g.x>=GW||g.y>=GH)return;int2 o=int2(g.xy)*4;int2 pc0=int2(g.xy)/2,mx=int2(PW,PH)-1;"
     " gl=Glob[int2(0,0)]*float2(LW,LH);float2 pred=Coarse[min(pc0,mx)]*2;const int nx=2*RX/RS+1,ny=2*RY/RS+1;float best=1e9;uint bi=0xffffffff;"
@@ -258,6 +262,13 @@ static bool init(ID3D11Device *d)
     static const std::string quick = quick_source();
     if (!make(d, "coarse", &cs_coarse_q, quick.c_str()) || !make(d, "match", &cs_match_q, quick.c_str())) return false;
     bool ok = make(d, "down0", &cs_down0) && make(d, "down", &cs_down) && make(d, "coarse", &cs_coarse) && make(d, "match", &cs_match) && make(d, "median", &cs_median) && make(d, "medoid", &cs_medoid) && make(d, "fine", &cs_dense) && make(d, "solve", &cs_solve, fix_text()) && make(d, "solve", &cs_solve_strong, fix_text(true)) && make(d, "soften", &cs_soft, fix_text()) && make(d, "calm", &cs_calm, calm_src) && make(d, "trust", &cs_trust, trust_src) && make(d, "judge", &cs_judge, trust_src) && make(d, "wipe", &cs_wipe, trust_src) && make(d, "still", &cs_still, still_src) && make(d, "wide", &cs_wide, still_src);
+    if (ok && par_on() && !GetEnvironmentVariableW(L"PKAPP_MV_ONE", nullptr, 0))
+    {
+        ID3D11ComputeShader *m = nullptr;
+        static const std::string mp = std::string("#define RX 12\n#define RY 6\n#define RS 2\n") + base_src() + par_src;
+        if (make(d, "medoid_par", &m, mp.c_str())) { drop(cs_medoid); cs_medoid = m; }
+        else logf("motion: the camera's motion on one thread");
+    }
     ID3DBlob *v = compile(draw_src, "vsm", "vs_5_0"), *p = compile(draw_src, "psm", "ps_5_0");
     ok = ok && v && p && SUCCEEDED(d->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &vs)) && SUCCEEDED(d->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &ps));
     drop(v);
@@ -606,9 +617,18 @@ static const char depth_src[] = "cbuffer M:register(b0){float2 size;float2 k;flo
     "[numthreads(1,1,1)]void mvglobal(uint3 id:SV_DispatchThreadID){uint dw,dh;D.GetDimensions(dw,dh);float x[144],y[144];int n=0;"
     "for(int j=0;j<9;j++)for(int i=0;i<16;i++){float2 v=D[uint2((i+0.5)*dw/16,(j+0.5)*dh/9)];x[n]=v.x;y[n]=v.y;n++;}"
     "float mx=0,my=0;for(int a=0;a<144;a++){int lx=0,ly=0,ex=0,ey=0;for(int b=0;b<144;b++){lx+=x[b]<x[a]?1:0;ex+=x[b]<=x[a]?1:0;ly+=y[b]<y[a]?1:0;ey+=y[b]<=y[a]?1:0;}if(lx<=72&&ex>72)mx=x[a];if(ly<=72&&ey>72)my=y[a];}G[uint2(0,0)]=float2(mx,my);}"
+    /* 12-23 (RX 6600: this motion took 10 ms on the card at full clock, 2.1 on an RTX 3050 Ti laptop; two AMD cards of 2 and 28 units alike):
+       the median above runs its 20736 steps one after another on one thread, twice a pair. Here each sample's rank is counted by its own
+       thread, the same value comes out. PKAPP_MV_ONE=1 (tests): the single thread. */
+    "groupshared float gx[144];groupshared float gy[144];groupshared float2 gm;"
+    "[numthreads(144,1,1)]void mvglobal_par(uint t:SV_GroupIndex){uint dw,dh;D.GetDimensions(dw,dh);"
+    "float2 v=D[uint2((t%16+0.5)*dw/16,(t/16+0.5)*dh/9)];gx[t]=v.x;gy[t]=v.y;if(t==0)gm=0;GroupMemoryBarrierWithGroupSync();"
+    "int lx=0,ly=0,ex=0,ey=0;[loop]for(int b=0;b<144;b++){float x=gx[b],y=gy[b];lx+=x<v.x?1:0;ex+=x<=v.x?1:0;ly+=y<v.y?1:0;ey+=y<=v.y?1:0;}"
+    "if(lx<=72&&ex>72)gm.x=v.x;if(ly<=72&&ey>72)gm.y=v.y;GroupMemoryBarrierWithGroupSync();if(t==0)G[uint2(0,0)]=gm;}"
     "[numthreads(8,8,1)]void mvdepth(uint3 id:SV_DispatchThreadID){if(id.x>=(uint)size.x||id.y>=(uint)size.y)return;uint dw,dh;D.GetDimensions(dw,dh);"
     "float2 v=D[min(uint2((float2(id.xy)+0.5)/size*float2(dw,dh)),uint2(dw,dh)-1)];float2 g=Gs[uint2(0,0)];float d=length((v-g)*k);float np=max(nearPx,pad.x*length(g*k));Out[id.xy]=pad.y>0?1-0.8*saturate(log2(1+d/pad.y)/log2(1+1000/pad.y)):1-0.8*saturate(d/np)-(pad.z>0?pad.z*saturate(log2(1+max(d-np,0)/np)/log2(1+q.x/np)):0);}";
 static Tex mv_global;
+static const char *median_entry() { static const bool one = GetEnvironmentVariableW(L"PKAPP_MV_ONE", nullptr, 0) != 0; return one ? "mvglobal" : "mvglobal_par"; }
 static ID3D11Buffer *cb_mv;
 // 12-07 night: places just uncovered (background coming out from behind a moving figure) have no true match in the older picture,
 // so the motion search gives them the figure's motion or a mix, and FSR FG drags the figure's edge across them (the "jelly" and the
@@ -651,7 +671,7 @@ bool extra_mv_warm(ID3D11Device *d)
     }
     if (!cs_mvdepth)
     {
-        if (!(make(d, "mvglobal", &cs_mvglobal, depth_src) && make(d, "mvdepth", &cs_mvdepth, depth_src) && make_tex(d, mv_global, 1, 1, DXGI_FORMAT_R32G32_FLOAT)))
+        if (!(make(d, median_entry(), &cs_mvglobal, depth_src) && make(d, "mvdepth", &cs_mvdepth, depth_src) && make_tex(d, mv_global, 1, 1, DXGI_FORMAT_R32G32_FLOAT)))
         { drop(cs_mvglobal); drop(cs_mvdepth); return false; }
     }
     mv_smooth(nullptr, nullptr, 0, 0, d);
@@ -988,7 +1008,7 @@ bool extra_depth_out(ID3D11DeviceContext *c, ID3D11UnorderedAccessView *out, int
     {
         ID3D11Device *d = nullptr;
         c->GetDevice(&d);
-        bool ok = d && make(d, "mvglobal", &cs_mvglobal, depth_src) && make(d, "mvdepth", &cs_mvdepth, depth_src) && make_tex(d, mv_global, 1, 1, DXGI_FORMAT_R32G32_FLOAT);
+        bool ok = d && make(d, median_entry(), &cs_mvglobal, depth_src) && make(d, "mvdepth", &cs_mvdepth, depth_src) && make_tex(d, mv_global, 1, 1, DXGI_FORMAT_R32G32_FLOAT);
         drop(d);
         if (!ok) { drop(cs_mvglobal); drop(cs_mvdepth); return false; }
     }

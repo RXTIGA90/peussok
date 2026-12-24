@@ -8,9 +8,9 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "FileDescription", "Peussok"
-   VALUE "FileVersion", "1.2.0"
+   VALUE "FileVersion", "1.2.1"
    VALUE "ProductName", "Peussok"
-   VALUE "ProductVersion", "1.2.0"
+   VALUE "ProductVersion", "1.2.1"
    VALUE "LegalCopyright", "Copyright (c) 2026 RXTIGA90. All rights reserved."
   END
  END

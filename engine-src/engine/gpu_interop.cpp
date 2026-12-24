@@ -18,6 +18,7 @@
 #include "gpu.h"
 #include "mat.h"
 #include "rife.h"
+#include "popup_host.h"
 
 RIFE* pk_engine_rife(void* p);
 static std::string g_err;
@@ -156,6 +157,7 @@ struct GpuCtx {
     void* engine=nullptr; RIFE* r=nullptr; ncnn::VulkanDevice* vd=nullptr; VkDevice dev=VK_NULL_HANDLE; int w=0,h=0;
     ncnn::VkAllocator* alloc=nullptr; VkCommandPool pool=VK_NULL_HANDLE; VkCommandBuffer cb=VK_NULL_HANDLE; VkFence fence=VK_NULL_HANDLE;
     PFN_vkGetMemoryWin32HandlePropertiesKHR props=nullptr; GpuSlot slot[8]; int slots=0; ncnn::VkMat packed; double ms[3]={0,0,0};
+    int want=0,rule=0,box[4]={0,0,0,0};uint64_t rule_a=0,rule_b=0;PopState pop;GpuSlot flow; // 12-23 rife_protect.h
 };
 }
 extern "C" __declspec(dllexport) void* pk_gpu_ctx_create(void* engine,int w,int h,uint8_t* luid8){
@@ -183,11 +185,10 @@ static bool ctx_submit(GpuCtx* c,const std::function<void()>& record){
     vkResetFences(c->dev,1,&c->fence);VkResult rq=vkQueueSubmit(q,1,&si,c->fence);c->vd->reclaim_queue(qf,q);
     return rq==VK_SUCCESS&&vkWaitForFences(c->dev,1,&c->fence,VK_TRUE,~0ull)==VK_SUCCESS;
 }
-extern "C" __declspec(dllexport) int pk_gpu_ctx_import(void* p,HANDLE handle){
-    auto* c=static_cast<GpuCtx*>(p);if(!c||c->slots>=8)return -1;GpuSlot& s=c->slot[c->slots];
+static int ctx_import(GpuCtx* c,GpuSlot& s,HANDLE handle,VkFormat format,int w,int h,size_t bytes){
     VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};ext.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
-    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ic.pNext=&ext;ic.imageType=VK_IMAGE_TYPE_2D;ic.format=VK_FORMAT_B8G8R8A8_UNORM;
-    ic.extent={(uint32_t)c->w,(uint32_t)c->h,1};ic.mipLevels=1;ic.arrayLayers=1;ic.samples=VK_SAMPLE_COUNT_1_BIT;ic.tiling=VK_IMAGE_TILING_OPTIMAL;
+    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ic.pNext=&ext;ic.imageType=VK_IMAGE_TYPE_2D;ic.format=format;
+    ic.extent={(uint32_t)w,(uint32_t)h,1};ic.mipLevels=1;ic.arrayLayers=1;ic.samples=VK_SAMPLE_COUNT_1_BIT;ic.tiling=VK_IMAGE_TILING_OPTIMAL;
     ic.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;ic.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
     if(vkCreateImage(c->dev,&ic,nullptr,&s.img)){g_err="vkCreateImage";return -2;}
     VkMemoryRequirements mr;vkGetImageMemoryRequirements(c->dev,s.img,&mr);
@@ -198,12 +199,48 @@ extern "C" __declspec(dllexport) int pk_gpu_ctx_import(void* p,HANDLE handle){
     VkImportMemoryWin32HandleInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};imp.pNext=&ded;imp.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;imp.handle=handle;
     VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ma.pNext=&imp;ma.allocationSize=mr.size;ma.memoryTypeIndex=type;
     if(vkAllocateMemory(c->dev,&ma,nullptr,&s.mem)||vkBindImageMemory(c->dev,s.img,s.mem,0)){g_err="import memory";return -5;}
-    s.raw.create(c->w,c->h,(size_t)4,1,c->alloc);if(s.raw.empty()){g_err="VkMat";return -6;}
+    if(bytes){s.raw.create(w,h,bytes,1,c->alloc);if(s.raw.empty()){g_err="VkMat";return -6;}}
     VkImage img=s.img;
     if(!ctx_submit(c,[&]{VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};ib.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;ib.newLayout=VK_IMAGE_LAYOUT_GENERAL;
         ib.srcQueueFamilyIndex=ib.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;ib.image=img;ib.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};ib.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(c->cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&ib);})){g_err="layout";return -7;}
-    return c->slots++;
+    return 0;
+}
+extern "C" __declspec(dllexport) int pk_gpu_ctx_import(void* p,HANDLE handle){
+    auto* c=static_cast<GpuCtx*>(p);if(!c||c->slots>=8)return -1;
+    const int r=ctx_import(c,c->slot[c->slots],handle,VK_FORMAT_B8G8R8A8_UNORM,c->w,c->h,4);return r?r:c->slots++;
+}
+// 12-23 (rife_protect.h): protection by RIFE's motion.
+// want bit 0: find a panel that was replaced; bit 1: motion and mask into the texture given to pk_gpu_ctx_import_flow. Counts from
+// the next generate on. Returns what the last generate's pair needs: 0 nothing, 1 box (pixels: x0 y0 x1 y1) from the newer original;
+// bit 2 (4): the motion texture was written by the last generate.
+extern "C" __declspec(dllexport) void pk_gpu_ctx_protect_want(void* p,int want){auto* c=static_cast<GpuCtx*>(p);if(c)c->want=want;}
+extern "C" __declspec(dllexport) int pk_gpu_ctx_protect(void* p,int* box){
+    auto* c=static_cast<GpuCtx*>(p);if(!c||!c->r)return 0;
+    int out=c->flow.img&&c->r->flow_w?4:0;
+    const std::vector<uint32_t>& v=c->r->cells;if(!(c->want&1)||v.empty())return out;
+    if(c->rule_a!=c->r->cells_a||c->rule_b!=c->r->cells_b){
+        c->rule_a=c->r->cells_a;c->rule_b=c->r->cells_b;
+        const int cw=c->r->cells_w,ch=c->r->cells_h;const size_t n=(size_t)cw*ch;
+        std::vector<unsigned char> same(n),fit(n);for(size_t i=0;i<n;i++){same[i]=v[i]&255;fit[i]=(v[i]>>8)&255;}
+        int q[4]={0,0,0,0};c->rule=pop_judge(same.data(),fit.data(),cw,ch,c->pop,q,c->r->motion_w<400);
+        const double s=c->w<960?8.0:c->w/960.0*8.0; // a cell in pixels
+        auto px=[&](int k,int end){int r=(int)(k*s+0.5);return r<0?0:r>end?end:r;};
+        c->box[0]=px(q[0]-1,c->w);c->box[1]=px(q[1]-1,c->h);c->box[2]=px(q[2]+1,c->w);c->box[3]=q[3]>=ch?c->h:px(q[3]+1,c->h); // one cell wider
+    }
+    if(box)for(int i=0;i<4;i++)box[i]=c->box[i];
+    return out|c->rule;
+}
+extern "C" __declspec(dllexport) int pk_gpu_ctx_cells(void* p,uint32_t* out,int room,int* cw,int* ch){ // tests
+    auto* c=static_cast<GpuCtx*>(p);if(!c||!c->r||(int)c->r->cells.size()>room)return -1;*cw=c->r->cells_w;*ch=c->r->cells_h;
+    memcpy(out,c->r->cells.data(),c->r->cells.size()*4);return (int)c->r->cells.size();}
+// The size the shared R16G16B16A16_FLOAT texture must have.
+extern "C" __declspec(dllexport) void pk_gpu_ctx_flow_size(void* p,int* w,int* h){auto* c=static_cast<GpuCtx*>(p);const int sw=c->w<960?c->w:960;*w=sw;*h=2*(int)((double)c->h*sw/c->w+0.5);}
+extern "C" __declspec(dllexport) int pk_gpu_ctx_import_flow(void* p,HANDLE handle){
+    auto* c=static_cast<GpuCtx*>(p);if(!c||c->flow.img)return -1;int w,h;pk_gpu_ctx_flow_size(p,&w,&h);
+    const int r=ctx_import(c,c->flow,handle,VK_FORMAT_R16G16B16A16_SFLOAT,w,h,0);
+    if(r){if(c->flow.img)vkDestroyImage(c->dev,c->flow.img,nullptr);if(c->flow.mem)vkFreeMemory(c->dev,c->flow.mem,nullptr);c->flow=GpuSlot();}
+    return r;
 }
 // 2.4.0: change RIFE's flow size while running (worker thread only, no generate in flight). floor as in pk_set_flow_floor.
 // Returns 0, or <0 when the network could not be reloaded (the context must then not be used any more).
@@ -231,10 +268,17 @@ extern "C" __declspec(dllexport) int pk_gpu_ctx_generate(void* p,int a,uint64_t 
         if(need[0]>=0)c->slot[a].loaded=aid;if(need[1]>=0)c->slot[b].loaded=bid;
     }
     auto t1=clk::now();
+    c->r->protect_want=c->want&(c->flow.img?3:1);
     if(c->r->process_v4_gpu(c->slot[a].raw,c->slot[b].raw,t,c->packed,aid,bid)){g_err="rife";return -3;}
     auto t2=clk::now();
     if(!ctx_submit(c,[&]{bufbar(c->packed,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
-        region.bufferOffset=c->packed.buffer_offset();vkCmdCopyBufferToImage(c->cb,c->packed.buffer(),c->slot[out].img,VK_IMAGE_LAYOUT_GENERAL,1,&region);})){g_err="copy-out";return -4;}
+        region.bufferOffset=c->packed.buffer_offset();vkCmdCopyBufferToImage(c->cb,c->packed.buffer(),c->slot[out].img,VK_IMAGE_LAYOUT_GENERAL,1,&region);
+        ncnn::VkMat* f=c->flow.img?c->r->protect_flow():nullptr;
+        if(f){VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};bb.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;bb.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;bb.srcQueueFamilyIndex=bb.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+            bb.buffer=f->buffer();bb.offset=f->buffer_offset();bb.size=(VkDeviceSize)f->w*f->h*8;vkCmdPipelineBarrier(c->cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&bb,0,nullptr);
+            VkBufferImageCopy fr=region;fr.bufferOffset=f->buffer_offset();fr.imageExtent={(uint32_t)f->w,(uint32_t)f->h,1};
+            vkCmdCopyBufferToImage(c->cb,f->buffer(),c->flow.img,VK_IMAGE_LAYOUT_GENERAL,1,&fr);}
+        })){g_err="copy-out";return -4;}
     auto t3=clk::now();
     if(ms3){ms3[0]=ms(t0,t1);ms3[1]=ms(t1,t2);ms3[2]=ms(t2,t3);}
     return 0;
@@ -242,6 +286,7 @@ extern "C" __declspec(dllexport) int pk_gpu_ctx_generate(void* p,int a,uint64_t 
 extern "C" __declspec(dllexport) void pk_gpu_ctx_destroy(void* p){
     auto* c=static_cast<GpuCtx*>(p);if(!c)return;vkDeviceWaitIdle(c->dev);
     for(int i=0;i<c->slots;i++){c->slot[i].raw.release();if(c->slot[i].img)vkDestroyImage(c->dev,c->slot[i].img,nullptr);if(c->slot[i].mem)vkFreeMemory(c->dev,c->slot[i].mem,nullptr);}
+    if(c->flow.img)vkDestroyImage(c->dev,c->flow.img,nullptr);if(c->flow.mem)vkFreeMemory(c->dev,c->flow.mem,nullptr);
     c->packed.release();if(c->alloc)c->vd->reclaim_blob_allocator(c->alloc);
     if(c->fence)vkDestroyFence(c->dev,c->fence,nullptr);if(c->pool)vkDestroyCommandPool(c->dev,c->pool,nullptr);delete c;
 }

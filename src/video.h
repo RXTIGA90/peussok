@@ -83,6 +83,8 @@ void video_no_signal();        // forget the last pictures (input changed)
 std::string video_engine_error();
 std::string video_nr_error(); // empty: ready or off
 IDXGIAdapter1 *video_adapter();
+void video_mv_time_say(const char *when); // 12-23: log: the card's own time of the motion for FSR 3 / AMD FG beside the waiting
+void video_wait_card(); // 12-23: after a restart: until the chosen graphics card is there again (at most 25 s)
 // 1.1.2 dual GPU: the graphics cards (not the software one) and how the one in use was picked. ini gpu_name: empty = automatic
 // (the card the monitor of this window is on), else part of a card's name. Read once at start.
 std::vector<std::wstring> video_gpu_names();
@@ -102,6 +104,8 @@ inline int made_per_pair() // pictures made between two originals (12-05)
 }
 inline double latency_shown() { return latency_is_gen() ? num.picture.get() * made_per_pair() : num.latency.get(); }
 void gpu_wake(const char *why); // gpuwake.cpp: a graphics card at a low clock while made pictures are slow
+bool gpu_hold_possible();
+void gpu_hold(bool on);                       // 12-23: a card of another maker is kept busy (low priority) as long as this is on
 bool gpu_clock_low();                          // 12-12: below 80% of its top (or of a clock held lower)
 bool gpu_wake_wait(const char *why, int max_ms); // 12-12: wakes it and waits until it is up; false: it was up already
 extern void (*video_hook)(int made, int older, int newer); // tests: called after every made picture

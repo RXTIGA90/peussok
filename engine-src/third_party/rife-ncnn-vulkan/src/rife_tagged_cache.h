@@ -8,12 +8,14 @@ struct RifeTaggedCache {
     ncnn::VulkanDevice* device;
     ncnn::VkAllocator *blob, *staging;
     ncnn::VkMat padded[2],phase;
+    ncnn::VkMat small[2],cells,flow; // 12-23 rife_protect.h
+    uint64_t small_id[2]={0,0};
     int phase_w=0,phase_h=0;float phase_t=-1;
     uint64_t ids[2]={0,0};
     int width[2]={0,0}, height[2]={0,0};
     explicit RifeTaggedCache(ncnn::VulkanDevice* d):device(d),blob(d->acquire_blob_allocator()),staging(d->acquire_staging_allocator()){}
     ~RifeTaggedCache(){
-        padded[0].release();padded[1].release();phase.release();
+        padded[0].release();padded[1].release();phase.release();small[0].release();small[1].release();cells.release();flow.release();
         device->reclaim_blob_allocator(blob);device->reclaim_staging_allocator(staging);
     }
     int find(const ncnn::Mat& input,uint64_t id)const{
@@ -22,6 +24,7 @@ struct RifeTaggedCache {
         return -1;
     }
 };
+ncnn::VkMat* RIFE::protect_flow()const{return tagged_cache&&flow_w?&tagged_cache->flow:nullptr;}
 int RIFE::process_v4_tagged(const ncnn::Mat& a,const ncnn::Mat& b,float t,ncnn::Mat& output,uint64_t aid,uint64_t bid)const{
     const auto stage0=std::chrono::steady_clock::now();
     if(!tagged_cache)tagged_cache=new RifeTaggedCache(vkdev);
@@ -159,6 +162,12 @@ int RIFE::process_v4_gpu(const ncnn::VkMat& a,const ncnn::VkMat& b,float t,ncnn:
         cmd.record_pipeline(rife_v4_timestep,bindings,constants,phase);
     }
     ncnn::VkMat result;
+    // 12-23 rife_protect.h: the cells once per pair (3x and 4x: the first picture's answer counts for the pair)
+    ncnn::Mat cells_host;int ncw=0,nch=0,nfw=0,nfh=0;flow_w=flow_h=0;
+    if(!(protect_want&1)){cells.clear();cells_a=cells_b=0;}
+    const bool measure=(protect_want&1)&&rife_small&&rife_cells&&!(cells_a==aid&&cells_b==bid&&!cells.empty());
+    if(measure)cells.clear();
+    struct SmallGuard { RifeTaggedCache& c;bool ok=false; ~SmallGuard(){if(!ok)c.small_id[0]=c.small_id[1]=0;} } small_guard{cache};
     {
         ncnn::Extractor ex=flownet.create_extractor();
         ex.set_blob_vkallocator(cache.blob);ex.set_workspace_vkallocator(cache.blob);ex.set_staging_vkallocator(cache.staging);
@@ -172,6 +181,37 @@ int RIFE::process_v4_gpu(const ncnn::VkMat& a,const ncnn::VkMat& b,float t,ncnn:
             c[0].i=w;c[1].i=h;c[2].i=pw;c[3].i=ph;c[4].i=fm.w;c[5].i=fm.h;c[6].i=(int)fm.cstep;c[7].f=1.f/flow_scale;
             ncnn::VkMat size;size.w=w;size.h=h;size.c=1;
             cmd.record_pipeline(rife_tail,bindings,c,size);
+            const int sw=w<960?w:960,sh=(int)((double)h*sw/w+0.5);
+            std::vector<ncnn::vk_constant_type> k(12);
+            k[0].i=w;k[1].i=h;k[2].i=pw;k[3].i=ph;k[4].i=fm.w;k[5].i=fm.h;k[6].i=(int)fm.cstep;k[7].f=1.f/flow_scale;k[8].i=sw;k[9].i=sh;k[10].i=sw/8;k[11].i=sh/8;
+            if(measure){
+                int slot[2]={-1,-1};const uint64_t want[2]={aid,bid};
+                for(int i=0;i<2;i++)for(int j=0;j<2;j++)if(cache.small_id[j]==want[i]&&cache.small[j].w==sw&&cache.small[j].h==sh)slot[i]=j;
+                bool ok=true;
+                for(int i=0;i<2&&ok;i++)if(slot[i]<0){
+                    if(i==1&&aid==bid){slot[1]=slot[0];break;}
+                    const int j=slot[1-i]==0?1:0;ncnn::VkMat& s=cache.small[j];
+                    if(s.w!=sw||s.h!=sh||s.elemsize!=4)s.create(sw,sh,(size_t)4,1,cache.blob);
+                    if(s.empty()){ok=false;break;}
+                    std::vector<ncnn::VkMat> sb={i?b:a,s};std::vector<ncnn::vk_constant_type> q(5);
+                    q[0].i=w;q[1].i=h;q[2].i=sw;q[3].i=sh;q[4].i=(w+sw-1)/sw;
+                    ncnn::VkMat d;d.w=sw;d.h=sh;d.c=1;cmd.record_pipeline(rife_small,sb,q,d);
+                    cache.small_id[j]=want[i];slot[i]=j;
+                }
+                if(ok&&(cache.cells.w!=sw/8||cache.cells.h!=sh/8))cache.cells.create(sw/8,sh/8,(size_t)4,1,cache.blob);
+                if(ok&&!cache.cells.empty()){
+                    std::vector<ncnn::VkMat> cb={fm,cache.small[slot[0]],cache.small[slot[1]],cache.cells};
+                    ncnn::VkMat d;d.w=sw/8;d.h=sh/8;d.c=1;cmd.record_pipeline(rife_cells,cb,k,d);
+                    cmd.record_clone(cache.cells,cells_host,opt);ncw=sw/8;nch=sh/8;motion_w=fm.w;
+                }
+            }
+            if((protect_want&2)&&rife_flowout){
+                if(cache.flow.w!=sw||cache.flow.h!=sh*2)cache.flow.create(sw,sh*2,(size_t)8,1,cache.blob);
+                if(!cache.flow.empty()){
+                    std::vector<ncnn::VkMat> fb={fm,cache.flow};
+                    ncnn::VkMat d;d.w=sw;d.h=sh;d.c=1;cmd.record_pipeline(rife_flowout,fb,k,d);nfw=sw;nfh=sh;
+                }
+            }
         }
         else if(!flow_half){if(ex.extract("out0",result,cmd)){cache.width[0]=cache.width[1]=0;return -1;}}
         else{
@@ -197,6 +237,11 @@ int RIFE::process_v4_gpu(const ncnn::VkMat& a,const ncnn::VkMat& b,float t,ncnn:
     if(code){cache.width[0]=cache.width[1]=0;return code;}
     using ms=std::chrono::duration<double,std::milli>;const auto stage2=std::chrono::steady_clock::now();
     stage_ms[0]=ms(stage1-stage0).count();stage_ms[1]=ms(stage2-stage1).count();stage_ms[2]=0;
+    small_guard.ok=true;flow_w=nfw;flow_h=nfh;
+    if(ncw&&!cells_host.empty()){
+        cells_w=ncw;cells_h=nch;cells.resize((size_t)ncw*nch);cells_a=aid;cells_b=bid;
+        for(int y=0;y<nch;y++)memcpy(&cells[(size_t)y*ncw],cells_host.row<const uint32_t>(y),(size_t)ncw*4);
+    }
     submission.completed=true;
     return 0;
 }

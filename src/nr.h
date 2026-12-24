@@ -14,7 +14,9 @@ int nr_there();                                  // the same without waiting: 1 
 int nr_choice();                                 // changes when the file is looked at again
 // Setup thread; takes a second the first time. Empty: ready.
 std::string nr_open(ID3D11Device *dev, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers); // layers 1-5: the network looks at its own picture again
+void nr_prepare();                               // its shaders, ahead of time (does not wait)
 void nr_close();
+void nr_before_dlssg();                          // before the DLSS FG engine starts NGX: the driver learns where the DLSS 5 file is
 bool nr_ready(int w, int h);
 // Capture thread, on the frame device: `full` (a copy of the original) becomes the picture in `target`. motion: back to the picture before, in
 // its own pixels (may be null). False: nothing was drawn.
