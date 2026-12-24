@@ -377,6 +377,7 @@ static std::string engine_reason;
 static Lock reason_lock;
 static int engine_w, engine_h, engine_model = -1;
 static bool engine_multi, engine_fine; // fine: FSR 3 at 4K with the full flow
+static bool engine_words;             // 12-24: VFG was opened with the moving HUD apart (the text protection of VFG)
 static bool engine_two;               // 12-11: opened with two VFG models (high in the middle); part of what opens it again
 static int engine_vfgq = -1;          // VFG quality the engine (or the VFG beside DLSS FG) was opened with
 // 1.1.7 (12-09, user): VFG quality automatic = high where the card keeps up, else low (medium blends two pictures where the motion
@@ -511,6 +512,7 @@ static bool flow_raised;
 // same pairs: full 20.87 / half 25.26 dB turning, 38.19 / 38.33 calm; 58 / 25 ms), so it now uses half at 30 fps too.
 static int flow_base(int model) { (void)model; return (int64_t)W * H >= 2560LL * 1440 ? 2 : 1; }
 static int engine_family() { return engine_model >= 0 ? model_by_id(engine_model)->family : -1; }
+static bool text_still() { return tune.text && engine_family() != FAMILY_VFG; } // 12-24 (user): with VFG the text switch is the moving HUD (hudlayer.cpp); the still text made VFG worse beside subtitles
 // Motion check of made pictures: asked for, or where the picture matters most with a model that leaves ghosts beside moving figures.
 static bool nr_wanted();
 // 12-16 (user): DLSS 5 looks at every original while it can; behind, at every second to sixth one (nr.cpp share), so that the originals
@@ -1818,7 +1820,7 @@ static void measure(int older, int slot, bool fresh)
         hud_sources++;
     }
     else hud_sources = 0;
-    if (tune.text) { text_pass(older, slot); ctx->Flush(); }
+    if (text_still()) { text_pass(older, slot); ctx->Flush(); }
     else text_pairs = 0;
     { // 12-11: switched on again: start the evidence afresh
         static bool was;
@@ -2386,7 +2388,7 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     // Mode 0 for every model now.
     (void)fam;
     const unsigned clamp_mode = clamp_test >= 0 ? (unsigned)clamp_test : 0u;
-    bool hud = tune.hud && hud_sources >= 31, text = tune.text && text_pairs >= 1;
+    bool hud = tune.hud && hud_sources >= 31, text = text_still() && text_pairs >= 1;
     bool fix = repair_on() && extra_both_ready();
     const bool ov = ov_mode() && ov_pairs >= 1 && o_w.s;
     const bool drag = rf_now && rf_s && (hud || text || ov);
@@ -3815,7 +3817,7 @@ static DWORD WINAPI setup_main(void *)
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (tune.nr) nr_prepare();
-    if (const auto *m = model_by_id(tune.model); m && m->family == FAMILY_VFG) hudlayer_prepare(false);
+    if (const auto *m = model_by_id(tune.model); m && m->family == FAMILY_VFG && tune.text) hudlayer_prepare(false);
     if (dev) extra_init(dev); // not while a picture waits
     int failed_model = -1, failed_h = 0;
     while (!stop_all)
@@ -3958,7 +3960,8 @@ static DWORD WINAPI setup_main(void *)
         // 12-11 (user: 120 fps at 4x, after the benchmark only 3x until restarted): the benchmark ended on 2x with high, and back on
         // 4x nothing opened VFG again, so high stayed alone (no medium beside) and was too slow for 4x
         const bool two_now = vfg_mix() && vfgq == 2 && tune.vfg_q == 3 && tune.mult >= 3 && info->family == FAMILY_VFG;
-        if (engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_vfgq == vfgq && engine_two == two_now && num.engine_state == 2) continue;
+        const bool words = info->family == FAMILY_VFG && tune.text; // 12-24 (user): off: nothing of it runs, no memory and no time of it either
+        if (engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_vfgq == vfgq && engine_two == two_now && engine_words == words && num.engine_state == 2) continue;
         // 12-12 (user: "줄여줘", the 5080 slowed to a 3070): beside DLSS FG a VFG quality change (automatic high -> medium) opened
         // both again: DLSS FG 0.2 s + VFG 0.55 s with nothing made, then a cold DLSS FG: 1080p 36 / 4K 30 fps shown for 2 s. Now only
         // the VFG is opened again, aside, while DLSS FG goes on making every pair alone; then it is swapped in. PKAPP_ALT_REOPEN=0: as before.
@@ -4025,6 +4028,8 @@ static DWORD WINAPI setup_main(void *)
         engine_fine = fine;
         engine_vfgq = vfgq;
         engine_two = two_now;
+        if (words && !engine_words) InterlockedExchange(&hl_rest, 0); // switched on by hand: a new chance
+        engine_words = words;
         vfg_opened = GetTickCount64();
         if (why.empty() && info->family != FAMILY_EXTRA)
         {
@@ -4033,8 +4038,9 @@ static DWORD WINAPI setup_main(void *)
             if (memcmp(&d.AdapterLuid, engine.luid(), 8)) why = "engine uses another graphics card";
             hl_used = false;
             bool hl = false;
-            if (why.empty() && info->family == FAMILY_VFG) hudlayer_prepare(true); // before the picture has to wait
-            if (why.empty() && info->family == FAMILY_VFG && hudlayer_on()) { AcquireSRWLockExclusive(&gl.l); hl = hudlayer_make(dev, w, h); ReleaseSRWLockExclusive(&gl.l); }
+            if (why.empty() && words) hudlayer_prepare(true); // before the picture has to wait
+            if (!words) { AcquireSRWLockExclusive(&gl.l); hudlayer_free(); ReleaseSRWLockExclusive(&gl.l); }
+            if (why.empty() && words && hudlayer_on()) { AcquireSRWLockExclusive(&gl.l); hl = hudlayer_make(dev, w, h); ReleaseSRWLockExclusive(&gl.l); }
             for (int i = 0; why.empty() && i < 5; i++)
                 if (!engine.import(hl && i < INPUTS ? hudlayer_handle(i) : nt[i], i)) why = std::string("import: ") + engine.error();
             hl_used = hl && why.empty();
@@ -4065,6 +4071,44 @@ static DWORD WINAPI setup_main(void *)
             else FreeLibrary(rt);
         }
         bool ok = why.empty();
+        // 12-24 (user, the 5080 at the speed of a 5060 Ti): automatic showed 6 s of stutter (15 of 30 originals) until high was given
+        // up. Tried before anything is shown now, while the originals still go on alone: the pictures of one pair, over and over; one pair
+        // in time is enough and high it is (a fast card: one pair, 10-20 ms). Too slow every time: one step down at once. A card that
+        // is still at a low clock gets longer, the trial itself wakes it (a clock held low, as in the test, counts as its own).
+        // PKAPP_VFG_TRIAL=0: as before.
+        static const bool trial = [] { wchar_t v[4] = {}; return !(GetEnvironmentVariableW(L"PKAPP_VFG_TRIAL", v, 4) && v[0] == L'0'); }();
+        if (ok && trial && info->family == FAMILY_VFG && vfgq > 0 && tune.vfg_q == 3 && vfg_auto_floor() && !bench_running && src_ms > 5)
+        {
+            const double room = src_ms - (vfgq == 2 && nr_wanted() ? std::min(0.4 * src_ms, nr_ms() / std::max(1, (int)nr_every_now)) : 0.0);
+            const int n = std::max(2, (int)tune.mult);
+            const LONGLONG q0 = qpc();
+            double best = 1e9;
+            int runs = 0;
+            bool bad = false;
+            while (!bad)
+            {
+                const LONGLONG q1 = qpc();
+                for (int i = 1; i < n && !bad; i++) bad = engine.generate(0, 1ull << 60 | (runs * 2 + 1), 1, 1ull << 60 | (runs * 2 + 2), OUT0, (float)i / (float)n) != 0;
+                runs++;
+                best = std::min(best, ms_of(qpc() - q1));
+                const double t = ms_of(qpc() - q0);
+                if (best <= room || (runs >= 5 && t > (gpu_clock_low() ? 1300 : 400))) break;
+            }
+            logf("engine: VFG quality %s tried: a pair %.1f ms for %.1f (%d times, %.0f ms)", vfgq == 2 ? "high" : "medium", best, room, runs, ms_of(qpc() - q0));
+            if (!bad && best > room && (vfgq == 2 || (vfg_mix() && !vfg_mix_low)))
+            {
+                if (vfgq == 2) vfg_low_h = H; else vfg_mix_low = true;
+                vfg_lowered();
+                if (vfg_remember()) ini_set(vfg_low_key().c_str(), 1);
+                vfg_floor_at = GetTickCount64();
+                logf("engine: VFG quality automatic: %s before it is shown", vfgq == 2 ? vfg_mix() ? "high -> medium" : "high -> low" : "medium -> low");
+                hl_used = false;
+                engine.close();
+                engine_model = -1;
+                ReleaseSRWLockExclusive(&engine_lock.l);
+                continue;
+            }
+        }
         if (ok && info->family == FAMILY_DLSSG && vfg_installed() && !GetEnvironmentVariableW(L"PKAPP_NO_ALT", nullptr, 0))
         {
             const ModelInfo *v = model_by_id(9);

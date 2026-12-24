@@ -58,6 +58,10 @@ Texture2D B:register(t0);Texture2D A:register(t1);Texture2D<float2> Motion:regis
 Texture2D<float> Seed:register(t3);Texture2D<float> Mask:register(t4);Texture2D<float2> LB:register(t5);Texture2D<float2> LA:register(t6);
 Texture2D<float4> Cell:register(t7);Texture2D Fill:register(t8);Texture2D Clean:register(t9);Texture2D<float2> Camera:register(t10);
 Texture2D<float4> Hue:register(t11);Texture2D Other:register(t12);Texture2D<float> Chg:register(t13);Texture2D<float> Trust:register(t14);Texture2D<float4> Brim:register(t15);Texture2D<float> Fits:register(t16);RWTexture2D<float> O1:register(u0);RWTexture2D<float2> O2:register(u1);RWTexture2D<float4> O4:register(u2);
+// 12-24: a cell's long search held everything up, though the card had next to nothing to do: a few cells went through thousands of places one
+// after the other. The cells that need it are listed, and 64 threads share the places of each; which place wins is as before, to the bit.
+struct Job{uint2 c;float2 g;float rw;};AppendStructuredBuffer<Job> More:register(u3);StructuredBuffer<Job> Jobs:register(t17);
+groupshared float2 gb[64];groupshared float gw[49];groupshared float gq[49];groupshared float gs[196];groupshared float gz[196];groupshared float3 gv;groupshared float2 gl[64];groupshared int gdone;groupshared float3 gt;
 static const float3 Y=float3(0.2126,0.7152,0.0722);
 float band(float y){return max(1-smoothstep(0.13,0.16,y),smoothstep(0.73,0.76,y));}
 // and the very middle, where a crosshair is
@@ -139,14 +143,18 @@ bool goes_on(int2 c,float2 d){if(abs(d.x)<4||abs(d.y)>max(1.5,0.05*abs(d.x)))ret
 // per 2x2 cells at the bottom: x: of the edges that are not as in the original before, how many are found there at one other place (-1: nothing
 // changes); an edge is let off half its height, as icons go by parts of a pixel
 [numthreads(8,4,1)]void fits(uint3 id:SV_DispatchThreadID){int2 c=id.xy*2;O1[id.xy]=-1;if(any(c+1>=int2(cells))||c.y*2<=(int)cells.y||!past||max(max(now(c),now(c+1)),max(now(c+int2(1,0)),now(c+int2(0,1))))<0.5)return;
- int2 o=c*8+8;int2 at[48];float4 w[48];int n=0;[loop]for(int i=0;i<196&&n<48;i++){int j=(i*57)%196;int2 p=o+int2(j%14,j/14)*3-20;if(any(p<1)||any(p+2>=int2(size)))continue;float3 b=B.Load(int3(p,0)).rgb;if(most(abs(b-A.Load(int3(p,0)).rgb))<0.08)continue;
-  float3 lo=b,hi=b;[unroll]for(int e=0;e<9;e++){float3 q=B.Load(int3(p+int2(e%3,e/3)-1,0)).rgb;lo=min(lo,q);hi=max(hi,q);}float g=most(hi-lo);if(g<0.1)continue;at[n]=p;w[n]=float4(b,0.03+0.5*g);n++;}
- if(n<6)return;
+ Job more;more.c=id.xy;more.g=0;more.rw=0;More.Append(more);}
+groupshared float4 fv[196];groupshared int2 fa[48];groupshared float4 fw[48];groupshared int fn;groupshared int fr[325];groupshared int2 fd[3];
+[numthreads(64,1,1)]void fits2(uint3 G:SV_GroupID,uint gi:SV_GroupIndex){uint2 id=Jobs[G.x].c;int2 c=id*2,o=c*8+8;int I=gi;
+ {[loop]for(int i=I;i<196;i+=64){fv[i]=0;int j=(i*57)%196;int2 p=o+int2(j%14,j/14)*3-20;if(any(p<1)||any(p+2>=int2(size)))continue;float3 b=B.Load(int3(p,0)).rgb;if(most(abs(b-A.Load(int3(p,0)).rgb))<0.08)continue;
+  float3 lo=b,hi=b;[unroll]for(int e=0;e<9;e++){float3 q=B.Load(int3(p+int2(e%3,e/3)-1,0)).rgb;lo=min(lo,q);hi=max(hi,q);}float g=most(hi-lo);if(g<0.1)continue;fv[i]=float4(b,0.03+0.5*g);}}GroupMemoryBarrierWithGroupSync();
+ if(!gi){int n=0;[loop]for(int i=0;i<196&&n<48;i++)if(fv[i].a>0){int j=(i*57)%196;fa[n]=o+int2(j%14,j/14)*3-20;fw[n]=fv[i];n++;}fn=n;}GroupMemoryBarrierWithGroupSync();
  // the wide search with sixteen of them, the best three places with all: only 0.75 matters (trust)
- int few=min(n,16);int3 top=-1;int2 td[3];td[0]=td[1]=td[2]=0;[loop]for(int k=0;k<325;k++){int2 d=int2(k%25,k/25)*2-int2(24,12);if(k==162)continue;int r=0;[loop]for(int a=0;a<few;a++)r+=most(abs(A.Load(int3(clamp(at[a]+d,0,int2(size)-1),0)).rgb-w[a].rgb))<w[a].a;
-  if(r>top.x){top=int3(r,top.x,top.y);td[2]=td[1];td[1]=td[0];td[0]=d;}else if(r>top.y){top=int3(top.x,r,top.y);td[2]=td[1];td[1]=d;}else if(r>top.z){top.z=r;td[2]=d;}}
- int be=-1;[loop]for(int z=0;z<36;z++){int2 d=(z<9?td[0]:z<18?td[1]:z<27?td[2]:0)+int2(z%3,(z%9)/3)-1;if(!d.x&&!d.y)continue;int r=0;[loop]for(int a=0;a<n;a++)r+=most(abs(A.Load(int3(clamp(at[a]+d,0,int2(size)-1),0)).rgb-w[a].rgb))<w[a].a;be=max(be,r);}
- O1[id.xy]=(float)be/n;}
+ int few=min(fn,16);if(fn>=6){[loop]for(int k=I;k<325;k+=64){int2 d=int2(k%25,k/25)*2-int2(24,12);int r=0;[loop]for(int a=0;a<few;a++)r+=most(abs(A.Load(int3(clamp(fa[a]+d,0,int2(size)-1),0)).rgb-fw[a].rgb))<fw[a].a;fr[k]=r;}}GroupMemoryBarrierWithGroupSync();
+ if(!gi){int3 top=-1;int2 td[3];td[0]=td[1]=td[2]=0;if(fn>=6)[loop]for(int k=0;k<325;k++){if(k==162)continue;int r=fr[k];int2 d=int2(k%25,k/25)*2-int2(24,12);
+  if(r>top.x){top=int3(r,top.x,top.y);td[2]=td[1];td[1]=td[0];td[0]=d;}else if(r>top.y){top=int3(top.x,r,top.y);td[2]=td[1];td[1]=d;}else if(r>top.z){top.z=r;td[2]=d;}}fd[0]=td[0];fd[1]=td[1];fd[2]=td[2];}GroupMemoryBarrierWithGroupSync();
+ if(I<36){int r=-1;int2 d=(I<27?fd[min(I/9,2)]:0)+int2(I%3,(I%9)/3)-1;if(fn>=6&&any(d!=0)){r=0;[loop]for(int a=0;a<fn;a++)r+=most(abs(A.Load(int3(clamp(fa[a]+d,0,int2(size)-1),0)).rgb-fw[a].rgb))<fw[a].a;}fr[I]=r;}GroupMemoryBarrierWithGroupSync();
+ if(gi||fn<6)return;int be=-1;[loop]for(int z=0;z<36;z++)be=max(be,fr[z]);O1[id]=(float)be/fn;}
 [numthreads(8,4,1)]void find(uint3 id:SV_DispatchThreadID){int2 c=id.xy,Q=int2(size/4)-1;if(any(id.xy>=cells))return;float m=0;[unroll]for(int k=0;k<4;k++)m=max(m,Mask[min(c*2+int2(k&1,k>>1),Q)]);
  if(past&&mid(c)){O4[c]=now(c)>0.5&&was(c)>0.02?float4(0,0,1,2):0;return;} // a crosshair (stay)
  if(m<0.02||!past||out_(c)){O4[c]=0;return;}
@@ -182,23 +190,38 @@ bool goes_on(int2 c,float2 d){if(abs(d.x)<4||abs(d.y)>max(1.5,0.05*abs(d.x)))ret
  // 12-24 (demo video: "1.10 km" under the compass broke): before a palm that goes by a letter that stands did not look as before with what is
  // around it, and a "1" was found on the next "1". The letters' own pixels, whatever is behind: at the same place, and not 8 beside it?
  if(!low&&!sign){float k0,k1,k2,l0=lone(o,0,k0);[branch]if(k0>=8&&l0<0.05){if(min(lone(o,float2(-8,0),k1),lone(o,float2(8,0),k2))>l0+0.04){O4[c]=float4(0,0,rw,-2);return;}}} // nested: && works out both sides
- int2 q=c*2;float wq[49];[loop]for(int i=0;i<49;i++)wq[i]=hbq(clamp(q+int2(i%7,i/7)-3,0,Q));int far=sign?56:24; // a sign over the place to go to crosses the picture as fast as the camera turns
- int st=low&&!sign?FINE:2;be=1e9;int2 bq=0;[loop]for(int y=-8;y<=8;y+=st)[loop]for(int x=-far;x<=far;x+=st){float r=0;[loop]for(int i=0;i<49;i+=2){float z=haq(q+int2(i%7,i/7)-3+int2(x,y))-wq[i];r+=z*z;}r*=1+(sign?0.0001:0.0004)*(x*x+y*y);if(r<be){be=r;bq=int2(x,y);}}
- int2 b1=bq;be=1e9;[loop]for(int y=-1;y<=1;y++)[loop]for(int x=-1;x<=1;x++){float r=0;[loop]for(int i=0;i<49;i++){float z=haq(q+int2(i%7,i/7)-3+b1+int2(x,y))-wq[i];r+=z*z;}if(r<be){be=r;bq=b1+int2(x,y);}}
- bd=bq*4;be=1e9;float2 b0=bd;
- [loop]for(int y=-2;y<=2;y++)[loop]for(int x=-2;x<=2;x++){float2 d=b0+float2(x,y)*2;float r=0;[loop]for(int i=0;i<49;i++){float z=ha(o+(int2(i%7,i/7)-3)*4+d)-w[i];r+=z*z;}if(r<be){be=r;bd=d;}}
- float ws[196];sq=0;av=0;[loop]for(int i=0;i<196;i++){ws[i]=hb(o+(float2(i%14,i/14)-6.5)*2);av+=ws[i];sq+=ws[i]*ws[i];}dev=max(sqrt(max(sq/196-av*av/38416,0)),0.02);
- b0=bd;be=1e9;[loop]for(int y=-1;y<=1;y++)[loop]for(int x=-1;x<=1;x++){float2 d=b0+float2(x,y);float r=0;[loop]for(int i=0;i<196;i++){float z=ha(o+(float2(i%14,i/14)-6.5)*2+d)-ws[i];r+=z*z;}if(r<be){be=r;bd=d;}}
+ O4[c]=float4(0,0,rw,0);Job more;more.c=c;more.g=g;more.rw=rw;More.Append(more);}
+[numthreads(64,1,1)]void find2(uint3 G:SV_GroupID,uint gi:SV_GroupIndex){Job job=Jobs[G.x];int2 c=job.c,Q=int2(size/4)-1;float2 g=job.g,cam=Camera[uint2(0,0)];float rw=job.rw;
+ float m=0;[unroll]for(int k0=0;k0<4;k0++)m=max(m,Mask[min(c*2+int2(k0&1,k0>>1),Q)]);
+ bool sign=off(c);float2 o=c*8+3.5;bool low=c.y*2>(int)cells.y,held=Seed[c]>0.6&&m>0.5&&was(c)>0.5,turning=length(cam)>12;int2 q=c*2;int I=gi;
+ if(I<49){gw[I]=hb(o+(int2(I%7,I/7)-3)*4);gq[I]=hbq(clamp(q+int2(I%7,I/7)-3,0,Q));}{[loop]for(int i=I;i<196;i+=64)gs[i]=hb(o+(float2(i%14,i/14)-6.5)*2);}if(!gi)gdone=0;GroupMemoryBarrierWithGroupSync();
+ int far=sign?56:24; // a sign over the place to go to crosses the picture as fast as the camera turns
+ int st=low&&!sign?FINE:2,nx=2*far/st+1,all_=nx*(16/st+1);float2 b=float2(1e9,0);
+ [loop]for(int n=I;n<all_;n+=64){int x=-far+(n%nx)*st,y=-8+(n/nx)*st;float r=0;[loop]for(int i=0;i<49;i+=2){float z=haq(q+int2(i%7,i/7)-3+int2(x,y))-gq[i];r+=z*z;}r*=1+(sign?0.0001:0.0004)*(x*x+y*y);if(r<b.x)b=float2(r,n);}gb[I]=b;GroupMemoryBarrierWithGroupSync();
+ if(!gi){float2 b=float2(1e9,0);[loop]for(int k=0;k<64;k++)if(gb[k].x<b.x||(gb[k].x==b.x&&gb[k].y<b.y))b=gb[k];gv=float3(-far+((int)b.y%nx)*st,-8+((int)b.y/nx)*st,0);}GroupMemoryBarrierWithGroupSync();
+ if(I<9){int2 b1=gv.xy;float r=0;[loop]for(int i=0;i<49;i++){float z=haq(q+int2(i%7,i/7)-3+b1+int2(I%3-1,I/3-1))-gq[i];r+=z*z;}gb[I]=float2(r,I);}GroupMemoryBarrierWithGroupSync();
+ if(!gi){float2 b=float2(1e9,0);[loop]for(int k=0;k<9;k++)if(gb[k].x<b.x||(gb[k].x==b.x&&gb[k].y<b.y))b=gb[k];gv.xy=(gv.xy+float2((int)b.y%3-1,(int)b.y/3-1))*4;}GroupMemoryBarrierWithGroupSync();
+ if(I<25){float2 d=gv.xy+float2(I%5-2,I/5-2)*2;float r=0;[loop]for(int i=0;i<49;i++){float z=ha(o+(int2(i%7,i/7)-3)*4+d)-gw[i];r+=z*z;}gb[I]=float2(r,I);}GroupMemoryBarrierWithGroupSync();
+ if(!gi){float2 b=float2(1e9,0);[loop]for(int k=0;k<25;k++)if(gb[k].x<b.x||(gb[k].x==b.x&&gb[k].y<b.y))b=gb[k];gv.xy+=float2((int)b.y%5-2,(int)b.y/5-2)*2;}GroupMemoryBarrierWithGroupSync();
+ if(I<9){float2 d=gv.xy+float2(I%3-1,I/3-1);float r=0;[loop]for(int i=0;i<196;i++){float z=ha(o+(float2(i%14,i/14)-6.5)*2+d)-gs[i];r+=z*z;}gb[I]=float2(r,I);}GroupMemoryBarrierWithGroupSync();
+ if(!gi){float2 b=float2(1e9,0);[loop]for(int k=0;k<9;k++)if(gb[k].x<b.x||(gb[k].x==b.x&&gb[k].y<b.y))b=gb[k];gv=float3(gv.xy+float2((int)b.y%3-1,(int)b.y/3-1),b.x);}GroupMemoryBarrierWithGroupSync();
  // "10" to "09": the "0" was found on the "0" beside it: what has letters beside it in its line that stand, stands, too
- if(!low&&!sign&&abs(bd.x)>10&&abs(bd.y)<4){[loop]for(int i=0;i<6;i++){float2 p=o+float2((i<3?i-3:i-2)*24,0);float k,l=lone(p,0,k);[branch]if(k>=8&&l<0.05){if(min(lone(p,float2(-8,0),k),lone(p,float2(8,0),k))>l+0.04){O4[c]=float4(0,0,rw,-2);return;}}}}
- if(!low&&!sign&&length(bd)>10){float k,l1=lone(o,bd,k),lb=9;float2 bs=0;[loop]for(int i=0;i<45;i++){float2 d=int2(i%9-4,i/9-2)*2;float l=lone(o,d,k);if(l<lb){lb=l;bs=d;}}
-  if(k>=8&&lb<0.07&&lb<l1+0.01){float2 b2=bs;[loop]for(int j=0;j<9;j++){float2 d=b2+int2(j%3-1,j/3-1);float l=lone(o,d,k);if(l<lb){lb=l;bs=d;}}
-   if(lb<0.06&&min(lone(o,bs-float2(8,0),k),lone(o,bs+float2(8,0),k))>lb+0.04){bd=bs;be=0;[loop]for(int i=0;i<196;i++){float z=ha(o+(float2(i%14,i/14)-6.5)*2+bd)-ws[i];be+=z*z;}}}}
+ if(I<18&&!low&&!sign&&abs(gv.x)>10&&abs(gv.y)<4){int i=I/3;float k,l=lone(o+float2((i<3?i-3:i-2)*24,0),float2(I%3==1?-8:I%3==2?8:0,0),k);gl[I]=float2(l,k);}GroupMemoryBarrierWithGroupSync();
+ if(!gi&&!low&&!sign&&abs(gv.x)>10&&abs(gv.y)<4){[loop]for(int i=0;i<6;i++)if(gl[i*3].y>=8&&gl[i*3].x<0.05&&min(gl[i*3+1].x,gl[i*3+2].x)>gl[i*3].x+0.04)gdone=1;}GroupMemoryBarrierWithGroupSync();
+ if(I<46&&!gdone&&!low&&!sign&&length(gv.xy)>10){float k,l=lone(o,I<45?float2(int2(I%9-4,I/9-2)*2):gv.xy,k);gl[I]=float2(l,k);}GroupMemoryBarrierWithGroupSync();
+ if(!gi){gt=float3(0,0,9);if(!gdone&&!low&&!sign&&length(gv.xy)>10){float lb=9,k=gl[44].y;float2 bs=0;[loop]for(int i=0;i<45;i++)if(gl[i].x<lb){lb=gl[i].x;bs=int2(i%9-4,i/9-2)*2;}if(k>=8&&lb<0.07&&lb<gl[45].x+0.01)gt=float3(bs,lb);}}GroupMemoryBarrierWithGroupSync();
+ if(I<9&&gt.z<9){float k,l=lone(o,gt.xy+int2(I%3-1,I/3-1),k);gl[I]=float2(l,k);}GroupMemoryBarrierWithGroupSync();
+ if(!gi&&gt.z<9){float lb=gt.z;float2 b2=gt.xy;[loop]for(int j=0;j<9;j++)if(gl[j].x<lb){lb=gl[j].x;gt.xy=b2+int2(j%3-1,j/3-1);}gt.z=lb<0.06?lb:9;}GroupMemoryBarrierWithGroupSync();
+ if(I<2&&gt.z<9){float k,l=lone(o,gt.xy+float2(I?8:-8,0),k);gl[I]=float2(l,k);}if(gt.z<9){[loop]for(int i=I;i<196;i+=64){float z=ha(o+(float2(i%14,i/14)-6.5)*2+gt.xy)-gs[i];gz[i]=z*z;}}GroupMemoryBarrierWithGroupSync();
+ if(!gi&&gt.z<9&&min(gl[0].x,gl[1].x)>gt.z+0.04){float be=0;[loop]for(int i=0;i<196;i++)be+=gz[i];gv=float3(gt.xy,be);}GroupMemoryBarrierWithGroupSync();
+ if(I<4){float2 d=gv.xy+(I<2?float2(I*24-12,0):float2(0,I*24-60));float r=0;[loop]for(int i=0;i<196;i+=3){float z=ha(o+(float2(i%14,i/14)-6.5)*2+d)-gs[i];r+=z*z;}gb[I].x=r;}GroupMemoryBarrierWithGroupSync();
+ if(gi)return;if(gdone){O4[c]=float4(0,0,rw,-2);return;}
+ float2 bd=gv.xy;float be=gv.z,sq=0,av=0;{[loop]for(int i=0;i<196;i++){av+=gs[i];sq+=gs[i]*gs[i];}}float dev=max(sqrt(max(sq/196-av*av/38416,0)),0.02);
  // a straight edge fits anywhere along itself: it tells nothing by itself, the cells beside it may take it along (vote)
- float ne=1e9;[loop]for(int e=0;e<4;e++){float2 d=bd+(e<2?float2(e*24-12,0):float2(0,e*24-60));float r=0;[loop]for(int i=0;i<196;i+=3){float z=ha(o+(float2(i%14,i/14)-6.5)*2+d)-ws[i];r+=z*z;}ne=min(ne,r);}
+ float ne=min(min(gb[0].x,gb[1].x),min(gb[2].x,gb[3].x));
  float er=sqrt(be/196)/dev;bool sure=sqrt(ne/66)/dev>er+0.3;
  // 12-23: a wire or the edge of a roof before the sky, aslant, too: all its slopes point one way
- bool wire=false;if(!low){float X=0,Z=0,W=0;[loop]for(int i=0;i<169;i++){int a=i%13+(i/13)*14;float x=ws[a+1]-ws[a],y=ws[a+14]-ws[a];X+=x*x;Z+=y*y;W+=x*y;}float t=sqrt((X-Z)*(X-Z)+4*W*W);wire=X+Z-t<0.12*(X+Z+t);if(wire)sure=false;}
+ bool wire=false;if(!low){float X=0,Z=0,W=0;[loop]for(int i=0;i<169;i++){int a=i%13+(i/13)*14;float x=gs[a+1]-gs[a],y=gs[a+14]-gs[a];X+=x*x;Z+=y*y;W+=x*y;}float t=sqrt((X-Z)*(X-Z)+4*W*W);wire=X+Z-t<0.12*(X+Z+t);if(wire)sure=false;}
 bool own=length(bd-g)>max(3,0.15*length(g));
  // at the bottom the player's legs move in their own way too: what is large there is no marker, the engine sees where it goes
  if(sign)own=er<0.5;else if(own&&low&&!held){int k=0;[unroll]for(int i=0;i<8;i++){float2 a;sincos(i*0.785398,a.y,a.x);if(length(Motion.SampleLevel(s,(o+a*56)/size,0)*size/msize-bd)<max(4,0.2*length(bd)))k++;}if(k>=3)own=false;}
@@ -233,17 +256,18 @@ bool own=length(bd-g)>max(3,0.15*length(g));
 // Pieces of a map that turns do not. 1: how sure, for a cell in the middle of one; 2: what belongs to none is the engine's
 bool same(float4 v,float2 d){return v.w>0.4&&v.w<1.5&&all(abs(v.xy-d)<=1.01);}
 [numthreads(8,4,1)]void icon1(uint3 id:SV_DispatchThreadID){int2 c=id.xy;if(any(id.xy>=cells))return;O1[c]=0;float4 v=Cell[c];if(c.y*2<=(int)cells.y||Trust[c]>0.3||((c.x+c.y)&1)||mid(c)||v.w<0.4||v.w>1.5)return;
- int n=0,far=0;[loop]for(int y=-9;y<=9;y++)[loop]for(int x=-9;x<=9;x++){int a=max(abs(x),abs(y));if(a==5||(a>5&&((x+y)&1)))continue;int2 q=c+int2(x,y);if(any(q<0)||any(q>=int2(cells))||!same(Cell[q],v.xy))continue;if(a<5)n++;else far+=2;}
- if(n<8)return;
- int e=0,k=0;[loop]for(int j=-4;j<=4;j++)[loop]for(int i=-4;i<=4;i++){int2 q=c+int2(i,j);if(any(q<0)||any(q>=int2(cells))||!same(Cell[q],v.xy))continue;
-  [loop]for(int z=0;z<16;z++){int2 t=q*8+int2(z&3,z>>2)*2+(z>>2&1);float l=dot(B.Load(int3(t,0)).rgb,Y);if(abs(l-dot(B.Load(int3(t+int2(1,0),0)).rgb,Y))+abs(l-dot(B.Load(int3(t+int2(0,1),0)).rgb,Y))<0.12||abs(l-dot(A.Load(int3(t,0)).rgb,Y))<0.05)continue;
-   e++;if(abs(l-dot(A.SampleLevel(s,(t+v.xy+0.5)/size,0).rgb,Y))<0.08)k++;}}
- // 12-23: all of what is right around has to go along, also the cells that did not agree: a frame of one icon was found on the frame of the next
- int e2=0,k2=0;[loop]for(int h=0;h<25;h++){int2 q=c+int2(h%5,h/5)-2;if(any(q<0)||any(q>=int2(cells))||now(q)<0.5)continue;
-  [loop]for(int z=0;z<16;z++){int2 t=q*8+int2(z&3,z>>2)*2+(z>>2&1);float l=dot(B.Load(int3(t,0)).rgb,Y);if(abs(l-dot(B.Load(int3(t+int2(1,0),0)).rgb,Y))+abs(l-dot(B.Load(int3(t+int2(0,1),0)).rgb,Y))<0.12||abs(l-dot(A.Load(int3(t,0)).rgb,Y))<0.05)continue;
-   e2++;if(abs(l-dot(A.SampleLevel(s,(t+v.xy+0.5)/size,0).rgb,Y))<0.08)k2++;}}
- if(k2<ALL*e2)return;
- O1[c]=e>=12?(float)k/e*(n<14||far>6?0.85:1):0;}
+ Job more;more.c=c;more.g=v.xy;more.rw=0;More.Append(more);}
+groupshared uint ic[6];
+[numthreads(64,1,1)]void icon1b(uint3 G:SV_GroupID,uint gi:SV_GroupIndex){Job job=Jobs[G.x];int2 c=job.c;float2 d=job.g;if(gi<6)ic[gi]=0;GroupMemoryBarrierWithGroupSync();
+ {[loop]for(int i=gi;i<361;i+=64){int x=i%19-9,y=i/19-9,a=max(abs(x),abs(y));if(a==5||(a>5&&((x+y)&1)))continue;int2 q=c+int2(x,y);if(any(q<0)||any(q>=int2(cells))||!same(Cell[q],d))continue;if(a<5)InterlockedAdd(ic[0],1);else InterlockedAdd(ic[1],2);}}GroupMemoryBarrierWithGroupSync();
+ int n=ic[0],far=ic[1];if(n>=8){uint e=0,k=0,e2=0,k2=0;
+  [loop]for(int m=gi;m<1296;m+=64){int h=m/16,z=m%16;int2 q=c+int2(h%9,h/9)-4;if(any(q<0)||any(q>=int2(cells))||!same(Cell[q],d))continue;int2 t=q*8+int2(z&3,z>>2)*2+(z>>2&1);float l=dot(B.Load(int3(t,0)).rgb,Y);if(abs(l-dot(B.Load(int3(t+int2(1,0),0)).rgb,Y))+abs(l-dot(B.Load(int3(t+int2(0,1),0)).rgb,Y))<0.12||abs(l-dot(A.Load(int3(t,0)).rgb,Y))<0.05)continue;
+   e++;if(abs(l-dot(A.SampleLevel(s,(t+d+0.5)/size,0).rgb,Y))<0.08)k++;}
+  // 12-23: all of what is right around has to go along, also the cells that did not agree: a frame of one icon was found on the frame of the next
+  {[loop]for(int m=gi;m<400;m+=64){int h=m/16,z=m%16;int2 q=c+int2(h%5,h/5)-2;if(any(q<0)||any(q>=int2(cells))||now(q)<0.5)continue;int2 t=q*8+int2(z&3,z>>2)*2+(z>>2&1);float l=dot(B.Load(int3(t,0)).rgb,Y);if(abs(l-dot(B.Load(int3(t+int2(1,0),0)).rgb,Y))+abs(l-dot(B.Load(int3(t+int2(0,1),0)).rgb,Y))<0.12||abs(l-dot(A.Load(int3(t,0)).rgb,Y))<0.05)continue;
+   e2++;if(abs(l-dot(A.SampleLevel(s,(t+d+0.5)/size,0).rgb,Y))<0.08)k2++;}}
+  InterlockedAdd(ic[2],e);InterlockedAdd(ic[3],k);InterlockedAdd(ic[4],e2);InterlockedAdd(ic[5],k2);}GroupMemoryBarrierWithGroupSync();
+ if(gi||n<8)return;int e_=ic[2],k_=ic[3];if((int)ic[5]<ALL*(int)ic[4])return;O1[c]=e_>=12?(float)k_/e_*(n<14||far>6?0.85:1):0;}
 // 12-23 (user: the map breaks when it moves): without its icons the engine lost its hold on the whole map. An icon that goes about as the
 // motion field says stays in the engine's pictures and is only drawn over; one that goes its own way (a letter on the frame) is taken out
 float apart(int2 c,float2 d){int k=0;bool top=c.y*2<=(int)cells.y;[loop]for(int i=0;i<9;i++)if(length(Motion.SampleLevel(s,(c*8+3.5+(float2(i%3,i/3)-1)*24)/size,0)*size/msize-d)>(top?max(3,0.12*length(d)):max(APART,0.8*length(d))))k++;return k>=(top?4:7)?1:0;}
@@ -346,7 +370,10 @@ static int trust_turn, keep_turn, stay_turn, chg_turn, hue_turn;
 static HANDLE clean_nt[3];
 static uint64_t clean_id[3], clean_from[3];
 static bool found[3];
-static ID3D11ComputeShader *cs[20];
+static ID3D11ComputeShader *cs[23];
+static ID3D11Buffer *list_b, *args_b; // the cells of a long search, and how many
+static ID3D11UnorderedAccessView *list_u;
+static ID3D11ShaderResourceView *list_s;
 static ID3D11VertexShader *vs_full, *vs_cell;
 static ID3D11PixelShader *ps_clean, *ps_paste, *ps_spot, *ps_rim;
 static ID3D11BlendState *times;
@@ -354,7 +381,7 @@ static ID3D11Buffer *cb;
 static ID3D11SamplerState *smp;
 static ID3D11BlendState *blend;
 static ID3D11RasterizerState *raster;
-enum { SEED, SMALL, SUM, MASK, FIND, VOTE, HOLE, FILL, CAMERA, GROW, KEEP, STAY, ROW, TINT, LEARN, TRUST, ICON1, ICON2, BRIMV, FITS };
+enum { SEED, SMALL, SUM, MASK, FIND, VOTE, HOLE, FILL, CAMERA, GROW, KEEP, STAY, ROW, TINT, LEARN, TRUST, ICON1, ICON2, BRIMV, FITS, FIND2, FITS2, ICON1B };
 static bool hold_on() { static const bool r = [] { wchar_t e[4]; return !(GetEnvironmentVariableW(L"PKAPP_HOLD", e, 4) && e[0] == L'0'); }(); return r; } // tests: 0 off
 static bool rim_on() { static const bool r = [] { wchar_t e[4]; return !(GetEnvironmentVariableW(L"PKAPP_RIM", e, 4) && e[0] == L'0'); }(); return r; } // tests: 0 off
 // tests, PKAPP_HUDGEN_PROF=1: the card's time of each step (holds the work up)
@@ -392,7 +419,7 @@ static ID3DBlob *compile(const char *entry, const char *target)
     drop(err);
     return code;
 }
-static const ShaderName shader_names[] = {{"seed", "cs_5_0"}, {"small", "cs_5_0"}, {"sum", "cs_5_0"}, {"mask", "cs_5_0"}, {"find", "cs_5_0"}, {"vote", "cs_5_0"}, {"hole", "cs_5_0"}, {"fill", "cs_5_0"}, {"camera", "cs_5_0"}, {"grow", "cs_5_0"}, {"keep", "cs_5_0"}, {"stay", "cs_5_0"}, {"row", "cs_5_0"}, {"tint", "cs_5_0"}, {"learn", "cs_5_0"}, {"trust", "cs_5_0"}, {"icon1", "cs_5_0"}, {"icon2", "cs_5_0"}, {"brimv", "cs_5_0"}, {"fits", "cs_5_0"}, {"rim", "ps_5_0"}, {"vs_full", "vs_5_0"}, {"vs_cell", "vs_5_0"}, {"clean", "ps_5_0"}, {"paste", "ps_5_0"}, {"spot", "ps_5_0"}};
+static const ShaderName shader_names[] = {{"seed", "cs_5_0"}, {"small", "cs_5_0"}, {"sum", "cs_5_0"}, {"mask", "cs_5_0"}, {"find", "cs_5_0"}, {"vote", "cs_5_0"}, {"hole", "cs_5_0"}, {"fill", "cs_5_0"}, {"camera", "cs_5_0"}, {"grow", "cs_5_0"}, {"keep", "cs_5_0"}, {"stay", "cs_5_0"}, {"row", "cs_5_0"}, {"tint", "cs_5_0"}, {"learn", "cs_5_0"}, {"trust", "cs_5_0"}, {"icon1", "cs_5_0"}, {"icon2", "cs_5_0"}, {"brimv", "cs_5_0"}, {"fits", "cs_5_0"}, {"find2", "cs_5_0"}, {"fits2", "cs_5_0"}, {"icon1b", "cs_5_0"}, {"rim", "ps_5_0"}, {"vs_full", "vs_5_0"}, {"vs_cell", "vs_5_0"}, {"clean", "ps_5_0"}, {"paste", "ps_5_0"}, {"spot", "ps_5_0"}};
 static ShaderSet shaders(shader_names, compile);
 void hudlayer_prepare(bool wait) { if (!hudlayer_on()) return; if (wait) shaders.wait(); else shaders.start(); }
 static bool make(ID3D11Device *d, Tex &x, int w, int h, DXGI_FORMAT f, UINT bind, HANDLE *share = nullptr)
@@ -413,6 +440,7 @@ void hudlayer_free()
     for (int i = 0; i < 3; i++) { if (clean_nt[i]) CloseHandle(clean_nt[i]); clean_nt[i] = nullptr; drop(clean_t[i]); drop(cell_t[i]); drop(brim_t[i]); drop(lum_t[i]); drop(mask_t[i]); clean_id[i] = clean_from[i] = 0; found[i] = false; }
     for (Tex *x : {&seed_t, &sum_t, &hole_t, &fill_t, &found_t, &cam_t, &spot_t, &fits_t, &keep_t[0], &keep_t[1], &stay_t[0], &stay_t[1], &chg_t[0], &chg_t[1], &trust_t[0], &trust_t[1], &icon_t, &hue_t[0], &hue_t[1]}) drop(*x);
     for (auto &c : cs) drop(c);
+    drop(list_u); drop(list_s); drop(list_b); drop(args_b);
     drop(vs_full); drop(vs_cell); drop(ps_clean); drop(ps_paste); drop(ps_spot); drop(ps_rim); drop(times); drop(cb); drop(smp); drop(blend); drop(raster);
     on = nullptr;
     W = H = 0;
@@ -431,8 +459,8 @@ bool hudlayer_make(ID3D11Device *d, int w, int h)
     ok = ok && make(d, trust_t[0], cw, ch, DXGI_FORMAT_R16_FLOAT, ua) && make(d, trust_t[1], cw, ch, DXGI_FORMAT_R16_FLOAT, ua) && make(d, icon_t, cw, ch, DXGI_FORMAT_R16_FLOAT, ua);
     ok = ok && make(d, chg_t[0], cw, ch, DXGI_FORMAT_R16_FLOAT, ua) && make(d, chg_t[1], cw, ch, DXGI_FORMAT_R16_FLOAT, ua) && make(d, stay_t[0], w / 16, h / 8, DXGI_FORMAT_R16_FLOAT, ua) && make(d, stay_t[1], w / 16, h / 8, DXGI_FORMAT_R16_FLOAT, ua) && make(d, seed_t, qw, qh, DXGI_FORMAT_R8_UNORM, ua) && make(d, sum_t, qw, qh, DXGI_FORMAT_R8_UNORM, ua) && make(d, hole_t, qw, qh, DXGI_FORMAT_R8_UNORM, ua) &&
          make(d, fill_t, qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT, ua) && make(d, found_t, cw, ch, DXGI_FORMAT_R16G16B16A16_FLOAT, ua) && make(d, keep_t[0], cw, ch, DXGI_FORMAT_R16_FLOAT, ua) && make(d, keep_t[1], cw, ch, DXGI_FORMAT_R16_FLOAT, ua) && make(d, cam_t, 1, 1, DXGI_FORMAT_R16G16_FLOAT, ua) && make(d, spot_t, qw, qh, DXGI_FORMAT_R8_UNORM, D3D11_BIND_RENDER_TARGET);
-    static const char *names[20] = {"seed", "small", "sum", "mask", "find", "vote", "hole", "fill", "camera", "grow", "keep", "stay", "row", "tint", "learn", "trust", "icon1", "icon2", "brimv", "fits"};
-    for (int i = 0; ok && i < 20; i++) { ID3DBlob *b = shaders.get(names[i]); ok = b && SUCCEEDED(d->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &cs[i])); drop(b); }
+    static const char *names[23] = {"seed", "small", "sum", "mask", "find", "vote", "hole", "fill", "camera", "grow", "keep", "stay", "row", "tint", "learn", "trust", "icon1", "icon2", "brimv", "fits", "find2", "fits2", "icon1b"};
+    for (int i = 0; ok && i < 23; i++) { ID3DBlob *b = shaders.get(names[i]); ok = b && SUCCEEDED(d->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &cs[i])); drop(b); }
     auto vs = [&](const char *n, ID3D11VertexShader **o) { ID3DBlob *b = shaders.get(n); ok = ok && b && SUCCEEDED(d->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, o)); drop(b); };
     auto ps = [&](const char *n, ID3D11PixelShader **o) { ID3DBlob *b = shaders.get(n); ok = ok && b && SUCCEEDED(d->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, o)); drop(b); };
     vs("vs_full", &vs_full); vs("vs_cell", &vs_cell); ps("clean", &ps_clean); ps("paste", &ps_paste); ps("spot", &ps_spot); ps("rim", &ps_rim);
@@ -447,6 +475,15 @@ bool hudlayer_make(ID3D11Device *d, int w, int h)
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
     ok = ok && SUCCEEDED(d->CreateBuffer(&bd, nullptr, &cb)) && SUCCEEDED(d->CreateSamplerState(&sd, &smp)) && SUCCEEDED(d->CreateBlendState(&ld, &blend)) && SUCCEEDED(d->CreateBlendState(&td, &times)) && SUCCEEDED(d->CreateRasterizerState(&rd, &raster));
+    D3D11_BUFFER_DESC jd{};
+    jd.ByteWidth = 20u * (UINT)(cw * ch); jd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE; jd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; jd.StructureByteStride = 20;
+    D3D11_BUFFER_DESC ad{};
+    ad.ByteWidth = 12; ad.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    const UINT one[3] = {0, 1, 1};
+    const D3D11_SUBRESOURCE_DATA first = {one, 0, 0};
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = (UINT)(cw * ch); ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_APPEND;
+    ok = ok && SUCCEEDED(d->CreateBuffer(&jd, nullptr, &list_b)) && SUCCEEDED(d->CreateBuffer(&ad, &first, &args_b)) && SUCCEEDED(d->CreateUnorderedAccessView(list_b, &ud, &list_u)) && SUCCEEDED(d->CreateShaderResourceView(list_b, nullptr, &list_s));
     if (!ok) { logf("hud layer: failed"); hudlayer_free(); return false; }
     on = d; W = w; H = h;
     logf("hud layer: ready %dx%d", w, h);
@@ -495,7 +532,7 @@ void hudlayer_feed(ID3D11DeviceContext *c, int slot, uint64_t id, ID3D11Texture2
     const UINT qx = (UINT)(W / 4 + 7) / 8, qy = (UINT)(H / 4 + 7) / 8, cx = (UINT)(W / 8), cy = (UINT)(H / 8);
     c->CSSetConstantBuffers(0, 1, &cb);
     c->CSSetSamplers(0, 1, &smp);
-    static const char *step[20] = {"seed", "small", "sum", "mask", "find", "vote", "hole", "fill", "camera", "grow", "keep", "stay", "row", "tint", "learn", "trust", "icon1", "icon2", "brimv", "fits"};
+    static const char *step[23] = {"seed", "small", "sum", "mask", "find", "vote", "hole", "fill", "camera", "grow", "keep", "stay", "row", "tint", "learn", "trust", "icon1", "icon2", "brimv", "fits", "find2", "fits2", "icon1b"};
     auto run = [&](int k, UINT x, UINT y, int u, ID3D11UnorderedAccessView *o, ID3D11ShaderResourceView *seed, ID3D11ShaderResourceView *mask, ID3D11ShaderResourceView *cell) {
         ID3D11ShaderResourceView *in[8] = {newest, older, motion, seed, mask, k == SMALL ? nullptr : lum_t[slot].s, k == SMALL || !past ? nullptr : lum_t[older_slot].s, cell};
         ID3D11UnorderedAccessView *out[3] = {};
@@ -504,7 +541,11 @@ void hudlayer_feed(ID3D11DeviceContext *c, int slot, uint64_t id, ID3D11Texture2
         c->CSSetShaderResources(0, 8, in);
         if (past && k != FILL) c->CSSetShaderResources(8, 1, &mask_t[older_slot].s);
         c->CSSetShader(cs[k], nullptr, 0);
-        c->Dispatch(x, y, 1);
+        const UINT none_yet = 0;
+        if (k == FIND || k == FITS || k == ICON1) c->CSSetUnorderedAccessViews(3, 1, &list_u, &none_yet);
+        if (x) c->Dispatch(x, y, 1);
+        else { c->CopyStructureCount(args_b, 0, list_u); c->CSSetShaderResources(17, 1, &list_s); c->DispatchIndirect(args_b, 0); c->CSSetShaderResources(17, 1, none); } // the cells listed just before
+        if (k == FIND || k == FITS || k == ICON1) c->CSSetUnorderedAccessViews(3, 1, nou, nullptr);
         c->CSSetShaderResources(0, 10, none);
         c->CSSetUnorderedAccessViews(0, 3, nou, nullptr);
         if (past) stamp(c, step[k]);
@@ -528,8 +569,10 @@ void hudlayer_feed(ID3D11DeviceContext *c, int slot, uint64_t id, ID3D11Texture2
     c->CSSetShaderResources(10, 1, &cam_t.s);
     c->CSSetShaderResources(14, 1, &trust_t[trust_turn].s);
     run(FITS, (cx / 2 + 7) / 8, (cy / 2 + 3) / 4, 0, fits_t.u, nullptr, mask_t[slot].s, nullptr);
+    run(FITS2, 0, 0, 0, fits_t.u, nullptr, mask_t[slot].s, nullptr);
     c->CSSetShaderResources(16, 1, &fits_t.s);
     run(FIND, (cx + 7) / 8, (cy + 3) / 4, 2, found_t.u, kept, mask_t[slot].s, nullptr);
+    run(FIND2, 0, 0, 2, found_t.u, kept, mask_t[slot].s, nullptr);
     run(TRUST, (cx + 7) / 8, (cy + 3) / 4, 0, trust_t[trust_turn ^ 1].u, nullptr, mask_t[slot].s, found_t.s);
     c->CSSetShaderResources(16, 1, none);
     c->CSSetShaderResources(14, 1, none);
@@ -548,6 +591,7 @@ void hudlayer_feed(ID3D11DeviceContext *c, int slot, uint64_t id, ID3D11Texture2
         run(ROW, (cx + 7) / 8, (cy + 3) / 4, 2, cell_t[slot].u, kept, mask_t[slot].s, found_t.s);
     }
     run(ICON1, (cx + 7) / 8, (cy + 3) / 4, 0, icon_t.u, nullptr, mask_t[slot].s, cell_t[slot].s);
+    run(ICON1B, 0, 0, 0, icon_t.u, nullptr, mask_t[slot].s, cell_t[slot].s);
     run(ICON2, (cx + 7) / 8, (cy + 3) / 4, 2, found_t.u, icon_t.s, mask_t[slot].s, cell_t[slot].s);
     c->CSSetShaderResources(14, 1, none);
     c->CopyResource(cell_t[slot].t, found_t.t);

@@ -191,7 +191,8 @@ void protect_recommended(int model, int &hud, int &text, int &repair)
     {
     case 0: case 11: case 5: text = 1; break; // RIFE 4.6, RIFE 4.15 lite, FSR 3
     case 18: repair = 1; break;               // AMD FSR FG
-    case 9: case 12: hud = 0; break;          // VFG, DLSS FG: no protection
+    case 9: hud = 0; text = 1; break;         // VFG: 12-24 (user): text protection is the moving HUD kept apart (hudlayer.cpp), on as in 1.2.1
+    case 12: hud = 0; break;                  // DLSS FG: no protection
     default: break;                           // others
     }
 }

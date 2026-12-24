@@ -100,6 +100,9 @@ static LONG first[sizeof entries / sizeof entries[0]];
 // PKAPP_GLOBAL_PROTECT=1 (tests): only the global keys, as before.
 static bool global_protect() { static const bool g = GetEnvironmentVariableW(L"PKAPP_GLOBAL_PROTECT", nullptr, 0) > 0; return g; }
 static LONG protect_model = -1;
+// 12-24 (user): the text switch of VFG turns its own protection (hudlayer.cpp) on and off. Until 1.2.1 that was always on and the switch
+// meant the still subtitles, saved as off by everybody: a key of its own, so nobody loses the protection by updating.
+static const wchar_t *text_key(LONG model) { const auto *m = model_by_id((int)model); return m && m->family == FAMILY_VFG ? L"words_m%ld" : L"text_m%ld"; }
 static void protect_load(LONG model)
 {
     protect_model = model;
@@ -108,7 +111,7 @@ static void protect_load(LONG model)
     protect_recommended((int)model, hud, text, repair);
     wchar_t k[32];
     swprintf(k, 32, L"hud_m%ld", model); InterlockedExchange(&tune.hud, ini_int(k, hud) ? 1 : 0);
-    swprintf(k, 32, L"text_m%ld", model); InterlockedExchange(&tune.text, ini_int(k, text) ? 1 : 0);
+    swprintf(k, 32, text_key(model), model); InterlockedExchange(&tune.text, ini_int(k, text) ? 1 : 0);
     swprintf(k, 32, L"repair_m%ld", model); InterlockedExchange(&tune.repair, ini_int(k, repair) ? 1 : 0);
     swprintf(k, 32, L"overlay_m%ld", model); InterlockedExchange(&tune.overlay, ini_int(k, 0) ? 1 : 0); // 12-11: off for every model unless turned on
     int pace, early; // 1.1.1 (12-05): the frame rhythm and start early too
@@ -126,7 +129,7 @@ static void protect_save()
     if (tune.model != protect_model) { protect_load(tune.model); return; } // the model was changed: its own values
     wchar_t k[32];
     swprintf(k, 32, L"hud_m%ld", (long)tune.model); ini_set(k, (int)tune.hud);
-    swprintf(k, 32, L"text_m%ld", (long)tune.model); ini_set(k, (int)tune.text);
+    swprintf(k, 32, text_key(tune.model), (long)tune.model); ini_set(k, (int)tune.text);
     swprintf(k, 32, L"repair_m%ld", (long)tune.model); ini_set(k, (int)tune.repair);
     swprintf(k, 32, L"overlay_m%ld", (long)tune.model); ini_set(k, (int)tune.overlay);
     swprintf(k, 32, L"pace_m%ld", (long)tune.model); ini_set(k, (int)tune.pace);
@@ -180,7 +183,7 @@ void tuning_load()
             swprintf(k, 32, L"margin_m%d", m); ini_set(k, margin);
             if (was >= 2) continue;
             swprintf(k, 32, L"hud_m%d", m); ini_set(k, hud);
-            swprintf(k, 32, L"text_m%d", m); ini_set(k, text);
+            swprintf(k, 32, text_key(m), (long)m); ini_set(k, text);
             swprintf(k, 32, L"repair_m%d", m); ini_set(k, repair);
             swprintf(k, 32, L"pace_m%d", m); ini_set(k, pace);
             swprintf(k, 32, L"early_m%d", m); ini_set(k, early);

@@ -1066,7 +1066,8 @@ static void page_generate(Col &c)
     protect_recommended((int)tune.model, rh, rt, rr);
     auto rec = [](int on) { return std::wstring(on ? tr(L" · 권장: 켬", L" · recommended: on") : tr(L" · 권장: 끔", L" · recommended: off")); };
     switch_row(c, L"\xE7B5", tr(L"HUD 보호", L"HUD protection"), tr(L"조준선·고정 HUD가 일그러지지 않게 해요", L"Keeps crosshairs and fixed HUD steady") + rec(rh), tune.hud);
-    switch_row(c, L"\xE8D2", tr(L"글자 보호", L"Text protection"), tr(L"자막·안내 글자가 깨지지 않게 해요", L"Keeps subtitles and text clean") + rec(rt), tune.text);
+    // 12-24 (user): the switch works the way of the chosen model; with VFG it is the moving HUD apart (hudlayer.cpp), which takes a little time
+    switch_row(c, L"\xE8D2", tr(L"글자 보호", L"Text protection"), (fam == FAMILY_VFG ? tr(L"움직이는 글자·아이콘·지도가 깨지지 않게 해요 · 끄면 지연이 조금 줄어요", L"Keeps moving text, icons and maps whole · off: a little less latency") : tr(L"자막·안내 글자가 깨지지 않게 해요", L"Keeps subtitles and text clean")) + rec(rt), tune.text);
     switch_row(c, L"\xE7B5", tr(L"반투명 HUD 보호 (실험)", L"See-through HUD protection (trial)"), tr(L"비쳐 보이는 미니맵·패널의 선이 끌려가지 않게 해요 · 켜고 몇 초 뒤부터 동작", L"Keeps lines of see-through minimaps in place · works a few seconds after it is on") + rec(0), tune.overlay);
     switch_row(c, L"\xE77B", tr(L"얼굴·움직임 보정 (실험)", L"Face and motion fix (trial)"), tr(L"움직임이 어긋나 깨진 부분을 바로잡아요", L"Fixes areas the motion got wrong") + rec(rr), tune.repair);
     slider_row(c, L"\xE8B2", 12, tr(L"장면 전환 감지", L"Scene cut detection"), tune.cut ? fmt(L"%ld", tune.cut) : tr(L"끔", L"Off"), tr(L"장면이 바뀔 때 겹쳐 보이면 낮추세요", L"Lower it if scene cuts look blended"), tune.cut, 0, 96, 40);

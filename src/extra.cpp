@@ -15,7 +15,7 @@ static Tex pyr[2][LEVELS], vec[LEVELS], tmp[LEVELS], past[LEVELS], dense, vec2[L
 static int rw, rh;
 static int lw[LEVELS], lh[LEVELS], gw[LEVELS], gh[LEVELS], W, H, turn, have;
 static bool flow_ok, flow2_ok;
-static ID3D11ComputeShader *cs_down0, *cs_down, *cs_coarse, *cs_match, *cs_median, *cs_dense, *cs_solve, *cs_solve_strong, *cs_soft, *cs_calm, *cs_trust, *cs_judge, *cs_wipe, *cs_coarse_q, *cs_match_q, *cs_reach, *cs_medoid, *cs_coarse_par, *cs_reach_wide, *cs_reach_par;
+static ID3D11ComputeShader *cs_down0, *cs_down, *cs_coarse, *cs_match, *cs_median, *cs_dense, *cs_solve, *cs_solve_strong, *cs_soft, *cs_calm, *cs_trust, *cs_judge, *cs_wipe, *cs_coarse_q, *cs_match_q, *cs_reach, *cs_medoid, *cs_coarse_par, *cs_reach_wide, *cs_reach_par, *cs_coarse_par_q;
 static Tex glob, glob2, reach_best; // reach_best: 12-09 night, the best of the wide search of each block (x, y, cost)
 static int reach_level = 2; // 12-08: the level of the wide search (-1: none)
 static ID3D11VertexShader *vs;
@@ -257,7 +257,9 @@ static bool init(ID3D11Device *d)
         }();
         if (!make(d, "coarse_par", &cs_coarse_par, ps.c_str())) cs_coarse_par = nullptr;
         if (reach_level > 0 && cs_reach && !(make(d, "reach_wide", &cs_reach_wide, ps.c_str()) && make(d, "match", &cs_reach_par, rp.c_str()))) { drop(cs_reach_wide); drop(cs_reach_par); }
-        logf("motion: parallel search %s, wide %s", cs_coarse_par ? "on" : "failed", cs_reach_par ? "on" : "off");
+        static const std::string qp = std::string(head) + quick_source() + par_src; // the smallest size with the quick cost
+        if (!make(d, "coarse_par", &cs_coarse_par_q, qp.c_str())) cs_coarse_par_q = nullptr;
+        logf("motion: parallel search %s, wide %s, quick %s", cs_coarse_par ? "on" : "failed", cs_reach_par ? "on" : "off", cs_coarse_par_q ? "on" : "off");
     }
     static const std::string quick = quick_source();
     if (!make(d, "coarse", &cs_coarse_q, quick.c_str()) || !make(d, "match", &cs_match_q, quick.c_str())) return false;
@@ -432,7 +434,7 @@ void extra_feed(ID3D11DeviceContext *c, ID3D11ShaderResourceView *newest, bool b
         {
             static const char *lv[LEVELS] = {"0", "1", "2", "3", "4"};
             static char names[PROF_N][24];
-            const char *base = s == cs_down0 ? "down0" : s == cs_down ? "down" : s == cs_coarse || s == cs_coarse_q || s == cs_coarse_par ? "coarse" : s == cs_reach_wide ? "wide" : s == cs_reach_par ? "reach" : s == cs_match || s == cs_match_q ? "match" : s == cs_reach ? "reach" : s == cs_median ? "median" :
+            const char *base = s == cs_down0 ? "down0" : s == cs_down ? "down" : s == cs_coarse || s == cs_coarse_q || s == cs_coarse_par || s == cs_coarse_par_q ? "coarse" : s == cs_reach_wide ? "wide" : s == cs_reach_par ? "reach" : s == cs_match || s == cs_match_q ? "match" : s == cs_reach ? "reach" : s == cs_median ? "median" :
                                s == cs_medoid ? "camera" : s == cs_dense ? "dense" : s == cs_wipe ? "wipe" : s == cs_trust ? "trust" : s == cs_judge ? "judge" : "?";
             if (mvp_k < PROF_N) { snprintf(names[mvp_k], 24, "%s%s", base, lv[l]); mv_stamp(c, names[mvp_k]); }
         }
@@ -459,7 +461,7 @@ void extra_feed(ID3D11DeviceContext *c, ID3D11ShaderResourceView *newest, bool b
         for (int l = LEVELS - 1; l >= 0; l--)
         {
             const float lambda = 0.0012f;
-            if (l == LEVELS - 1) { if (!quick && cs_coarse_par) run(cs_coarse_par, l, gw[l], gh[l], 1, pyr[now][l].s, pyr[old][l].s, nullptr, nullptr, tmp[l].u, lambda); else run(quick ? cs_coarse_q : cs_coarse, l, gw[l], gh[l], 4, pyr[now][l].s, pyr[old][l].s, nullptr, nullptr, tmp[l].u, lambda); }
+            if (l == LEVELS - 1) { if (ID3D11ComputeShader *cp = quick ? cs_coarse_par_q : cs_coarse_par) run(cp, l, gw[l], gh[l], 1, pyr[now][l].s, pyr[old][l].s, nullptr, nullptr, tmp[l].u, lambda); else run(quick ? cs_coarse_q : cs_coarse, l, gw[l], gh[l], 4, pyr[now][l].s, pyr[old][l].s, nullptr, nullptr, tmp[l].u, lambda); }
             else if (l == reach_level && cs_reach_par && reach_best.u) wide(l, pyr[now][l].s, pyr[old][l].s, vec[l + 1].s, past[l].s, lambda);
             else run(l == reach_level && cs_reach ? cs_reach : quick ? cs_match_q : cs_match, l, gw[l], gh[l], 4, pyr[now][l].s, pyr[old][l].s, vec[l + 1].s, past[l].s, tmp[l].u, lambda);
             run(cs_median, l, gw[l], gh[l], 8, nullptr, nullptr, tmp[l].s, nullptr, vec[l].u, 0);
