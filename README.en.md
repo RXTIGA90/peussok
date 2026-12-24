@@ -102,7 +102,7 @@ Measured on: RTX 5080, 4K, 30 fps game, default settings, in ms
 |---|---|---|---|---|
 | NVIDIA VFG 2x | 17 | 18 | 21 | 21 |
 | NVIDIA VFG 3x | 24 | 25 | 28 | 28 |
-| NVIDIA VFG 4x | 28 | 28 | 31 | 31 |
+| NVIDIA VFG 4x | 31 | 31 | 34 | 34 |
 | NVIDIA DLSS FG 2x | 19 | 22 | 23 | 24 |
 | NVIDIA DLSS FG 3x | 27 | 28 | 30 | 31 |
 | NVIDIA DLSS FG 4x | 35 | 35 | 35 | 36 |
@@ -111,8 +111,7 @@ Measured on: RTX 5080, 4K, 30 fps game, default settings, in ms
 | FSR 3.1 2x | 15 | 18 | 20 | 24 |
 | AMD FSR 3.1 FG 2x | 16 | 18 | 20 | 25 |
 
-- **A bigger multiplier adds more delay** (2x → 4x: about +9 ms). If response matters, use 2x.
-- NVIDIA VFG 4x takes about 3-4 ms more than shown because it protects the game's text.
+- **A bigger multiplier adds more delay** (2x → 4x: about +13 ms). If response matters, use 2x.
 - A 60 fps game has less delay than the table.
 - DLSS 5 adds about 3-7 ms.
 - **Latency** at the top of the program's home screen is the value used in this table (arrival → screen). **Making** beside it is the graphics card's time to make the frames (3 pictures at 4x, 1 at 2x).
@@ -129,7 +128,7 @@ For a 30 fps game (originals 33.3 ms apart), from the moment original B arrives 
 |---|---|---|
 | Copy | the picture goes to the graphics card | about 0.04 ms |
 | Make | the picture between A and B is made (2x) | VFG 3.2 · DLSS FG 6.2 · RIFE 4.5 · FSR 3.1 2.7 ms |
-| Text protection | text over the game is kept sharp | 0.2-0.6 ms |
+| Text protection | text over the game is kept sharp | 0.2-0.6 ms (about 3 ms at VFG 4x) |
 | **Show made pictures** | B waits meanwhile | **2x 16.7 · 3x 22.2 · 4x 25 ms** |
 | Present | handed to the monitor at its refresh | 0-1.4 ms |
 
@@ -148,8 +147,8 @@ The presets (Instant to Quality) mostly change how early it starts.
 | VFG 2x Fast | 3.2 | 1.4 | 16.7 | 0.1 | **18.2** |
 | VFG 2x Balanced | 3.2 | 3.7 | 16.7 | 0.3 | **20.7** |
 | VFG 2x Quality | 3.1 | 3.6 | 16.7 | 0.7 | **21.0** |
-| VFG 4x Fast | 15.2* | 1.8 | 25 | 1.0 | **27.8** |
-| VFG 4x Quality | 10.1* | 5.3 | 25 | 0.5 | **30.8** |
+| VFG 4x Fast | 15.2* | 4.5 | 25 | 1.0 | **30.5** |
+| VFG 4x Quality | 10.1* | 8.0 | 25 | 0.5 | **33.5** |
 | DLSS FG 2x Fast | 6.2 | 4.1 | 16.7 | 0.6 | **21.4** |
 | DLSS FG 2x Fast + DLSS 5 | 9.1 | 7.8 | 16.7 | 0.7 | **25.2** |
 | DLSS FG 3x Fast | 14.0* | 5.1 | 22.2 | 0.3 | **27.6** |
@@ -178,10 +177,10 @@ For a PC that runs only PEUSSOK. 30 → 60 means a 30 fps game shown at 60 fps.
 | What you want | Minimum (RIFE 4.6) | Recommended (NVIDIA VFG, Medium quality) | GPU memory |
 |---|---|---|---|
 | 1080p/1440p, 30 → 60 | RX 6600 · RTX 3050 Ti Laptop | **RTX 5050** | 4 GB or more, 8 GB recommended |
-| 1080p/1440p, up to 120 fps | RX 6600 · RTX 3050 Ti Laptop (RX 6600: up to 30 → 90 at 1080p) | **RTX 5060** | 4 GB or more, 8 GB recommended |
-| 4K, 30 → 60 | RX 6600 · RTX 3050 Ti Laptop | **RTX 5050** | 4 GB or more, 8 GB recommended |
-| 4K, up to 120 fps | RTX 5050 (115 fps on average) | **RTX 5060** | 8 GB |
-| 4K + DLSS 5, 30 → 60 | RTX 5060 | **RTX 5060 Ti 16GB** | 8 GB or more, 12 GB recommended |
+| 1080p/1440p, up to 120 fps | RX 6600 · RTX 3050 Ti Laptop (RX 6600: up to 30 → 90 at 1080p) | **RTX 5060 Ti** | 4 GB or more, 8 GB recommended |
+| 4K, 30 → 60 | RX 6600 · RTX 3050 Ti Laptop | **RTX 5060** | 4 GB or more, 8 GB recommended |
+| 4K, up to 120 fps | RTX 5060 (114 fps on average) | **RTX 5070** | 8 GB or more, 12 GB recommended |
+| 4K + DLSS 5, 30 → 60 | RTX 5060 | **RTX 5070** | 8 GB or more, 12 GB recommended |
 | 4K + DLSS 5, up to 120 fps | RTX 5070 (114 fps on average) | **RTX 5070 Ti** | 12 GB or more, 16 GB recommended |
 
 - Running the game on the same PC needs a faster GPU.
