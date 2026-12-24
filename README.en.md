@@ -4,19 +4,18 @@
 
 **A Windows program that makes console games look smoother.**
 
-[**Get the latest version**](https://github.com/RXTIGA90/peussok/releases/latest) · [Website (Korean)](https://rxtiga90.github.io/) · [Will my GPU do?](#gpu-requirements) · [한국어](README.md)
+[Website (Korean)](https://rxtiga90.github.io/) · [Will my GPU do?](#gpu-requirements) · [한국어](README.md)
 
 Connect a console (PS5, Switch and so on) to your PC with a capture card. PEUSSOK makes new pictures between the game's own pictures,
 so a 30 fps game looks like 60 fps (or 120 fps), and a 60 fps game like 120 fps. This is called "frame generation".
 
 - No OBS or other streaming program needed: just PEUSSOK.
-- No capture card? It also works on a remote play window (PS Remote Play, PXPlay) or a PC game. Running PC games can be picked right on the home screen.
-- **For PC games it can lie right over the game window.** Mouse and keys still go to the game.
+- No capture card? It also works on a remote play window (PS Remote Play, PXPlay) or a [PC game](#over-a-pc-game).
 - Free, and the full source is open.
 
 ## Download
 
-[Get the latest version (Releases)](https://github.com/RXTIGA90/peussok/releases/latest)
+**[Get the latest version](https://github.com/RXTIGA90/peussok/releases/latest)**
 
 | File | What it is |
 |---|---|
@@ -35,22 +34,23 @@ Connection order: **console → (HDMI) → capture card → (USB) → PC → (HD
 3. Start PEUSSOK. If there is no picture, pick your capture card in the **Input** tab on the left.
    On a laptop or a PC with two graphics cards, choose your GeForce RTX or Radeon RX under **Card for frame generation** in the same tab. "Auto" may pick the slow built-in graphics.
 4. Click the **circle** in the middle of the home screen to turn frame generation on.
-5. Click **Start full screen** and play. (Full screen responds faster than a window.)
+5. Click **Start full screen** and play. (Full screen is 7-11 ms faster than a window.)
 
-The first time, try **Find the best settings for this PC** on the home screen. It picks settings that run well on your PC.
+The first time, try **Find the best settings for this PC** (the benchmark) on the home screen. It measures which resolutions and multipliers each model can handle, picks settings that suit your PC and gives a score (RTX 5080 = 1000).
 For more help, click **Guide** at the bottom left of the program, or read 설명서.txt (Korean) that comes with it.
 
 ### Over a PC game
 
+The made picture lies right over the PC game window, and mouse and keys still go to the game. Run the game **borderless** (windowed full screen); exclusive full screen is not supported.
+
 With no capture card connected, the home screen lists the PC games you have open. Click one and frame generation and the overlay start together.
 To pick one yourself:
 
-1. Run the game **borderless** (windowed full screen). Exclusive full screen is not supported.
-2. In PEUSSOK's **Input** tab, set the input type to **Window** and pick the game window. You can also set it to **Monitor** and pick the monitor the game is on (the whole monitor is covered).
-3. Switch on **Show over the game (PC games)** or press **Ctrl+Alt+O**.
-4. Bring the game to the front and play. Bringing PEUSSOK to the front hides the overlay for a moment so you can change settings.
+1. In PEUSSOK's **Input** tab, set the input type to **Window** and pick the game window. You can also set it to **Monitor** and pick the monitor the game is on (the whole monitor is covered).
+2. Switch on **Show over the game (PC games)** or press **Ctrl+Alt+O**.
+3. Bring the game to the front and play. Bringing PEUSSOK to the front hides the overlay for a moment so you can change settings.
 
-- 2x is recommended for a 60 fps game. Going above the monitor's refresh rate adds delay.
+While the overlay is on, the frame rhythm switches to "Latency first".
 
 ## Which settings should I pick?
 
@@ -69,7 +69,7 @@ Your changes are kept per model. "Recommended for this model" in a setting's des
 **Multiplier** (how many pictures from one original)
 - 30 fps game: 2x = 60 fps, 4x = 120 fps
 - 60 fps game: 2x = 120 fps
-- No need to go above your monitor's refresh rate (Hz). On a 60 Hz monitor, 2x is enough for a 30 fps game.
+- Stay within your monitor's refresh rate (Hz); going above it adds delay. On a 60 Hz monitor, 2x is enough for a 30 fps game.
 
 **Preset** (quick response or smooth picture first)
 - Start with the model's recommendation (**Balanced** for NVIDIA VFG, DLSS FG and RIFE; **Instant** for FSR 3.1 and AMD FSR 3.1 FG).
@@ -80,24 +80,13 @@ Your changes are kept per model. "Recommended for this model" in a setting's des
 - **Even** (default): every frame at the same interval, the smoothest.
 - **Latency first**: each frame as soon as it is ready, shorter delay (about 7 ms with NVIDIA VFG and RIFE), a little less even.
 
-**Latency** in the line at the top of the home screen is the time from an original arriving to the screen, so it changes as soon as you change the preset or frame rhythm.
-**Making** beside it is the graphics card's time to make the frames (3 pictures at 4x, 1 at 2x).
-
 ## Features
 
-- **6 frame generation models**: NVIDIA VFG, NVIDIA DLSS FG, AMD FSR 3.1 FG, FSR 3.1, RIFE 4.6, RIFE 4.15 lite
-- **RTX 30 support**: NVIDIA VFG, DLSS FG and DLSS 5 also work on RTX 30 cards such as the RTX 3070.
-- **DLSS 5**: a more lifelike game picture (strength 1-5, smoother skin, less flicker). The needed file is included; nothing else to download.
+- **DLSS 5** (NVIDIA RTX 30 or newer): a more lifelike game picture (strength 1-5, smoother skin, less flicker). The needed file is included; nothing else to download.
 - **Recording**: saves what you see (made pictures included), or only the original game picture, with sound to MP4 (Ctrl+Alt+R).
 - **G-SYNC / FreeSync monitors**: smooth, without flicker.
 - **Text and icon protection**: keeps health bars, subtitles, map icons, the compass and other fixed text and icons (HUD) from getting distorted.
-- **Benchmark**: measures which resolutions and multipliers each model can handle on your PC and gives a score (RTX 5080 = 1000).
-- **Choice of graphics card**: with two or more cards, pick the one to use in the Input tab.
-- **Console HDR input**: if HDR is on at the console, color banding (in skies, for example) is reduced.
-- **Remote play and PC games**: choose "Window" or "Monitor" as the input, no capture card needed.
-- **Over the game**: the made picture lies right over a PC game window; input still goes to the game (Ctrl+Alt+O).
-- **Recommended settings per model**: choosing a model puts in what suits it, and your changes are kept per model.
-- **Guide**: the button at the bottom left points out the important places one by one (including how to cut delay).
+- **Console HDR input**: if HDR is on at the console, color banding (in skies, for example) is reduced. HDR brightness itself does not come through, because the capture card hands over an SDR picture.
 - **Most capture cards work**, including cheap USB ones.
 - If something goes wrong, the model is restarted or another one is used automatically.
 - Korean and English
@@ -123,11 +112,10 @@ Measured on: RTX 5080, 4K, 30 fps game, default settings, in ms
 | AMD FSR 3.1 FG 2x | 16 | 18 | 20 | 25 |
 
 - **A bigger multiplier adds more delay** (2x → 4x: about +9 ms). If response matters, use 2x.
-- The table was measured with an earlier version. In 1.2.1, NVIDIA VFG 4x takes about 3-4 ms more because it protects the game's text.
+- NVIDIA VFG 4x takes about 3-4 ms more than shown because it protects the game's text.
 - A 60 fps game has less delay than the table.
 - DLSS 5 adds about 3-7 ms.
-- Setting **Frame rhythm** to *Latency first* makes it shorter (VFG 4x: 30 → 23 ms). It does not flicker on G-SYNC monitors.
-- **Latency** in the program is the value used in this table (arrival → screen). **Making** (the "Making time" card in the data) is the graphics card's time to make the frames.
+- **Latency** at the top of the program's home screen is the value used in this table (arrival → screen). **Making** beside it is the graphics card's time to make the frames (3 pictures at 4x, 1 at 2x).
 
 <details>
 <summary>Why is there a delay? (details)</summary>
@@ -177,7 +165,13 @@ The presets (Instant to Quality) mostly change how early it starts.
 
 </details>
 
-## GPU requirements
+## What you need
+
+- Windows 10/11 (64-bit)
+- A capture card (not needed for remote play or PC game windows)
+- A graphics card with DirectX 11 and Vulkan 1.2 (most current NVIDIA, AMD and Intel cards)
+
+### GPU requirements
 
 For a PC that runs only PEUSSOK. 30 → 60 means a 30 fps game shown at 60 fps.
 
@@ -191,15 +185,7 @@ For a PC that runs only PEUSSOK. 30 → 60 means a 30 fps game shown at 60 fps.
 | 4K + DLSS 5, up to 120 fps | RTX 5070 (114 fps on average) | **RTX 5070 Ti** | 12 GB or more, 16 GB recommended |
 
 - Running the game on the same PC needs a faster GPU.
-- RTX 50 results were measured on an RTX 5080 slowed down to match each card. Real cards may be a little slower.
-- The RTX 50 results used PEUSSOK 1.2.0. RX 6600 and RTX 3050 Ti Laptop are real cards, measured with a test build just before 1.2.1.
-
-## What you need
-
-- Windows 10/11 (64-bit)
-- A capture card (not needed for remote play or PC game windows)
-- A graphics card with DirectX 11 and Vulkan 1.2 (most current NVIDIA, AMD and Intel cards)
-- For NVIDIA VFG, DLSS FG and DLSS 5: NVIDIA RTX 30 series or newer
+- These are results from our own internal checks. Actual performance may vary from PC to PC.
 
 Tested on: RTX 5080 + AVerMedia GC573 (4K), RTX 3070 (1080p, 144 Hz monitor), a cheap USB capture card (1080p 30 fps), RX 6600 and RTX 3050 Ti Laptop (benchmark).
 If you try other capture cards or graphics cards, please share your results in [Issues](https://github.com/RXTIGA90/peussok/issues).
@@ -208,14 +194,10 @@ If you try other capture cards or graphics cards, please share your results in [
 
 - **No picture?** Turn off HDCP in the console's settings (PS5: Settings → System → HDMI).
 - **No streaming.** To stream, use a program such as OBS separately.
-- **Full screen is faster than a window** (a window adds 7-11 ms).
-- **Over the game** works with borderless games only. While it is on, the frame rhythm switches to "Latency first".
-- In a quick camera turn, the edges of the screen (what comes in from outside) can be a little blurry.
+- When running or turning very fast, the edges of the screen can be a little blurry, vertical stripes may show at the very bottom, or icons at the edge of a map may look doubled for a moment.
 - Remote play pictures are compressed, so results are a little below a capture card.
 - If the graphics card cannot keep up, DLSS 5 is worked out only once every 2-6 original pictures, and fewer new pictures are made for a while. The home screen tells you.
-- When running or turning very fast, vertical stripes may show at the very bottom of the screen, or icons at the edge of a map may look doubled for a moment.
 - During monitor capture, the PEUSSOK window is hidden from other capture programs (OBS and so on), so it does not capture itself.
-- The console's HDR brightness cannot be taken in as is (the capture card hands over an SDR picture).
 
 ## Privacy
 
