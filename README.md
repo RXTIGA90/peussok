@@ -172,22 +172,22 @@ PC 게임 창 바로 위에 만든 화면을 겹쳐 보여 줍니다. 마우스�
 
 ### GPU 사양
 
-PC에서 프쏙만 켤 때 기준입니다. 30 → 60은 30fps 게임을 60fps로 보는 것입니다.
+PC에서 프쏙만 켤 때 기준입니다. 60fps는 30fps 게임을, 120fps는 30fps나 60fps 게임을 그 속도로 부드럽게 보는 것입니다.
 
 | 쓰려는 것 | 최소 (RIFE 4.6) | 권장 (NVIDIA VFG, 화질 보통) | GPU 메모리 |
 |---|---|---|---|
-| 1080p·1440p, 30 → 60 | RX 6600 · RTX 3050 Ti Laptop | **RTX 5050** | 4GB 이상, 권장 8GB |
-| 1080p·1440p, 최대 120fps | RX 6600 · RTX 3050 Ti Laptop (RX 6600은 1080p에서 30 → 90까지) | **RTX 5060 Ti** | 4GB 이상, 권장 8GB |
-| 4K, 30 → 60 | RX 6600 · RTX 3050 Ti Laptop | **RTX 5060** | 4GB 이상, 권장 8GB |
-| 4K, 최대 120fps | RTX 5060 (평균 114fps) | **RTX 5070** | 8GB 이상, 권장 12GB |
-| 4K + DLSS 5, 30 → 60 | RTX 5060 | **RTX 5070** | 8GB 이상, 권장 12GB |
-| 4K + DLSS 5, 최대 120fps | RTX 5070 (평균 114fps) | **RTX 5070 Ti** | 12GB 이상, 권장 16GB |
+| 1080p, 60fps | RX 6600 | **RTX 5050** | 4GB 이상, 권장 8GB |
+| 1080p, 120fps | RTX 3050 Ti | **RTX 5060** | 4GB 이상, 권장 8GB |
+| 4K, 60fps | RTX 5050 | **RTX 5060** | 8GB 이상 |
+| 4K, 120fps | RTX 5060 (평균 114fps) | **RTX 5070** | 8GB 이상, 권장 12GB |
+| 4K + DLSS 5, 60fps | RTX 5060 Ti 16GB | **RTX 5070** | 12GB 이상 |
+| 4K + DLSS 5, 120fps | RTX 5070 (평균 114fps) | **RTX 5070 Ti** | 12GB 이상, 권장 16GB |
 
 - 같은 PC에서 게임도 하면 더 좋은 GPU가 필요합니다.
 - 내부에서 확인한 결과입니다. 실제 성능은 PC에 따라 다를 수 있습니다.
 - GPU별 자세한 결과는 [GPU 사양표](https://rxtiga90.github.io/spec.html)에 있습니다.
 
-시험한 환경: RTX 5080 + AVerMedia GC573 (4K), RTX 3070 (1080p, 144Hz 모니터), 저렴한 USB 캡처보드 (1080p 30fps), RX 6600·RTX 3050 Ti Laptop (벤치마크).
+시험한 환경: RTX 5080 + AVerMedia GC573 (4K), RTX 3070 (1080p, 144Hz 모니터), 저렴한 USB 캡처보드 (1080p 30fps), RX 6600·RTX 3050 Ti (벤치마크).
 다른 캡처보드·그래픽카드에서 써 보시고 [Issues](https://github.com/RXTIGA90/peussok/issues)에 결과를 알려 주시면 큰 도움이 됩니다.
 
 ## 알아 두면 좋은 점

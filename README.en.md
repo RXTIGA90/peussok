@@ -172,22 +172,22 @@ The presets (Instant to Quality) mostly change how early it starts.
 
 ### GPU requirements
 
-For a PC that runs only PEUSSOK. 30 → 60 means a 30 fps game shown at 60 fps.
+For a PC that runs only PEUSSOK. 60 fps means a 30 fps game shown at 60 fps; 120 fps means a 30 or 60 fps game shown at 120 fps.
 
 | What you want | Minimum (RIFE 4.6) | Recommended (NVIDIA VFG, Medium quality) | GPU memory |
 |---|---|---|---|
-| 1080p/1440p, 30 → 60 | RX 6600 · RTX 3050 Ti Laptop | **RTX 5050** | 4 GB or more, 8 GB recommended |
-| 1080p/1440p, up to 120 fps | RX 6600 · RTX 3050 Ti Laptop (RX 6600: up to 30 → 90 at 1080p) | **RTX 5060 Ti** | 4 GB or more, 8 GB recommended |
-| 4K, 30 → 60 | RX 6600 · RTX 3050 Ti Laptop | **RTX 5060** | 4 GB or more, 8 GB recommended |
-| 4K, up to 120 fps | RTX 5060 (114 fps on average) | **RTX 5070** | 8 GB or more, 12 GB recommended |
-| 4K + DLSS 5, 30 → 60 | RTX 5060 | **RTX 5070** | 8 GB or more, 12 GB recommended |
-| 4K + DLSS 5, up to 120 fps | RTX 5070 (114 fps on average) | **RTX 5070 Ti** | 12 GB or more, 16 GB recommended |
+| 1080p, 60 fps | RX 6600 | **RTX 5050** | 4 GB or more, 8 GB recommended |
+| 1080p, 120 fps | RTX 3050 Ti | **RTX 5060** | 4 GB or more, 8 GB recommended |
+| 4K, 60 fps | RTX 5050 | **RTX 5060** | 8 GB or more |
+| 4K, 120 fps | RTX 5060 (114 fps on average) | **RTX 5070** | 8 GB or more, 12 GB recommended |
+| 4K + DLSS 5, 60 fps | RTX 5060 Ti 16 GB | **RTX 5070** | 12 GB or more |
+| 4K + DLSS 5, 120 fps | RTX 5070 (114 fps on average) | **RTX 5070 Ti** | 12 GB or more, 16 GB recommended |
 
 - Running the game on the same PC needs a faster GPU.
 - These are results from our own internal checks. Actual performance may vary from PC to PC.
 - Detailed results for each GPU: [GPU table (Korean)](https://rxtiga90.github.io/spec.html)
 
-Tested on: RTX 5080 + AVerMedia GC573 (4K), RTX 3070 (1080p, 144 Hz monitor), a cheap USB capture card (1080p 30 fps), RX 6600 and RTX 3050 Ti Laptop (benchmark).
+Tested on: RTX 5080 + AVerMedia GC573 (4K), RTX 3070 (1080p, 144 Hz monitor), a cheap USB capture card (1080p 30 fps), RX 6600 and RTX 3050 Ti (benchmark).
 If you try other capture cards or graphics cards, please share your results in [Issues](https://github.com/RXTIGA90/peussok/issues).
 
 ## Good to know
