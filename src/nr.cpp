@@ -141,8 +141,9 @@ static float cm_v = -1, cm_mode = 0;
 // up: it looks at every second to sixth one, and each original gets the newest change that is ready, moved along
 // the motion of all the pictures since (cum). own: this original's small picture and motion (in and mv belong to the network meanwhile).
 struct Own { ID3D11Texture2D *t; ID3D11ShaderResourceView *s; ID3D11RenderTargetView *r; };
-static Own own_in, own_mv, cum[3], prev_in, guard_o, glow_o[2], glow_m; // 12-17: the small picture before, the change with the lag taken out
+static Own own_in, own_mv, cum[3], prev_in, guard_o, bsel_o, glow_o[2], glow_m; // 12-17: the small picture before, the change with the lag taken out
 static int glow_turn;
+static struct { bool on, had, hud; int key; ID3D11ShaderResourceView *full; ID3D11RenderTargetView *target; NrLook look; } owed; // 12-24: an original of which only the first half is done, see settle()
 static bool prev_ok;
 static int cum_c, cum_l, cum_x; // motion to the picture of the change in use, to the one the network has now, spare
 static bool share_on, cum_new;  // cum_new: the network was given the picture before this one
@@ -186,7 +187,7 @@ static ID3D11Texture2D *hold_t[2];
 static ID3D11ShaderResourceView *hold_s[2];
 static ID3D11RenderTargetView *hold_r[2];
 static int hold_turn;
-static ID3D11PixelShader *ps_msel, *ps_guard, *ps_glow, *ps_glow1, *ps_cum, *ps_down, *ps_motion, *ps_mix, *ps_hold, *ps_low, *ps_ui, *ps_uinear, *ps_uisum, *ps_acc, *ps_btw, *ps_move;
+static ID3D11PixelShader *ps_msel, *ps_guard, *ps_glow, *ps_glow1, *ps_cum, *ps_down, *ps_motion, *ps_mix, *ps_hold, *ps_low, *ps_ui, *ps_uinear, *ps_uisum, *ps_acc, *ps_btw, *ps_btw2, *ps_bsel, *ps_bfill, *ps_lone, *ps_move;
 static ID3D11SamplerState *smp;
 static ID3D11Buffer *cb;
 static ID3D11Device *made_on;
@@ -239,6 +240,29 @@ static const char src[] =
     " float2 k=0.25/size.zw;float3 c=0;[unroll]for(int i=0;i<4;i++)c+=t1.SampleLevel(s,v.uv+float2(i&1?k.x:-k.x,i&2?k.y:-k.y),0).rgb;float y=dot(c*0.25,float3(0.299,0.587,0.114));"
     " float ma=1-smoothstep(0.04,0.12,abs(A.a-y)),mb=1-smoothstep(0.04,0.12,abs(B.a-y)),wa=(1-f)*ma+1e-4,wb=f*mb+1e-4;"
     " return float4((A.rgb*wa+B.rgb*wb)/(wa+wb)*max(ma,mb),0);}"
+    // 12-24 (user: "팔이 빠르게 움직일 때 DLSS 5가 아직 따라가지 못해서 이중으로"): the motion is the one of the newer original's
+    // pixels; in between, the edge of a fast arm is elsewhere, and the arm's change lay beside the arm. Each pixel now takes, of the motions
+    // around it, the one along which both originals look like the made picture here (brightness, 9 places); its own wins a tie.
+    // The brightness is compared as the network's pictures have it (LIN), or dark places seemed 0.05 off. tests: PKAPP_NR_BTW_SEL=0 as before
+    "float mly(float2 u){float3 c=t1.SampleLevel(s,u,0).rgb;return dot(LIN?enc(pow(saturate(c),2.4)):c,float3(0.299,0.587,0.114));}"
+    // (bsel: on every fourth pixel, 17 motions each; btw2 then has only the best few to try; bfill: where neither original matched, the
+    // change of the pixels around with the same colour, so the effect does not drop out at the edge of the arm either)
+    "float cost(float2 uv,float2 c,float f,float st){float2 k=st/size.zw;float e=0;[unroll]for(int j=0;j<5;j++){float2 u=uv+(j<4?float2(j&1?1:-1,j&2?1:-1):0)*k;float y=mly(u),a=abs(t0.SampleLevel(s,u+f*c,0).a-y),b=abs(t2.SampleLevel(s,u-(1-f)*c,0).a-y);e+=min(a,b)+0.25*max(a,b);}return e;}"
+    // 12-25: 5 places instead of 9, and the outer ring only where the inner one found nothing: 60 -> 240 fps has no time to spare
+    "float2 bsel(V v):SV_Target{float2 k=1/size.zw;float f=look.w,Y[5];static const float2 P[5]={float2(0,0),float2(-2,-2),float2(2,-2),float2(-2,2),float2(2,2)};[unroll]for(int q=0;q<5;q++)Y[q]=mly(v.uv+P[q]*k);"
+    " float2 m=0;float bc=1e9;[loop]for(int n=0;n<17;n++){[branch]if((n==1||n==9)&&bc<BE)break;float2 o=0;if(n>0){float2 z;sincos((n-1)%8*0.785398,z.y,z.x);o=z*(n>8?BS2:BS1);}"
+    "  float2 c=flow.SampleLevel(s,v.uv+o*k,0)*k;float e=n>0?0.045*(n>8?2:1):0;[unroll]for(int j=0;j<5;j++){float2 u=v.uv+P[j]*k;float a=abs(t0.SampleLevel(s,u+f*c,0).a-Y[j]),b=abs(t2.SampleLevel(s,u-(1-f)*c,0).a-Y[j]);e+=min(a,b)+0.25*max(a,b);}"
+    "  if(e<bc){bc=e;m=c;}}return m*size.zw;}"
+    "float4 btw2(V v):SV_Target{float2 k=1/size.zw,g=4*k;float f=look.w;float2 p=v.uv/g-0.5,b0=floor(p),fr=p-b0;"
+    " float2 n0=(b0+(fr>0.5?1:0)+0.5)*g,m=flow.SampleLevel(s,n0,0)*k;float bc=cost(v.uv,m,f,1.5);"
+    " [branch]if(bc>BE*0.5){[unroll]for(int n=0;n<5;n++){float2 c=(n<4?flow.SampleLevel(s,(b0+float2(n&1,n>>1)+0.5)*g+(float2(n&1,n>>1)*2-1)*g*0.5,0):t5.SampleLevel(s,v.uv,0).rg)*k;float e=cost(v.uv,c,f,1.5)+0.02;if(e<bc){bc=e;m=c;}}}"
+    " float4 A=t0.SampleLevel(s,v.uv+f*m,0),B=t2.SampleLevel(s,v.uv-(1-f)*m,0);float y=mly(v.uv);"
+    " float ma=1-smoothstep(0.04,0.12,abs(A.a-y)),mb=pad.x>1.5?0:1-smoothstep(0.04,0.12,abs(B.a-y)),wa=(1-pad.z)*ma+1e-4,wb=pad.x>1.5?0:pad.z*mb+1e-4;"
+    " return float4((A.rgb*wa+B.rgb*wb)/(wa+wb),max(ma,mb));}"
+    "float4 lone(V v):SV_Target{return float4(0,0,0,dot(t1.SampleLevel(s,v.uv,0).rgb,float3(0.299,0.587,0.114)));}" // no change known yet, only its brightness
+    "float4 bfill(V v):SV_Target{float4 c=t0.SampleLevel(s,v.uv,0);[branch]if(c.a>0.95||pad.y>0)return float4(c.rgb*c.a,0);"
+    " float2 k=2/size.zw;float y=mly(v.uv),w=0;float3 r=0;[unroll]for(int j=-2;j<=2;j++)[unroll]for(int i=-2;i<=2;i++){float2 u=v.uv+float2(i,j)*k;float4 n=t0.SampleLevel(s,u,0);float d=mly(u)-y,q=n.a*n.a*exp(-d*d/0.002);r+=n.rgb*q;w+=q;}"
+    " return float4(lerp(r/max(w,1e-4)*smoothstep(0.2,1.5,w),c.rgb,c.a),0);}"
     // 12-17 (user, running: "DLSS 5 잔상, 손이 없어진다"): the network keeps some of the picture before where things move fast (its
     // motion is ours, coarse): its picture there looks more like the original before than like this one - a hand gone, an old
     // shadow, a foot twice. There the change is left out (t0 the change, t1 this original small, t8 the one before).
@@ -406,14 +430,17 @@ static ID3DBlob *compile(const char *entry, const char *target)
     static char mr[8] = "1", mg[8] = "1"; // 12-20: how many grid cells around a pixel give their motion, and how far apart (tests: PKAPP_NR_MR="r g")
     static const bool got_m = [] { char e[32]; if (GetEnvironmentVariableA("PKAPP_NR_MR", e, sizeof e)) sscanf(e, "%7s %7s", mr, mg); return true; }();
     (void)got_m;
+    static char bs1[12] = "8", bs2[12] = "20", be[12] = "0.12"; // 12-24: how far around a made picture's pixel its motion may come from (tests: PKAPP_NR_BS="a b")
+    static const bool got_b = [] { char e[32]; if (GetEnvironmentVariableA("PKAPP_NR_BS", e, sizeof e)) sscanf(e, "%11s %11s %11s", bs1, bs2, be); return true; }();
+    (void)got_b;
     static const bool got = [] { char e[96]; if (GetEnvironmentVariableA("PKAPP_NR_LAGK", e, sizeof e)) { int i = 0; for (char *t = strtok(e, " "); t && i < 7; t = strtok(nullptr, " ")) strncpy(gk[i++], t, 15); } return true; }();
     (void)got;
-    const D3D_SHADER_MACRO defs[] = {{"GA0", gk[0]}, {"GA1", gk[1]}, {"GM0", gk[2]}, {"GM1", gk[3]}, {"GS", gk[4]}, {"GR", gk[5]}, {"GW", gk[6]}, {"MR", mr}, {"MG", mg}, {"LIN", lin}, {"MV0", mv0}, {"MV1", mv1}, {"MVB", mvb}, {"MVS", mvs}, {"PURE", pure}, {"BLACK", black}, {"DK0", dk0}, {"DK1", dk1}, {"GLOW", glow}, {"PG0", pg0}, {"DY0", dy0}, {"DY1", dy1}, {"LZ", lz}, {"PX", px}, {"PA", pa}, {"PB", pb}, {"PF0", pf0}, {"PF1", pf1}, {"JB", jb}, {"JK", jk}, {"UI", ui}, {"UIR", uir}, {"UIR2", uir2}, {"UID0", uid0}, {"UID1", uid1}, {"UIF0", uif0}, {"UIF1", uif1}, {"UIH0", uih0}, {"UIH1", uih1}, {"UIT", uit}, {"UIB", uib}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO defs[] = {{"GA0", gk[0]}, {"GA1", gk[1]}, {"GM0", gk[2]}, {"GM1", gk[3]}, {"GS", gk[4]}, {"GR", gk[5]}, {"GW", gk[6]}, {"BS1", bs1}, {"BS2", bs2}, {"BE", be}, {"MR", mr}, {"MG", mg}, {"LIN", lin}, {"MV0", mv0}, {"MV1", mv1}, {"MVB", mvb}, {"MVS", mvs}, {"PURE", pure}, {"BLACK", black}, {"DK0", dk0}, {"DK1", dk1}, {"GLOW", glow}, {"PG0", pg0}, {"DY0", dy0}, {"DY1", dy1}, {"LZ", lz}, {"PX", px}, {"PA", pa}, {"PB", pb}, {"PF0", pf0}, {"PF1", pf1}, {"JB", jb}, {"JK", jk}, {"UI", ui}, {"UIR", uir}, {"UIR2", uir2}, {"UID0", uid0}, {"UID1", uid1}, {"UIF0", uif0}, {"UIF1", uif1}, {"UIH0", uih0}, {"UIH1", uih1}, {"UIT", uit}, {"UIB", uib}, {nullptr, nullptr}};
     if (FAILED(D3DCompile(src, sizeof src - 1, nullptr, defs, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &e))) logf("nr: %s", e ? (const char *)e->GetBufferPointer() : "shader");
     release(e);
     return b;
 }
-static const ShaderName shader_names[] = {{"vs", "vs_5_0"}, {"vs_hold", "vs_5_0"}, {"hold", "ps_5_0"}, {"cum", "ps_5_0"}, {"low", "ps_5_0"}, {"uifind", "ps_5_0"}, {"uinear", "ps_5_0"}, {"uisum", "ps_5_0"}, {"acc", "ps_5_0"}, {"btw", "ps_5_0"}, {"move", "ps_5_0"}, {"down", "ps_5_0"}, {"motion", "ps_5_0"}, {"msel", "ps_5_0"}, {"mix", "ps_5_0"}, {"guard", "ps_5_0"}, {"glow", "ps_5_0"}, {"glow1", "ps_5_0"}};
+static const ShaderName shader_names[] = {{"vs", "vs_5_0"}, {"vs_hold", "vs_5_0"}, {"hold", "ps_5_0"}, {"cum", "ps_5_0"}, {"low", "ps_5_0"}, {"uifind", "ps_5_0"}, {"uinear", "ps_5_0"}, {"uisum", "ps_5_0"}, {"acc", "ps_5_0"}, {"btw", "ps_5_0"}, {"btw2", "ps_5_0"}, {"bsel", "ps_5_0"}, {"bfill", "ps_5_0"}, {"lone", "ps_5_0"}, {"move", "ps_5_0"}, {"down", "ps_5_0"}, {"motion", "ps_5_0"}, {"msel", "ps_5_0"}, {"mix", "ps_5_0"}, {"guard", "ps_5_0"}, {"glow", "ps_5_0"}, {"glow1", "ps_5_0"}};
 static ShaderSet shader_set(shader_names, compile);
 void nr_prepare() { shader_set.start(); }
 static bool shaders(ID3D11Device *d)
@@ -436,6 +463,10 @@ static bool shaders(ID3D11Device *d)
     ps_uisum = pixel("uisum");
     ps_acc = pixel("acc");
     ps_btw = pixel("btw");
+    ps_btw2 = pixel("btw2");
+    ps_bsel = pixel("bsel");
+    ps_bfill = pixel("bfill");
+    ps_lone = pixel("lone");
     ps_move = pixel("move");
     ps_down = pixel("down");
     ps_motion = pixel("motion");
@@ -451,7 +482,7 @@ static bool shaders(ID3D11Device *d)
     d->CreateSamplerState(&sd, &smp);
     D3D11_BUFFER_DESC b{64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     d->CreateBuffer(&b, nullptr, &cb);
-    return vs && vs_hold && ps_cum && ps_hold && ps_low && ps_ui && ps_uinear && ps_uisum && ps_acc && ps_btw && ps_move && ps_down && ps_motion && ps_mix && smp && cb;
+    return vs && vs_hold && ps_cum && ps_hold && ps_low && ps_ui && ps_uinear && ps_uisum && ps_acc && ps_btw && ps_btw2 && ps_bsel && ps_bfill && ps_lone && ps_move && ps_down && ps_motion && ps_mix && smp && cb;
 }
 static bool shared(ID3D11Device *d, Shared &x, int w, int h, DXGI_FORMAT f)
 {
@@ -744,6 +775,7 @@ void nr_close()
 {
     AcquireSRWLockExclusive(&lock);
     ready = false;
+    owed.on = false;
     if (!idle()) // still at work after 3 s: what it uses is left alone
     {
         logf("nr: the graphics card does not answer");
@@ -756,7 +788,7 @@ void nr_close()
     drop(in);
     drop(mv);
     drop(cmask);
-    for (Own *o : {&own_in, &own_mv, &cum[0], &cum[1], &cum[2], &prev_in, &guard_o, &glow_o[0], &glow_o[1], &glow_m, &ui_o}) { release(o->r); release(o->s); release(o->t); }
+    for (Own *o : {&own_in, &own_mv, &cum[0], &cum[1], &cum[2], &prev_in, &guard_o, &bsel_o, &glow_o[0], &glow_o[1], &glow_m, &ui_o}) { release(o->r); release(o->s); release(o->t); }
     for (Own &o : ui_k) { release(o.r); release(o.s); release(o.t); }
     share_on = false;
     for (auto &o : outs) drop(o);
@@ -879,6 +911,13 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         ad = sd;
         ad.Format = DXGI_FORMAT_R16G16_FLOAT;
         mine(own_mv);
+        {
+            const D3D11_TEXTURE2D_DESC whole = ad;
+            ad.Width = (UINT)std::max(1, nw / 4);
+            ad.Height = (UINT)std::max(1, nh / 4);
+            mine(bsel_o);
+            ad = whole;
+        }
         for (auto &o : cum) mine(o);
         for (int i = 0; i < KEYS; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &mvk_t[i])) || FAILED(d->CreateShaderResourceView(mvk_t[i], nullptr, &mvk_s[i]))) why = "mask";
         if (FAILED(d->CreateTexture2D(&ld, nullptr, &low_t)) || FAILED(d->CreateShaderResourceView(low_t, nullptr, &low_s)) || FAILED(d->CreateRenderTargetView(low_t, nullptr, &low_r))) why = "mask";
@@ -962,10 +1001,10 @@ static struct
 } prof;
 static int prof_index(ID3D11PixelShader *p)
 {
-    ID3D11PixelShader *all[] = {ps_down, ps_motion, ps_move, ps_hold, ps_low, ps_mix, ps_acc, ps_btw, ps_ui, ps_uisum, ps_glow, ps_glow1, ps_msel, ps_guard};
+    ID3D11PixelShader *all[] = {ps_down, ps_motion, ps_move, ps_hold, ps_low, ps_mix, ps_acc, ps_btw, ps_btw2, ps_bsel, ps_bfill, ps_ui, ps_uisum, ps_glow, ps_glow1, ps_msel, ps_guard, ps_lone};
     if (p == ps_uinear) p = ps_ui;
-    for (int i = 0; i < 14; i++) if (all[i] == p) return i;
-    return 14;
+    for (int i = 0; i < 17; i++) if (all[i] == p) return i;
+    return 17;
 }
 static void prof_begin(ID3D11DeviceContext *c, int site) // 0 an original, 1 a made picture
 {
@@ -1003,7 +1042,7 @@ static void prof_end(ID3D11DeviceContext *c, const char *what)
     static int said[2];
     if (++said[what[0] == 'm'] % 5 == 0)
     {
-        static const char *names[] = {"down", "motion", "move", "hold", "low", "mix", "acc", "btw", "ui", "uisum", "glow", "glow1", "msel", "guard", "?"};
+        static const char *names[] = {"down", "motion", "move", "hold", "low", "mix", "acc", "btw", "btw2", "bsel", "bfill", "ui", "uisum", "glow", "glow1", "msel", "guard", "?"};
         std::string s = std::string("nrprof ") + what + ":";
         for (int k = 0; k < 15; k++) if (prof.cnt[k]) { char t[40]; snprintf(t, 40, " %s=%.3f", names[k], prof.sum[k] / prof.cnt[k]); s += t; prof.sum[k] = 0; prof.cnt[k] = 0; }
         logf("%s", s.c_str());
@@ -1038,6 +1077,10 @@ static void find_glow(ID3D11DeviceContext *c, ID3D11ShaderResourceView *small, I
     draw_pass(c, ps_glow, glow_o[glow_turn ^ 1].r, 1, 1, {glow_o[glow_turn].s, glow_m.s});
     glow_turn ^= 1;
 }
+// 12-24 (user: "생성 지연 더 줄일 수 있는지"): with the network looking at the newer original while the first made picture was being
+// made, that one was 6-7 ms later than without DLSS 5 (5080, 4K 30 fps 4x). The pictures nearest to the older original take its change
+// alone; the newer one waits with everything ready (owed) until nr_settle().
+bool nr_owes() { return owed.on; }
 bool nr_between(ID3D11DeviceContext *c, ID3D11ShaderResourceView *made, ID3D11RenderTargetView *target, int a, int b, float f, bool hud, const NrLook &look)
 {
     // 1.0.5 (12-02): the lock is also taken by an original's DLSS 5 (the capture side) for a few ms; a made picture that found it
@@ -1046,15 +1089,30 @@ bool nr_between(ID3D11DeviceContext *c, ID3D11ShaderResourceView *made, ID3D11Re
     if (!got && ready) InterlockedIncrement(&st_wait_btw);
     for (LONGLONG until = qpc() + ticks_of(15.0); !got && ready && qpc() < until;) { Sleep(0); got = TryAcquireSRWLockExclusive(&lock); }
     if (!got) { InterlockedIncrement(&st_btw_lock); return false; }
-    bool ok = ready && acc_ok[a] && acc_ok[b];
+    const bool lone = owed.on && owed.key == b;
+    // the pictures before had the older change alone: the way from there to the newer one is shared by the ones left (all of it in one
+    // picture was a step of 0.82 against 0.62-0.66 between the others)
+    static int lone_b = -1; static float lone_f;
+    if (lone) { lone_b = b; lone_f = f; }
+    else if (lone_b == b && f <= lone_f) lone_b = -1; // another pair
+    const float fw = !lone && lone_b == b ? std::min(1.f, std::max(0.f, (f - lone_f) / (1 - lone_f))) : f;
+    bool ok = ready && acc_ok[a] && (acc_ok[b] || lone);
     if (ready && !ok) InterlockedIncrement(&st_btw_acc);
     if (ok)
     {
+        static const bool no_fill = GetEnvironmentVariableW(L"PKAPP_NR_NOFILL", nullptr, 0) > 0; // tests
         static const bool old_btw = GetEnvironmentVariableW(L"PKAPP_NR_BTW_OLD", nullptr, 0) > 0; // tests: the made pictures' DLSS 5 without the check (before 12-12)
-        struct { float w, h, pw, ph, power, hud, sx, sy, detail, tone, keep, f, smooth, pad[3]; } k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, 0, 0, look.detail, look.tone, look.keep, f, look.smooth, {old_btw ? 0.f : 1.f, 0, 0}};
+        struct { float w, h, pw, ph, power, hud, sx, sy, detail, tone, keep, f, smooth, pad[3]; } k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, 0, 0, look.detail, look.tone, look.keep, f, look.smooth, {old_btw ? 0.f : lone ? 2.f : 1.f, no_fill ? 1.f : 0.f, fw}};
+        static const bool sel = [] { char e[4]; return !(GetEnvironmentVariableA("PKAPP_NR_BTW_SEL", e, sizeof e) && e[0] == '0'); }() && !old_btw;
         c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
         prof_begin(c, 1);
-        draw_pass(c, ps_btw, acc_r[KEYS], nw, nh, {acc_s[a], made, acc_s[b], nullptr, mvk_s[b]});
+        if (sel && bsel_o.r && (!look.light || lone))
+        {
+            draw_pass(c, ps_bsel, bsel_o.r, std::max(1, nw / 4), std::max(1, nh / 4), {acc_s[a], made, acc_s[b], nullptr, mvk_s[b]});
+            draw_pass(c, ps_btw2, guard_o.r, nw, nh, {acc_s[a], made, acc_s[b], nullptr, bsel_o.s, mvk_s[b]});
+            draw_pass(c, ps_bfill, acc_r[KEYS], nw, nh, {guard_o.s, made});
+        }
+        else draw_pass(c, ps_btw, acc_r[KEYS], nw, nh, {acc_s[a], made, acc_s[b], nullptr, mvk_s[b]});
         draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, made, acc_s[KEYS]});
         draw_pass(c, ps_uinear, ui_o.r, std::max(1, W / 4), std::max(1, H / 4), {made, nullptr, nullptr, nullptr, nullptr, nullptr, ui_k[a].s, ui_k[b].s});
         draw_pass(c, ps_uisum, ui_k[KEYS].r, std::max(1, W / 4), std::max(1, H / 4), {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ui_o.s});
@@ -1252,9 +1310,42 @@ static bool share(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D1
     }
     return true;
 }
-bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &look, int key)
+// The second half of an original: the network's answer (waited for on the graphics card only) and the picture with it.
+static bool settle(ID3D11DeviceContext4 *c)
+{
+    if (!owed.on) return false;
+    owed.on = false;
+    if (!ready || (think_due && failed(think(c))) || !pending) return false;
+    const int key = owed.key;
+    const NrLook &look = owed.look;
+    prof_begin(c, 0);
+    collect(c);
+    c->CopyResource(acc_t[key], net_t[net_turn]);
+    Cb k = {(float)W, (float)H, (float)nw, (float)nh, look.power, owed.hud ? 1.f : 0.f, 0, 0, look.detail, look.tone, look.keep, 1, look.smooth, {0, 0, 0}};
+    c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
+    if (owed.had && ps_guard && guard_o.r)
+    {
+        draw_pass(c, ps_guard, guard_o.r, nw, nh, {acc_s[key], in.s, nullptr, nullptr, mv.s, nullptr, nullptr, nullptr, prev_in.s});
+        c->CopyResource(acc_t[key], guard_o.t);
+    }
+    find_glow(c, in.s, acc_s[key]);
+    draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, in.s, acc_s[key]});
+    draw_pass(c, ps_mix, owed.target, W, H, {owed.full, in.s, acc_s[key], nullptr, mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
+    acc_ok[key] = true;
+    prof_end(c, "original");
+    return true;
+}
+bool nr_settle(ID3D11DeviceContext4 *c)
+{
+    AcquireSRWLockExclusive(&lock);
+    const bool ok = settle(c);
+    ReleaseSRWLockExclusive(&lock);
+    return ok;
+}
+bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &look, int key, bool later)
 {
     if (!TryAcquireSRWLockExclusive(&lock)) return false; // being set up
+    owed.on = false;
     acc_ok[key] = false;
     prof_begin(c, 0);
     if (ready && net_ok && !reset && motion && (look.every > 1 || (share_on && !cum_new)) && share(c, full, motion, mw, mh, hud, target, look, key))
@@ -1303,6 +1394,24 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
         think_steady = look.steady;
         think_blend = look.blend;
         if (look.fast && net_ok && !think_reset) draw_pass(c, ps_move, acc_r[key], nw, nh, {net_s[net_turn], in.s, nullptr, nullptr, mv.s});
+        else if (later && !think_reset && net_ok) // the first half: nr_settle() does the rest
+        {
+            draw_pass(c, ps_lone, acc_r[key], nw, nh, {nullptr, in.s});
+            if (hud)
+            {
+                hold_turn ^= 1;
+                ID3D11ShaderResourceView *none = nullptr;
+                c->VSSetShaderResources(3, 1, &hud);
+                draw_pass(c, ps_hold, hold_r[hold_turn], W / 4, H / 4, {hold_s[hold_turn ^ 1], nullptr, nullptr, hud});
+                c->VSSetShaderResources(3, 1, &none);
+            }
+            draw_pass(c, ps_ui, ui_o.r, std::max(1, W / 4), std::max(1, H / 4), {full});
+            draw_pass(c, ps_uisum, ui_k[key].r, std::max(1, W / 4), std::max(1, H / 4), {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ui_o.s});
+            owed = {true, had, hud != nullptr, key, full, target, look};
+            prof_end(c, "original");
+            ReleaseSRWLockExclusive(&lock);
+            return true;
+        }
         else // waited for
         {
             if (!failed(think(c)) && pending)

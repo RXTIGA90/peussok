@@ -734,11 +734,23 @@ static void flip_gap(double need_ms)
 // phase: where between the two originals a made picture lies (for the motion statistics: the game's moment it shows, taken as
 // the arrival of the original before + phase x the time between the two arrivals)
 static bool pres_log() { static int on = GetEnvironmentVariableW(L"PKAPP_PRESLOG", nullptr, 0) ? 1 : 0; return on; } // 12-07 night tests: every picture posted and shown
+// PKAPP_STATS: when the first made picture of a pair passes each step, counted from the arrival of its original
+static struct { double sum[6]; int n; } step_t;
+static void step_at(int k, LONGLONG arrival)
+{
+    static const bool on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
+    if (!on) return;
+    step_t.sum[k] += ms_of(qpc() - arrival);
+    if (k == 5 && ++step_t.n == 60) { const double *q = step_t.sum; logf("steps: job %.2f, gap %.2f, engine %.2f, checked %.2f, composed %.2f, finished %.2f", q[0] / 60, q[1] / 60, q[2] / 60, q[3] / 60, q[4] / 60, q[5] / 60); step_t = {}; }
+}
+static volatile LONG nr_owed = -1; // 12-24: the original whose DLSS 5 is only begun (nr_settle_now)
+static void nr_settle_now();
 static void post(int t, int made, LONGLONG due, LONGLONG arrival, uint64_t order, float phase = -1)
 {
     static LONGLONG last_original;
     if (!made)
     {
+        if (nr_owed == t && t >= 0) { AcquireSRWLockExclusive(&gl.l); nr_settle_now(); ReleaseSRWLockExclusive(&gl.l); }
         int s = shown_of(t);
         // 1.0.5: an original with its DLSS 5 picture goes out only once that picture is done (the engines did not wait for it)
         if (s != t && t < INPUTS && fence_shown[t] > fence_of[t] && !wait_converted(t, fence_shown[t])) s = t;
@@ -1647,17 +1659,53 @@ static float nr_skin_of() { return std::max(0.f, 1.f - (float)tune.nr_skin / 50.
 static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0, nr_every_now}; }
 // A made picture between the originals a and b, with what the network changed in both: the model never sees that, so made pictures and
 // originals differ no more than without it. Worker.
-static bool nr_will(int a, int b) { return have_nr && raw_used[raw_of(a)] && raw_used[raw_of(b)]; }
+static bool nr_will(int a, int b) { return have_nr && raw_used[raw_of(a)] && (nr_owed == b || raw_used[raw_of(b)]); }
+static void nr_settle_now() // inside gl
+{
+    const int s = nr_owed;
+    if (s < 0) return;
+    if (nr_settle(ctx4))
+    {
+        raw_used[raw_of(s)] = true;
+        InterlockedIncrement(&nr_good);
+        if (fence && s < INPUTS) ctx4->Signal(fence, fence_shown[s] = ++fence_next);
+        ctx->Flush();
+    }
+    nr_owed = -1;
+}
+// 3x and 4x with time to spare between the pictures: the network looks at an original after the first made picture is on its way.
+static double share_ms();
+static bool nr_late_ok()
+{
+    static const int test = [] { wchar_t v[4]; return GetEnvironmentVariableW(L"PKAPP_NR_LATE", v, 4) ? _wtoi(v) : -1; }(); // tests: 0 never, 1 whatever the time
+    static bool on;
+    static ULONGLONG at;
+    if (!test || !tune.on || tune.early || tune.nr_order || tune.nr_fast || nr_every_now > 1 || bench_running || repair_on() || !fence || num.engine_state != 2 || num.too_slow || (engine_family() != FAMILY_VFG && engine_family() != FAMILY_RIFE)) return false;
+    if (test == 1) return true;
+    const int m = tune.mult;
+    static const bool two = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"PKAPP_NR_LATE2", v, 4) && v[0] == L'0'); }(); // tests
+    if (m < (two ? 2 : 3) || src_ms <= 0 || nr_ms() <= 0) return false;
+    // by when the network and the pictures up to the first one that needs it have to be done, counted from the first picture
+    const double need = nr_ms() + 1.5 + (m - 2) * (engine_ms + 1.0), have = m == 2 ? share_ms() : src_ms * (m - 2) / m; // 2x: the original itself comes next
+    const bool fits = need < (on ? 1.05 : 0.95) * have;
+    const ULONGLONG t = GetTickCount64();
+    if (fits != on && t - at > (on ? 500u : 2000u)) { on = fits; at = t; logf("nr: %s the first made picture (%.1f of %.1f ms)", on ? "after" : "before", need, have); }
+    else if (fits == on) at = t;
+    return on;
+}
 // owe: a compose that was not waited for (compose(..., &owe)); waited for here in every case
 static bool even_mode();
 static int nr_finish(int t, int a, int b, float f, UINT64 owe = 0)
 {
     if (!nr_will(a, b)) { if (owe) gpu_wait(owe); return t; }
-    if (even_mode()) flip_gap(nr_ms() + 0.3); // 1.0.5: DLSS 5 of a made picture, like VFG, not right before a flip
+    if (even_mode()) flip_gap(1.6); // 1.0.5: DLSS 5 of a made picture, like VFG, not right before a flip
     static int turn;
     turn = (turn + 1) % (TEXTURES - NRM0);
     AcquireSRWLockExclusive(&gl.l);
-    bool ok = have_nr && rtv[NRM0 + turn] && nr_between(ctx, srvTex[t], rtv[NRM0 + turn], raw_of(a), raw_of(b), f, tune.hud && hud_sources >= 31, nr_look());
+    NrLook look = nr_look();
+    // 12-25: 60 -> 240 fps on the 5080: 212-229 pictures a second the simple way, 182-207 with the better one (the card was full)
+    look.light = src_ms > 0 && src_ms / std::max(2, (int)mult_now) < 5.0;
+    bool ok = have_nr && rtv[NRM0 + turn] && nr_between(ctx, srvTex[t], rtv[NRM0 + turn], raw_of(a), raw_of(b), f, tune.hud && hud_sources >= 31, look);
     UINT64 mark = ok ? gpu_mark() : 0;
     ReleaseSRWLockExclusive(&gl.l);
     LONGLONG w0 = qpc();
@@ -1726,7 +1774,8 @@ static void hl_watch()
 static bool hl_fed; // 12-21: hudlayer.cpp ran the motion search for this original already
 static int nr_fed_slot = -1; // 1.0.4: the original whose motion DLSS 5 fed last (the prediction of the early start uses it as it is)
 // 12-21: the moving HUD apart (hudlayer.cpp), before the original counts as converted: the worker's wait for it covers this too
-static void hud_apart(int slot, uint64_t id, int older, bool reset) // inside gl
+// fed: DLSS 5 "before generation" ran first and gave this original to the motion search
+static void hud_apart(int slot, uint64_t id, int older, bool reset, bool fed = false) // inside gl
 {
     hl_fed = false;
     if (!hl_used) return;
@@ -1739,8 +1788,8 @@ static void hud_apart(int slot, uint64_t id, int older, bool reset) // inside gl
     const bool alone = !repair_on() && !predicting; // as nr_apply()
     if (extra_init(dev) && extra_size(dev, ctx, W, H, alone ? 180 : extra_lines))
     {
-        if (reset) extra_forget();
-        extra_feed(ctx, srvTex[slot], !alone && !predicting, alone);
+        if (reset && !fed) extra_forget();
+        if (!fed) extra_feed(ctx, srvTex[slot], !alone && !predicting, alone);
         hl_fed = true;
         if (extra_ready()) motion = extra_motion(&mw, &mh);
     }
@@ -1749,6 +1798,7 @@ static void hud_apart(int slot, uint64_t id, int older, bool reset) // inside gl
 }
 static void nr_apply(int slot, bool reset, bool before) // on the frame device, inside gl; before: DLSS 5 "before generation" (nr_order 1)
 {
+    nr_settle_now();
     int k = raw_of(slot);
     raw_used[k] = raw_changed[k] = false;
     nr_fed = hl_fed;
@@ -1771,7 +1821,8 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
         nr_fed_slot = slot;
         if (extra_ready()) motion = extra_motion(&mw, &mh);
     }
-    raw_used[k] = nr_run(ctx4, srvTex[slot], motion, mw, mh, tune.hud && hud_sources >= 31 ? s_map : nullptr, rtv[NRO0 + k], reset || !motion, nr_look(), k);
+    raw_used[k] = nr_run(ctx4, srvTex[slot], motion, mw, mh, tune.hud && hud_sources >= 31 ? s_map : nullptr, rtv[NRO0 + k], reset || !motion, nr_look(), k, !before && slot < INPUTS && nr_late_ok());
+    if (raw_used[k] && nr_owes()) { raw_used[k] = false; nr_owed = slot; }
     if (raw_used[k]) InterlockedIncrement(&nr_good);
     if (raw_used[k] && before)
     {
@@ -2197,10 +2248,14 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     const bool before = tune.nr_order == 1;
     const bool nr_reset = cur < 0 || (cut_next && !aside_cut) || (tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut);
     hl_fed = false;
-    if (!aside && tune.on) hud_apart(slot, next_id + 1, cur, nr_reset);
+    // 12-24: "before generation" changes the original itself: what is taken out of it for the engine comes after that (before, the engine
+    // got the picture without DLSS 5 while the originals were shown with it: every made picture lost the look)
+    const bool nr_first = before && !aside && nr_wanted() && have_nr;
+    if (nr_first) { nr_apply(slot, nr_reset, true); if (tune.on) hud_apart(slot, next_id + 1, cur, nr_reset, nr_fed && nr_fed_slot == slot); }
+    else if (!aside && tune.on) hud_apart(slot, next_id + 1, cur, nr_reset);
     const bool raw_first = fence && !aside && !before && nr_wanted() && have_nr;
     if (raw_first) { ctx4->Signal(fence, fence_of[slot] = ++fence_next); ctx->Flush(); }
-    nr_apply(slot, nr_reset, before);
+    if (!nr_first) nr_apply(slot, nr_reset, before);
     ctx->End(aside ? spare_query : query[slot]);
     if (fence && !aside)
     {
@@ -3624,21 +3679,34 @@ static DWORD WINAPI worker_main(void *)
                         if (gt && i > 1 && first && first + step * (i - 1) < qpc() + ticks_of(engine_ms - 3.0)) { ct_late = std::max(ct_late, ms_of(qpc() - first - step * (i - 1)) + engine_ms + 0.5); ct_lost = true; n = i; continue; } // 1.0.4: too late to be seen at its moment
                         UINT64 owe = 0; // 1.0.5: with DLSS 5 one wait for both
                         float ph = phase1;
+                        int from = base + i - 1; // 12-24: where the picture is that DLSS 5 is laid over
                         if (!(i == 1 && pre1))
                         {
+                            if (i == 1) step_at(0, j.arrival);
                             if (even_mode()) flip_gap(engine_ms + 0.3); // 1.0.5
+                            if (i == 1) step_at(1, j.arrival);
                             LONGLONG g0 = qpc();
                             if (engine_call(j.a, j.ida, j.b, j.idb, OUT0 + j.out, gt ? steady_phase(j, (float)i / (float)mk) : steady_phase(j, phase_before(shown_before(each) * (j.m - i), (float)i / (float)j.m)))) break;
                             making += ms_of(qpc() - g0);
+                            if (i == 1) step_at(2, j.arrival);
                             if (i == 1) first_ms = first_ms ? 0.9 * first_ms + 0.1 * std::min(50.0, ms_of(qpc() - g0)) : std::min(50.0, ms_of(qpc() - g0));
                             ph = phase_now;
-                            if (i == 1) { AcquireSRWLockExclusive(&gl.l); made_check(j.a, j.b, OUT0 + j.out, j.hard); ReleaseSRWLockExclusive(&gl.l); } // 1.0.5
+                            if (i == 1) { AcquireSRWLockExclusive(&gl.l); made_check(j.a, j.b, OUT0 + j.out, j.hard); ReleaseSRWLockExclusive(&gl.l); step_at(3, j.arrival); } // 1.0.5
                             if (even_mode()) flip_gap(1.2); // 1.0.4: the copy / HUD pass after it is GPU work too (live: present to screen p95 1.15 -> 2.05 ms without)
-                            if (!compose(base + i - 1, OUT0 + j.out, j.a, j.b, nr_will(j.a, j.b) ? &owe : nullptr) && !copy_texture(base + i - 1, OUT0 + j.out)) break;
+                            const bool dl = nr_will(j.a, j.b);
+                            if (!compose(base + i - 1, OUT0 + j.out, j.a, j.b, dl ? &owe : nullptr))
+                            {
+                                if (dl) from = OUT0 + j.out; // DLSS 5 draws a picture of its own: the copy (and the wait for it) was for nothing
+                                else if (!copy_texture(base + i - 1, OUT0 + j.out)) break;
+                            }
+                            if (i == 1) step_at(4, j.arrival);
                         }
                         n = i;
-                        int show = nr_finish(base + i - 1, j.a, j.b, ph, owe);
+                        if (ph > 0.55f && nr_owed == j.b) { AcquireSRWLockExclusive(&gl.l); nr_settle_now(); ReleaseSRWLockExclusive(&gl.l); }
+                        int show = nr_finish(from, j.a, j.b, ph, owe);
+                        if (show == from && from != base + i - 1) { if (!copy_texture(base + i - 1, from)) break; show = base + i - 1; } // not drawn after all
                         LONGLONG now = qpc();
+                        if (i == 1 && !pre1) step_at(5, j.arrival);
                         if (i == 1)
                         {
                             lead(ms_of(now - j.arrival));
@@ -3655,6 +3723,7 @@ static DWORD WINAPI worker_main(void *)
                         if (gt && i > 1) ct_late = std::max(ct_late, ms_of(now - first - step * (i - 1)) + 0.5); // 1.0.5: ready after its moment
                         if (gt && first + step * (i - 1) < now - ticks_of(3.0)) ct_lost = true;
                         if (!skip && !(gt && first + step * (i - 1) < now - ticks_of(3.0))) post(show, 1, first + step * (i - 1), j.arrival, j.idb * 2 - 1, ph);
+                        if (i == 1 && nr_owed == j.b) { AcquireSRWLockExclusive(&gl.l); nr_think(ctx4); ctx->Flush(); ReleaseSRWLockExclusive(&gl.l); }
                     }
                     num.generate.add(ms_of(qpc() - t0));
                     // 12-12 (3070 18th): the benchmark's 3x / 4x runs logged gen=0.00 (no sample here); a made picture's share of the pair

@@ -23,9 +23,13 @@ bool nr_ready(int w, int h);
 // How much of the change is used: everything, its fine part, its broad part (light), and how much of the original colour stays. 1: as it comes.
 // blend: how much of the last layer over the one before (1: all of it). skin: how much structure the network gives people (0-1, below 0 its own
 // choice). smooth: skin keeps its own texture and loses a little of it, so that faces do not look older.
-struct NrLook { float power, detail, tone, keep, blend, skin, smooth, steady; bool fast; int every = 1; }; // steady: how much of the pictures before (0-1)
+struct NrLook { float power, detail, tone, keep, blend, skin, smooth, steady; bool fast; int every = 1; bool light = false; }; // light: no time to spare between the pictures (the change is carried the simple way)
+// steady: how much of the pictures before (0-1)
 // key: 0-4, where this picture's change is kept for nr_between.
-bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &look, int key);
+bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &look, int key, bool later = false);
+// later: only the first half is done (nr_owes() then says so); nr_between makes do with the older original's change until nr_settle().
+bool nr_owes();
+bool nr_settle(ID3D11DeviceContext4 *c);
 // fast: what the network said about the picture before is used, moved along the motion, and nothing waits for it; it works on this one in
 // nr_think(), called when the pictures are on their way (a picture that begins a scene is waited for).
 void nr_think(ID3D11DeviceContext4 *c);
