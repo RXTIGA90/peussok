@@ -96,24 +96,25 @@ Your changes are kept per model. "Recommended for this model" in a setting's des
 Frame generation makes the picture come out a little later. The table shows how much time PEUSSOK adds between the picture arriving
 from the capture card and it going to the monitor. (The console, capture card and monitor's own delay are not included. 1000 ms = 1 second.)
 
-Measured on: RTX 5080, 4K, 30 fps game, default settings, in ms
+Measured on: RTX 5080, 4K, 30 fps game, default settings (VFG quality on Medium), in ms
 
 | Model | Instant | Fast | Balanced | Quality |
 |---|---|---|---|---|
-| NVIDIA VFG 2x | 22 | 23 | 26 | 26 |
-| NVIDIA VFG 3x | 28 | 29 | 32 | 32 |
-| NVIDIA VFG 4x | 34 | 34 | 37 | 37 |
+| NVIDIA VFG 2x | 19 | 22 | 23 | 23 |
+| NVIDIA VFG 3x | 29 | 29 | 31 | 31 |
+| NVIDIA VFG 4x | 34 | 34 | 33 | 33 |
 | NVIDIA DLSS FG 2x | 19 | 22 | 23 | 24 |
 | NVIDIA DLSS FG 3x | 27 | 28 | 30 | 31 |
 | NVIDIA DLSS FG 4x | 35 | 35 | 35 | 36 |
 | RIFE 4.6 2x | 17 | 20 | 21 | 21 |
 | RIFE 4.15 lite 2x | 18 | 20 | 22 | 22 |
-| FSR 3.1 2x | 15 | 18 | 20 | 24 |
-| AMD FSR 3.1 FG 2x | 16 | 18 | 20 | 25 |
+| FSR 3.1 2x | 17 | 22 | 24 | 24 |
+| AMD FSR 3.1 FG 2x | 21 | 22 | 24 | 24 |
 
-- **A bigger multiplier adds more delay** (2x → 4x: about +11-16 ms). If response matters, use 2x.
+- **A bigger multiplier adds more delay** (2x → 4x: about +10-16 ms). If response matters, use 2x.
 - A 60 fps game has less delay than the table.
-- DLSS 5 adds about 3-7 ms.
+- DLSS 5 adds about 1-4 ms (NVIDIA VFG 1-2 ms, FSR 3.1 4 ms).
+- NVIDIA VFG quality on **High** is slower than Medium: about 8 ms more at 2x, 14 ms at 3x and 17 ms at 4x. Auto picks High on a fast card. If response matters, choose Medium.
 - **Latency** at the top of the program's home screen is the value used in this table (arrival → screen). **Making** beside it is the graphics card's time to make the frames (3 pictures at 4x, 1 at 2x).
 
 <details>
@@ -127,10 +128,10 @@ For a 30 fps game (originals 33.3 ms apart), from the moment original B arrives 
 | Step | What happens | Time |
 |---|---|---|
 | Copy | the picture goes to the graphics card | about 0.04 ms |
-| Make | the picture between A and B is made (2x) | VFG 3.2 · DLSS FG 6.2 · RIFE 4.5 · FSR 3.1 2.7 ms |
-| Text protection | text over the game is kept sharp | 0.2-0.6 ms (about 4 ms with VFG) |
+| Make | the picture between A and B is made (2x Balanced) | VFG 3.3 · DLSS FG 4.1 · RIFE 3.3 · FSR 3.1 5.0 ms |
+| Text protection | text over the game is kept sharp | 0.2-0.6 ms (about 2-3 ms with VFG) |
 | **Show made pictures** | B waits meanwhile | **2x 16.7 · 3x 22.2 · 4x 25 ms** |
-| Present | handed to the monitor at its refresh | 0-1.4 ms |
+| Present | handed to the monitor at its refresh | 0-3.4 ms |
 
 Most of it is showing the made pictures. A 60 fps game has half the interval, so half this time.
 
@@ -143,22 +144,25 @@ The presets (Instant to Quality) mostly change how early it starts.
 
 | Model / preset | Make | First made out | Shown | Rest | Total |
 |---|---|---|---|---|---|
-| VFG 2x Instant | 3.2 | 3.5 | 16.7 | 1.4 | **21.6** |
-| VFG 2x Fast | 3.2 | 6.4 | 16.7 | 0.1 | **23.2** |
-| VFG 2x Balanced | 3.2 | 8.7 | 16.7 | 0.3 | **25.7** |
-| VFG 2x Quality | 3.1 | 8.6 | 16.7 | 0.7 | **26.0** |
-| VFG 4x Fast | 15.2* | 7.8 | 25 | 1.0 | **33.8** |
-| VFG 4x Quality | 10.1* | 11.3 | 25 | 0.5 | **36.8** |
+| VFG 2x Instant | 3.3 | −1.3 | 16.7 | 3.4 | **18.8** |
+| VFG 2x Fast | 3.6 | 3.5 | 16.7 | 1.9 | **22.0** |
+| VFG 2x Balanced | 3.3 | 5.2 | 16.7 | 1.4 | **23.3** |
+| VFG 2x Quality | 3.4 | 5.3 | 16.7 | 1.4 | **23.4** |
+| VFG 4x Fast | 15.8* | 7.2 | 25 | 1.7 | **33.8** |
+| VFG 4x Balanced | 10.1* | 6.5 | 25 | 1.6 | **33.1** |
+| VFG 4x Balanced + DLSS 5 | 18.6* | 7.8 | 25 | 1.7 | **34.5** |
+| VFG 4x Quality | 10.2* | 6.5 | 25 | 1.8 | **33.2** |
 | DLSS FG 2x Fast | 6.2 | 4.1 | 16.7 | 0.6 | **21.4** |
-| DLSS FG 2x Fast + DLSS 5 | 9.1 | 7.8 | 16.7 | 0.7 | **25.2** |
+| DLSS FG 2x Balanced | 4.1 | 4.6 | 16.7 | 1.4 | **22.7** |
+| DLSS FG 2x Balanced + DLSS 5 | 4.9 | 6.4 | 16.7 | 1.5 | **24.5** |
 | DLSS FG 3x Fast | 14.0* | 5.1 | 22.2 | 0.3 | **27.6** |
 | DLSS FG 4x Fast | 15.6* | 4.4 | 25 | 0 | **29.4** |
 | RIFE 4.6 2x Fast | 4.5 | 2.4 | 16.7 | 0.5 | **19.6** |
-| FSR 3.1 2x Instant | 1.7 | −2.9 | 16.7 | 1.4 | **15.2** |
+| FSR 3.1 2x Instant | 1.5 | −2.9 | 16.7 | 2.8 | **16.6** |
 
 \* 3x/4x: the time for all pictures of a pair. After the first is out, the others are made while it is shown, so most of this is hidden.
 
-- At 2x the models differ by their making time (FSR 3.1 shortest, DLSS FG longest).
+- At 2x the models differ by their making time.
 - The DLSS FG values include the fast scenes that VFG makes.
 - Where a game often misses frames, PEUSSOK waits one frame more for a moment so it does not stutter (about +10 ms, for 4 seconds).
 
