@@ -230,6 +230,9 @@ DLSS FG and AMD FSR 3.1 FG need the NVIDIA and AMD SDKs (`PK_DLSSG_SRC`, `PK_AMD
 
 [GPL-3.0](LICENSE) with an [exception](LICENSE-EXCEPTION.txt) for the NVIDIA and AMD libraries. Parts made by others:
 [engine-src/engine/THIRD_PARTY_NOTICES.txt](engine-src/engine/THIRD_PARTY_NOTICES.txt) and the licenses folder. The name and the icon are not covered by the license.
+
+**Where the DLSS 5 file (`nvngx_dlssnr.dll`) comes from:** it is not NVIDIA's original. ShortFuse, who makes [RenoDX](https://github.com/clshortfuse/renodx), modified it so that cards older than RTX 50 can use it. It has no NVIDIA signature and is not endorsed by NVIDIA. The rights to the file belong to NVIDIA, so it is not covered by PEUSSOK's GPL-3.0 and no right to redistribute it is given. It is only in the installer and the portable zip, not in the source.
+
 NVIDIA, GeForce, DLSS and G-SYNC are trademarks of NVIDIA Corporation; AMD and FidelityFX are trademarks of AMD.
 A personal project, not related to or endorsed by NVIDIA, AMD or any capture card maker.
 

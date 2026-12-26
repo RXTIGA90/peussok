@@ -230,6 +230,9 @@ DLSS FG와 AMD FSR 3.1 FG는 NVIDIA·AMD SDK가 있어야 빌드됩니다(`PK_DL
 
 [GPL-3.0](LICENSE)이며, NVIDIA·AMD 라이브러리에 대한 [예외 조항](LICENSE-EXCEPTION.txt)이 있습니다.
 다른 사람이 만든 부분은 [engine-src/engine/THIRD_PARTY_NOTICES.txt](engine-src/engine/THIRD_PARTY_NOTICES.txt)와 licenses 폴더에 있습니다. 프로그램 이름과 아이콘은 라이선스에 포함되지 않습니다.
+
+**DLSS 5 파일(`nvngx_dlssnr.dll`)의 출처:** NVIDIA 원본이 아니라, [RenoDX](https://github.com/clshortfuse/renodx)를 만든 ShortFuse가 RTX 50보다 이전 그래픽카드에서도 쓸 수 있게 고친 파일입니다. NVIDIA 서명이 없고 NVIDIA가 보증하지 않습니다. 파일의 권리는 NVIDIA에 있어서 프쏙의 GPL-3.0에 포함되지 않으며, 다시 배포할 권리도 드리지 않습니다. 설치 파일과 포터블에만 들어 있고 소스에는 없습니다.
+
 NVIDIA, GeForce, DLSS, G-SYNC는 NVIDIA의 상표이고, AMD, FidelityFX는 AMD의 상표입니다.
 개인이 만든 프로그램이며 NVIDIA, AMD, 캡처보드 제조사와 관계가 없습니다.
 
