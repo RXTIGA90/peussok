@@ -1,0 +1,18 @@
+DLSS 5 runtime (nvngx_dlssnr.dll) in the PEUSSOK release files
+
+What it is:   NVIDIA's DLSS 5 neural rendering runtime 310.9.16.0, changed by the community so that it also runs on GeForce RTX 20, 30
+              and 40 cards. It is NOT an original NVIDIA file: it has no NVIDIA signature.
+Changed by:   ShortFuse (RenoDX, https://github.com/clshortfuse/renodx), build "compat-fp16-310.9.16-cuda13.4.3", 2026-10-17.
+              PEUSSOK did not make these changes and ships the file exactly as ShortFuse published it.
+What changed: GPU programs for RTX 20/30/40 were added and a few places of the code point to them. The neural network's data is the
+              same as in NVIDIA's signed 310.9.16.0 (compared byte by byte).
+Tool:         ShortFuse publishes the program that makes this file from NVIDIA's signed one: https://github.com/clshortfuse/openNR (MIT).
+              The MIT license covers that tool, not this file.
+SHA-256:      CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED (276,162,560 bytes)
+              PEUSSOK opens the file only when it is exactly this one, or one with a valid NVIDIA signature.
+
+Rights:       The runtime and its model belong to NVIDIA Corporation. They are not covered by the PEUSSOK license (GPL-3.0), and this
+              notice gives nobody a right to redistribute them. The file is not in the PEUSSOK source.
+              PEUSSOK is not made, sponsored or endorsed by NVIDIA, and this is not an official DLSS 5 integration.
+              NVIDIA, GeForce RTX and DLSS are trademarks of NVIDIA Corporation.
+Without it:   Delete nvngx_dlssnr.dll. Only DLSS 5 stops working; everything else runs as before.
