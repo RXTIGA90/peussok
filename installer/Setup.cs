@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// PEUSSOK installer (1.2.1). One file: the program is a zip inside this exe (resource "payload.zip").
+// PEUSSOK installer (1.2.2). One file: the program is a zip inside this exe (resource "payload.zip").
 // Per user, no administrator rights: %LOCALAPPDATA%\Programs\Peussok, Start menu + desktop shortcut, an entry in Windows' installed apps.
 // The NVIDIA VFG runtime (payload folder "nvidia-vfg") goes to %LOCALAPPDATA%\Peussok\nvidia-vfg, where the installed program looks for it.
 // Settings (%LOCALAPPDATA%\Peussok) are kept on update and on uninstall.
 // Build: installer\Build-Installer.ps1 (csc.exe of .NET Framework 4, part of Windows).
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -12,18 +13,19 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PEUSSOK Setup")]
 [assembly: AssemblyProduct("PEUSSOK")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 static class Setup
 {
-    public const string Version = "1.2.1";
+    public const string Version = "1.2.2";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Peussok";
     static string DefaultDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Peussok"); } }
     static string DataDir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Peussok"); } }
@@ -55,6 +57,26 @@ static class Setup
     }
 
     // progress: 0-100, or null
+    public const string ListName = "installed-files.txt";
+    // a line of the list stays inside the program's folder
+    static bool Inside(string dir, string rel)
+    {
+        try { return !Path.IsPathRooted(rel) && Path.GetFullPath(Path.Combine(dir, rel)).StartsWith(dir + "\\", StringComparison.OrdinalIgnoreCase); } catch { return false; }
+    }
+    static bool Same(string a, string b) { return string.Equals(Path.GetFullPath(a).TrimEnd('\\'), Path.GetFullPath(b).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
+    // Not into a folder that holds something else: the recordings, the settings, a portable copy, a person's own files.
+    static string Refuse(string dir)
+    {
+        string videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+        string other = "이 폴더에는 설치할 수 없어요. 다른 위치를 골라 주세요.\nChoose another folder.\n\n" + dir + "\n\n";
+        if (Same(dir, DataDir)) return other + "프쏙 설정이 저장되는 폴더예요.\nPEUSSOK keeps its settings here.";
+        if (videos.Length > 0 && Same(dir, Path.Combine(videos, "Peussok"))) return other + "프쏙 녹화가 저장되는 폴더예요.\nPEUSSOK keeps its recordings here.";
+        if (!Directory.Exists(dir) || Directory.GetFileSystemEntries(dir).Length == 0) return null;
+        if (File.Exists(Path.Combine(dir, "portable.txt"))) return other + "포터블 버전이 들어 있는 폴더예요.\nA portable copy is in it.";
+        if (!File.Exists(Path.Combine(dir, "Peussok.exe")) || !File.Exists(Path.Combine(dir, "Uninstall.exe"))) return other + "다른 파일이 들어 있어요.\nThere are other files in it.";
+        return null;
+    }
+
     public static string Installed; // the folder the last Install() used
     public static bool Install(string dir, bool desktop, Action<int, string> progress)
     {
@@ -62,9 +84,11 @@ static class Setup
         if (Running()) { Tell("프쏙이 실행 중이에요. 프쏙을 끄고 다시 설치해 주세요.\nPEUSSOK is running. Close it and try again.", MessageBoxIcon.Warning); return false; }
         try
         {
-            // always a folder of its own: the uninstaller removes the whole folder
+            // always a folder of its own
             dir = Path.GetFullPath(dir.TrimEnd('\\'));
             if (!string.Equals(Path.GetFileName(dir), "Peussok", StringComparison.OrdinalIgnoreCase)) dir = Path.Combine(dir, "Peussok");
+            string no = Refuse(dir);
+            if (no != null) { Tell(no, MessageBoxIcon.Warning); return false; }
             Directory.CreateDirectory(dir);
             // an older version: its engine folder is replaced as a whole; the settings stay (they are in %LOCALAPPDATA%\Peussok)
             string engine = Path.Combine(dir, "engine");
@@ -91,6 +115,29 @@ static class Setup
                     }
                 }
             }
+            // what was put here: the uninstaller removes these files and nothing else
+            string list = Path.Combine(dir, ListName);
+            HashSet<string> now = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
+            using (ZipArchive z = new ZipArchive(s, ZipArchiveMode.Read))
+                foreach (ZipArchiveEntry e in z.Entries)
+                {
+                    string rel = e.FullName.Replace('/', '\\');
+                    if (!rel.EndsWith("\\") && !rel.StartsWith("nvidia-vfg\\")) now.Add(rel);
+                }
+            if (File.Exists(list)) // files only the version before had
+            {
+                foreach (string rel in File.ReadAllLines(list, Encoding.UTF8))
+                    if (rel.Length > 0 && !now.Contains(rel) && Inside(dir, rel)) try { File.Delete(Path.Combine(dir, rel)); } catch { }
+            }
+            else // over a version that kept no list: what those versions put here
+            {
+                foreach (string sub in new[] { "bench", "licenses" })
+                    if (Directory.Exists(Path.Combine(dir, sub)))
+                        foreach (string f in Directory.GetFiles(Path.Combine(dir, sub), "*", SearchOption.AllDirectories)) now.Add(f.Substring(dir.Length + 1));
+                foreach (string f in Directory.GetFiles(dir, "변경사항-*.txt")) now.Add(Path.GetFileName(f));
+            }
+            File.WriteAllLines(list, now, Encoding.UTF8);
             string exe = Path.Combine(dir, "Peussok.exe");
             string programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
             Shortcut(Path.Combine(programs, "프쏙 PEUSSOK.lnk"), exe, dir);
