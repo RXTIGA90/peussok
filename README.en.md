@@ -23,7 +23,7 @@ so a 30 fps game looks like 60 fps (or 120 fps), and a 60 fps game like 120 fps.
 | **Peussok-x.x.x-Portable.zip** | Portable: no install, unzip and run Peussok.exe |
 
 The first time, Windows may show "Windows protected your PC". The program is made by one person and is not code-signed.
-Click **"More info → Run anyway"**.
+Click **"More info → Run anyway"**, then **"Yes"** when Windows asks for permission.
 
 ## Getting started
 
