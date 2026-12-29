@@ -100,18 +100,18 @@ Measured on: RTX 5080, 4K, 30 fps game, default settings (VFG quality on Medium)
 
 | Model | Instant | Fast | Balanced | Quality |
 |---|---|---|---|---|
-| NVIDIA VFG 2x | 19 | 22 | 23 | 23 |
-| NVIDIA VFG 3x | 29 | 29 | 31 | 31 |
-| NVIDIA VFG 4x | 34 | 34 | 33 | 33 |
-| NVIDIA DLSS FG 2x | 19 | 22 | 23 | 24 |
-| NVIDIA DLSS FG 3x | 27 | 28 | 30 | 31 |
-| NVIDIA DLSS FG 4x | 35 | 35 | 35 | 36 |
-| RIFE 4.6 2x | 17 | 20 | 21 | 21 |
-| RIFE 4.15 lite 2x | 18 | 20 | 22 | 22 |
-| FSR 3.1 2x | 17 | 22 | 24 | 24 |
-| AMD FSR 3.1 FG 2x | 21 | 22 | 24 | 24 |
+| NVIDIA VFG 2x | 21 | 24 | 26 | 25 |
+| NVIDIA VFG 3x | 28 | 29 | 31 | 31 |
+| NVIDIA VFG 4x | 33 | 33 | 33 | 33 |
+| NVIDIA DLSS FG 2x | 23 | 24 | 26 | 26 |
+| NVIDIA DLSS FG 3x | 30 | 29 | 31 | 31 |
+| NVIDIA DLSS FG 4x | 34 | 35 | 34 | 33 |
+| RIFE 4.6 2x | 21 | 22 | 24 | 24 |
+| RIFE 4.15 lite 2x | 21 | 23 | 25 | 25 |
+| FSR 3.1 2x | 17 | 23 | 25 | 25 |
+| AMD FSR 3.1 FG 2x | 26 | 26 | 26 | 26 |
 
-- **A bigger multiplier adds more delay** (2x → 4x: about +10-16 ms). If response matters, use 2x.
+- **A bigger multiplier adds more delay** (2x → 4x: about +7-12 ms). If response matters, use 2x.
 - A 60 fps game has less delay than the table.
 - DLSS 5 adds about 2-4 ms.
 - NVIDIA VFG quality on **High** is slower than Medium: about 9 ms more at 2x and 11 ms at 3x. Auto starts at Medium and goes down to Low when the card cannot keep up.
@@ -128,10 +128,10 @@ For a 30 fps game (originals 33.3 ms apart), from the moment original B arrives 
 | Step | What happens | Time |
 |---|---|---|
 | Copy | the picture goes to the graphics card | about 0.04 ms |
-| Make | the picture between A and B is made (2x Balanced) | VFG 3.3 · DLSS FG 4.1 · RIFE 3.3 · FSR 3.1 5.0 ms |
+| Make | the picture between A and B is made (2x Balanced) | VFG 3.9 · DLSS FG 5.5 · RIFE 4.2 · FSR 3.1 5.4 ms |
 | Text protection | text over the game is kept sharp | 0.2-0.6 ms (about 2-3 ms with VFG) |
 | **Show made pictures** | B waits meanwhile | **2x 16.7 · 3x 22.2 · 4x 25 ms** |
-| Present | handed to the monitor at its refresh | 0-3.4 ms |
+| Present | handed to the monitor at its refresh | 1.6-4.3 ms |
 
 Most of it is showing the made pictures. A 60 fps game has half the interval, so half this time.
 
@@ -144,21 +144,21 @@ The presets (Instant to Quality) mostly change how early it starts.
 
 | Model / preset | Make | First made out | Shown | Rest | Total |
 |---|---|---|---|---|---|
-| VFG 2x Instant | 3.3 | −1.3 | 16.7 | 3.4 | **18.8** |
-| VFG 2x Fast | 3.6 | 3.5 | 16.7 | 1.9 | **22.0** |
-| VFG 2x Balanced | 3.3 | 5.2 | 16.7 | 1.4 | **23.3** |
-| VFG 2x Quality | 3.4 | 5.3 | 16.7 | 1.4 | **23.4** |
-| VFG 4x Fast | 15.8* | 7.2 | 25 | 1.7 | **33.8** |
-| VFG 4x Balanced | 10.1* | 6.5 | 25 | 1.6 | **33.1** |
-| VFG 4x Balanced + DLSS 5 | 18.6* | 7.8 | 25 | 1.7 | **34.5** |
-| VFG 4x Quality | 10.2* | 6.5 | 25 | 1.8 | **33.2** |
-| DLSS FG 2x Fast | 6.2 | 4.1 | 16.7 | 0.6 | **21.4** |
-| DLSS FG 2x Balanced | 4.1 | 4.6 | 16.7 | 1.4 | **22.7** |
-| DLSS FG 2x Balanced + DLSS 5 | 4.9 | 6.4 | 16.7 | 1.5 | **24.5** |
-| DLSS FG 3x Fast | 14.0* | 5.1 | 22.2 | 0.3 | **27.6** |
-| DLSS FG 4x Fast | 15.6* | 4.4 | 25 | 0 | **29.4** |
-| RIFE 4.6 2x Fast | 4.5 | 2.4 | 16.7 | 0.5 | **19.6** |
-| FSR 3.1 2x Instant | 1.5 | −2.9 | 16.7 | 2.8 | **16.6** |
+| VFG 2x Instant | 3.7 | 0.1 | 16.7 | 4.3 | **21.1** |
+| VFG 2x Fast | 4.0 | 4.5 | 16.7 | 2.4 | **23.6** |
+| VFG 2x Balanced | 3.9 | 6.5 | 16.7 | 2.3 | **25.5** |
+| VFG 2x Quality | 3.6 | 6.1 | 16.7 | 2.1 | **24.9** |
+| VFG 4x Fast | 16.3* | 6.8 | 25 | 1.7 | **33.5** |
+| VFG 4x Balanced | 11.7* | 6.2 | 25 | 1.6 | **32.8** |
+| VFG 4x Balanced + DLSS 5 | 11.6* | 9.8 | 25 | 1.8 | **36.6** |
+| VFG 4x Quality | 12.0* | 6.5 | 25 | 1.6 | **33.1** |
+| DLSS FG 2x Fast | 6.4 | 4.7 | 16.7 | 2.4 | **23.8** |
+| DLSS FG 2x Balanced | 5.5 | 6.8 | 16.7 | 2.5 | **26.0** |
+| DLSS FG 2x Balanced + DLSS 5 | 5.4 | 10.2 | 16.7 | 2.3 | **29.2** |
+| DLSS FG 3x Fast | 15.0* | 3.7 | 22.2 | 3.1 | **29.0** |
+| DLSS FG 4x Fast | 19.2* | 7.6 | 25 | 1.9 | **34.5** |
+| RIFE 4.6 2x Fast | 4.9 | 3.2 | 16.7 | 2.2 | **22.1** |
+| FSR 3.1 2x Instant | 1.7 | −2.5 | 16.7 | 2.9 | **17.1** |
 
 \* 3x/4x: the time for all pictures of a pair. After the first is out, the others are made while it is shown, so most of this is hidden.
 
