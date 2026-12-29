@@ -39,6 +39,7 @@ Console HDR on: switch on Console HDR input in the Input tab.
 No picture: choose the card again, close other programs using it, switch HDCP off on the console.
 Needs: Windows 10/11 64 bit, a capture card (not for window or monitor capture), a graphics card with DirectX 11 and Vulkan.
 Settings and log: %LOCALAPPDATA%\Peussok (portable version: the data folder beside the program).
+Installed to: C:\Program Files\Peussok (you can choose another folder; Windows asks for permission once).
 Uninstalling removes only the files PEUSSOK installed; recordings and your own files stay.
 Download only from https://github.com/RXTIGA90/peussok : a copy from elsewhere may have been changed.
 A personal program, not related to any capture card maker.

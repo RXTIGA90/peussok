@@ -62,12 +62,12 @@ $inst = Join-Path $b 'stage\install'
 New-Item -ItemType Directory -Force $inst | Out-Null
 robocopy $stage $inst /E /NFL /NDL /NJH /NJS /NP /XD data /XF portable.txt | Out-Null
 robocopy (Join-Path $stage 'data\Peussok\nvidia-vfg') (Join-Path $inst 'nvidia-vfg') /E /NFL /NDL /NJH /NJS /NP | Out-Null
-& $csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$root\res\app.ico" "/out:$inst\Uninstall.exe" /r:System.Windows.Forms.dll "$root\installer\Uninstall.cs"
+& $csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$root\res\app.ico" "/out:$inst\Uninstall.exe" /r:System.Windows.Forms.dll "$root\installer\Uninstall.cs" "$root\installer\Common.cs"
 if ($LASTEXITCODE) { throw 'Uninstall.exe' }
 $payload = Join-Path $b 'stage\payload.zip'
 [IO.Compression.ZipFile]::CreateFromDirectory($inst, $payload, [IO.Compression.CompressionLevel]::Optimal, $false)
 $setup = Join-Path $Out "PeussokSetup-$V.exe"
-& $csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$root\res\app.ico" "/out:$setup" "/resource:$payload,payload.zip" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll "$root\installer\Setup.cs"
+& $csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$root\res\app.ico" "/out:$setup" "/resource:$payload,payload.zip" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll "$root\installer\Setup.cs" "$root\installer\Common.cs"
 if ($LASTEXITCODE) { throw 'PeussokSetup.exe' }
 "installer: {0:N0} MB" -f ((Get-Item $setup).Length / 1MB)
 
