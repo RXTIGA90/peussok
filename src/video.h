@@ -23,15 +23,17 @@ struct Tuning
     volatile LONG margin_x10 = 1;  // ms x10 before a made picture is shown
     volatile LONG flow = 0;        // RIFE motion size: 0 automatic, 1 half, 2 quarter, 3 eighth
     volatile LONG vfg_q = 3;       // NVIDIA VFG quality (PK_VFG_MODE): 0 low, 1 medium, 2 high (4K: 1.3 / 2.9 / 11.2 ms a picture), 3 automatic
-                                   // (1.1.7, user: high where the card keeps up, else low; video.cpp vfg_quality_now)
+                                   // (12-25, user: medium, low where the card falls behind; video.cpp vfg_medium_top)
     volatile LONG sharpen = 0;     // 0 off, 1-100
     volatile LONG sharpen_made = 0;
+    volatile LONG nr_split = 0;    // 12-25: the left half without DLSS 5, to compare; not kept in the settings
+    volatile LONG even_detail = 1; // 12-25: a made picture is a little softer than the originals around it (the detail pumps 30 times a second): brought to theirs, place by place
     volatile LONG cut = 40;        // scene cut threshold on the luma difference, 0 off
     volatile LONG hud = 1;         // HUD protection
     volatile LONG overlay = 0;     // 12-11: see-through HUD protection (the Orin NX rule), off unless asked
     volatile LONG repair = 0;      // trial: motion check of made pictures (faces)
     volatile LONG early = 0;       // start before the last lines are there: 0 no, 1 up to 20%, 2 up to 32% of the picture is guessed
-    volatile LONG nr = 0, nr_style = 0, nr_power = 100, nr_size = 1, nr_layers = 2, nr_detail = 100, nr_tone = 100, nr_keep = 0, nr_skin = 0, nr_steady = 90, nr_fast = 0, nr_order = 0; // trial: DLSS 5; style 0 its own, 1 natural, 2 cinematic; strength %; size 0 720, 1 1080 lines, 2 as the picture
+    volatile LONG nr = 0, nr_style = 0, nr_power = 100, nr_size = 1, nr_layers = 2, nr_detail = 100, nr_tone = 100, nr_keep = 0, nr_skin = 0, nr_steady = 90, nr_fast = 0, nr_order = 1, nr_model = 0, nr_beauty = 0, nr_men = 0; // trial: DLSS 5; model 0 the fast one, 1 the big one (12-25); style 0 its own, 1 natural, 2 cinematic; strength %; size 0 720, 1 1080 lines, 2 as the picture
     volatile LONG hdr_in = 0;        // P010 read as HDR10 (PQ, BT.2020) (1). 0: as an ordinary picture: the GC573 already turns a console's HDR into SDR
     volatile LONG hdr = 0, hdr_white = 200, hdr_boost = 50; // HDR output; brightness of ordinary white in nits, how far highlights go (% of the way to the monitor's peak)
     volatile LONG text = 1;        // text protection: works from the third picture a text is on screen
@@ -91,7 +93,7 @@ std::vector<std::wstring> video_gpu_names();
 const wchar_t *video_gpu_how();
 bool video_overlay_even(); // 12-11 test PKAPP_OVERLAY_EVEN=1: "even" also over a game
 std::wstring video_vfg_heavy_note(); // 12-11: automatic kept high where it would have lowered (home screen text), empty: none
-const wchar_t *video_vfg_auto_now(); // VFG quality automatic: "high" or "low" now; nullptr when chosen by hand
+const wchar_t *video_vfg_auto_now(); // VFG quality automatic: "medium" or "low" now; nullptr when chosen by hand
 int video_mult_now(); // 12-03: the multiplier really used, after lowering it to the monitor
 std::wstring video_mult_note(bool home); // 12-12: the card cannot keep up with the multiplier (kept), empty: it can
 std::wstring video_nr_note(); // 12-12: DLSS 5 cannot keep up (its processing size kept), empty: it can

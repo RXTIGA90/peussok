@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// NVIDIA's neural rendering (DLSS 5) on the originals; by default laid over the made pictures too, after they are made (nr_order).
+// NVIDIA's neural rendering (DLSS 5) on the originals; by default before the pictures are made from them (nr_order).
 // The runtime (nvngx_dlssnr.dll) is the file that comes with Peussok, in the folder of Peussok.exe, on every card (RTX 30 and newer).
 // It is not signed by NVIDIA, so the driver's NGX does not open it: Peussok opens it itself (nr.cpp) and NGX lends its parameter objects.
 // The network looks at a smaller picture, and only what it changes is laid over the full one: sharpness stays, the cost does not grow
@@ -9,11 +9,12 @@
 #include <d3d11_4.h>
 struct IDXGIAdapter1;
 bool nr_built();                                 // false: left out of this build
+bool file_nvidia_signed(const std::wstring &file); // Authenticode, NVIDIA Corporation
 std::wstring nr_file();                          // the runtime that comes with Peussok, empty: missing
 int nr_there();                                  // the same without waiting: 1 found, 0 none, -1 being looked for
 int nr_choice();                                 // changes when the file is looked at again
 // Setup thread; takes a second the first time. Empty: ready.
-std::string nr_open(ID3D11Device *dev, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers); // layers 1-5: the network looks at its own picture again
+std::string nr_open(ID3D11Device *dev, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers, int model); // layers 1-5: the network looks at its own picture again
 void nr_prepare();                               // its shaders, ahead of time (does not wait)
 void nr_close();
 void nr_before_dlssg();                          // before the DLSS FG engine starts NGX: the driver learns where the DLSS 5 file is

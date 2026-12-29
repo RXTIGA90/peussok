@@ -12,6 +12,7 @@
 const int bench_w[BENCH_SIZES] = {1920, 2560, 3840}, bench_h[BENCH_SIZES] = {1080, 1440, 2160};
 BenchResult bench_result;
 volatile LONG bench_nr;
+volatile LONG bench_alone;
 volatile LONG bench_running, bench_done, bench_steps, bench_model_now = -1, bench_size_now;
 static volatile LONG cancel;
 static HANDLE thread;
@@ -27,9 +28,10 @@ struct BenchPart
     int nr_model, nr_size, nr_layers;
     BenchCell cell[BENCH_MODELS][BENCH_SIZES], vfg_q[2][BENCH_SIZES];
     BenchNr nr[BENCH_SIZES];
+    float even[BENCH_MODELS][BENCH_SIZES];
     wchar_t gpu[128], driver[48]; // the card it was measured on
 };
-enum { PART_MAGIC = 0x504B4232, STEPS = BENCH_MODELS + 3 }; // steps of one size: the models, VFG high, VFG low, DLSS 5
+enum { PART_MAGIC = 0x504B4233, STEPS = BENCH_MODELS + 3 }; // steps of one size: the models, VFG high, VFG low, DLSS 5
 static BenchPart part; // step -1: from the start
 static std::wstring part_path() { return data_dir() + L"\\benchmark.part"; }
 bool bench_part_there() { return GetFileAttributesW(part_path().c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -45,6 +47,7 @@ static void part_put(const BenchResult &r, int step)
     memcpy(part.cell, r.cell, sizeof part.cell);
     memcpy(part.vfg_q, r.vfg_q, sizeof part.vfg_q);
     memcpy(part.nr, r.nr, sizeof part.nr);
+    memcpy(part.even, r.even, sizeof part.even);
     wcsncpy(part.gpu, r.gpu.c_str(), 127);
     wcsncpy(part.driver, r.driver.c_str(), 47);
     if (FILE *f = _wfopen(part_path().c_str(), L"wb")) { fwrite(&part, sizeof part, 1, f); fclose(f); }
@@ -55,6 +58,7 @@ static void part_take(BenchResult &r)
     memcpy(r.cell, part.cell, sizeof part.cell);
     memcpy(r.vfg_q, part.vfg_q, sizeof part.vfg_q);
     memcpy(r.nr, part.nr, sizeof part.nr);
+    memcpy(r.even, part.even, sizeof part.even);
 }
 
 const wchar_t *bench_size_name(int i) { return i == 0 ? L"1080p" : i == 1 ? L"1440p" : L"4K"; }
@@ -299,33 +303,57 @@ static void feed_one(const VideoFormat &f)
     else feed_at = (feed_at + 1) % LOOP;
     video_on_picture(p.data(), p.size(), f, qpc());
 }
-static bool measure(const VideoFormat &f, int frames, BenchCell &c)
+static bool measure(const VideoFormat &f, int frames, BenchCell &c, float *clear = nullptr, int settle = 24)
 {
-    for (int i = 0; i < 24 && !cancel; i++) feed_one(f); // clocks and averages settle
+    for (int i = 0; i < settle && !cancel; i++) feed_one(f); // clocks and averages settle
     // 12-23 (3050 Ti, RIFE 4K: 94 of 180 lost at 7.1 ms a picture, yet 3x lost none; RX 6600, AMD FSR 1440p: 156 of 180 at 12.3 ms):
     // "originals only" from the larger motion size or the warm-up went on into the counted pictures until the next try, two seconds
     // later. Each timing starts making pictures; an engine that really is too slow stops again within half a second.
     InterlockedExchange(&num.too_slow, 0);
     clk_n = 0; clk_sum = 0; clk_low = 0; InterlockedExchange(&clk_on, 1);
-    video_bench(true);
-    LONG64 made = num.made_count, sources = num.sources, skipped = num.skipped;
-    for (int i = 0; i < frames && !cancel; i++) feed_one(f);
-    Sleep(20);
-    std::vector<float> ready, gen, total;
-    video_bench_read(ready, gen, total);
+    // 12-28: in three parts, and the middle of the three counts for each figure, so that one disturbed moment does not decide a row
+    float part_of[5][3] = {};
+    int missed[3] = {}, skipped[3] = {}, with = 0;
+    size_t samples = 0;
+    std::vector<float> all;
+    c.frames = 0;
+    for (int p = 0; p < 3 && !cancel; p++)
+    {
+        video_bench(true);
+        const LONG64 made0 = num.made_count, sources0 = num.sources, skipped0 = num.skipped;
+        for (int i = 0; i < (frames + 2) / 3 && !cancel; i++) feed_one(f);
+        if (p == 2) Sleep(20);
+        std::vector<float> ready, gen, total;
+        video_bench_read(ready, gen, total);
+        const int n = (int)(num.sources - sources0);
+        c.frames += n;
+        missed[p] = std::max(0, n - (int)(num.made_count - made0));
+        skipped[p] = (int)(num.skipped - skipped0);
+        samples += gen.size();
+        all.insert(all.end(), gen.begin(), gen.end());
+        if (gen.empty()) continue;
+        const float v[5] = {pick(ready, 0.5), pick(gen, 0.5), pick(gen, 0.95), pick(total, 0.5), pick(total, 0.95)};
+        for (int k = 0; k < 5; k++) part_of[k][with] = v[k];
+        with++;
+    }
+    if (clear && !all.empty())
+    {
+        // what the picture itself takes: the quarter of the pictures that met nothing else on the card (the middle one waited for the
+        // screen's own drawing in some runs: VFG 4K 2.75-2.96 ms; this one 2.72-2.74 in six runs)
+        *clear = pick(all, 0.25);
+        logf("bench: shares gen 5%% %.2f 10%% %.2f 15%% %.2f 20%% %.2f 25%% %.2f 30%% %.2f 40%% %.2f 50%% %.2f", pick(all, .05), pick(all, .1), pick(all, .15), pick(all, .2), pick(all, .25), pick(all, .3), pick(all, .4), pick(all, .5));
+    }
+    if (with == 3) logf("bench: three parts gen %.2f %.2f %.2f (95%% %.2f %.2f %.2f)", part_of[1][0], part_of[1][1], part_of[1][2], part_of[2][0], part_of[2][1], part_of[2][2]);
     video_bench(false);
     InterlockedExchange(&clk_on, 0);
-    c.frames = (int)(num.sources - sources);
-    c.missed = std::max(0, c.frames - (int)(num.made_count - made));
-    c.skipped = (int)(num.skipped - skipped);
-    c.ready = pick(ready, 0.5);
-    c.gen = pick(gen, 0.5);
-    c.gen95 = pick(gen, 0.95);
-    c.made = pick(total, 0.5);
-    c.made95 = pick(total, 0.95);
+    auto middle = [&](int k) { std::sort(part_of[k], part_of[k] + with); return with ? part_of[k][with / 2] : 0.f; };
+    c.ready = middle(0); c.gen = middle(1); c.gen95 = middle(2); c.made = middle(3); c.made95 = middle(4);
+    auto steady = [](int *v) { std::sort(v, v + 3); return v[0] + v[1] * 2; }; // the worst part counts like the middle one
+    c.missed = steady(missed);
+    c.skipped = steady(skipped);
     // 12-12 (user: "안 됨은? 뭐야"): an engine that ran but made only a picture or two (VFG high at a low clock: 179 of 180 lost)
     // said "not possible" as if it could not open; it is too slow, so it says so ("불가")
-    c.state = gen.size() > 5 || (!gen.empty() && c.frames > 0) ? 1 : 2;
+    c.state = samples > 5 || (samples && c.frames > 0) ? 1 : 2;
     return !cancel;
 }
 static void derive(const ModelInfo &m, BenchCell &c)
@@ -395,10 +423,50 @@ static double cell_speed(const BenchCell &c)
     return 1000.0 / c.gen / (c.flow == 2 ? 2 : c.flow == 3 ? 3 : 1) * std::max(0.5, in_time);
 }
 static const struct { int id; float v[BENCH_SIZES]; } score_ref[] = {{9, {440.5f, 400.0f, 355.9f}}, {12, {260.4f, 217.9f, 101.6f}}, {18, {298.5f, 239.8f, 159.2f}}, {5, {295.0f, 256.4f, 187.6f}}, {0, {280.1f, 196.1f, 111.5f}}, {11, {188.3f, 168.4f, 73.6f}}};
+// 12-28 (user: the same card scored 316-528, a 5080 1013-1188): the row's own time was the score. It moved with VFG going on and off beside
+// DLSS FG, with the RIFE motion size the row ended at, with pictures piling up at 60 fps and with the share that came in time, and
+// a full run had 1440p in it, a quick one not. Now the score has a timing of its own (BenchResult::even), and only 1080p and 4K
+// count, so that a quick and a full run can be compared. A size that is too slow counts with the little it does.
+static bool score_only() { static const bool on = GetEnvironmentVariableW(L"PKAPP_BENCH_SCORE", nullptr, 0) != 0; return on; } // tests: only what the score needs
+static int only_id() { static const int id = [] { wchar_t v[8]; return GetEnvironmentVariableW(L"PKAPP_BENCH_ONLY", v, 8) ? _wtoi(v) : -1; }(); return id; } // tests: one model
+static bool only_vfg() { static const bool on = GetEnvironmentVariableW(L"PKAPP_BENCH_VFG", nullptr, 0) != 0; return on; } // tests
+static bool even_size(int s) { return s != 1; }
+static int even_flow(const ModelInfo &m, int s) { return m.family != FAMILY_RIFE ? 0 : s == 2 ? 2 : 1; }
+// ms on an RTX 5080 (12-28, two whole quick runs with nobody at the PC, 0-2% apart); the score is 1000 there. RIFE 4.15 lite at 4K still
+// goes from 3.6 to 4.5 ms without the waits for flips (gap_since in video.cpp): not counted.
+static const struct { int id; float ms[BENCH_SIZES]; } even_ref[] = {{9, {2.12f, 0, 2.72f}}, {12, {1.27f, 0, 2.05f}}, {18, {3.04f, 0, 5.31f}}, {5, {2.99f, 0, 4.45f}}, {0, {2.87f, 0, 2.96f}}, {11, {3.50f, 0, 0}}};
 static void score_models(BenchResult &r)
 {
     double sum = 0;
     r.scored = 0;
+    bool timed = false;
+    for (int m = 0; m < r.models; m++) for (float x : r.even[m]) timed = timed || x > 0;
+    if (timed)
+    {
+        for (int m = 0; m < r.models; m++)
+        {
+            r.model_score[m] = 0;
+            double part = 0;
+            int n = 0;
+            bool use = false;
+            for (auto &x : even_ref)
+                if (x.id == r.model_id[m])
+                    for (int s = 0; s < BENCH_SIZES; s++)
+                    {
+                        if (!even_size(s) || x.ms[s] <= 0 || !r.cell[m][s].state) continue;
+                        n++;
+                        use = use || (r.cell[m][s].state == 1 && r.cell[m][s].mult30 >= 2);
+                        if (r.cell[m][s].state == 1 && r.even[m][s] > 0) part += x.ms[s] / r.even[m][s];
+                    }
+            if (!use || part <= 0) continue;
+            r.model_score[m] = std::max(1, (int)(part / n * 1000 + 0.5));
+            sum += r.model_score[m];
+            r.scored++;
+        }
+        r.score = r.scored ? (int)(sum / r.scored + 0.5) : 0;
+        return;
+    }
+    // a result of before 12-28: by the rule of then
     for (int m = 0; m < r.models; m++)
     {
         r.model_score[m] = 0;
@@ -451,7 +519,7 @@ static void conclude(BenchResult &r)
 static LONG vfg_bench_q = 1;
 int video_engine_vfgq(); // video.cpp
 static void vfg_for(int model, int mult) { (void)model; (void)mult; InterlockedExchange(&tune.vfg_q, vfg_bench_q); }
-static int vfg_rows() { return nvidia_rtx() && vfg_installed() ? 2 : 0; }
+static int vfg_rows() { return !score_only() && nvidia_rtx() && vfg_installed() ? 2 : 0; }
 // 12-11: the highest NVIDIA VFG quality that made multiplier m at this size for a game of fps (high, medium = the VFG row, low)
 int bench_vfg_best_q(const BenchResult &r, int size, int fps, int m)
 {
@@ -461,7 +529,7 @@ int bench_vfg_best_q(const BenchResult &r, int size, int fps, int m)
     return has(r.vfg_q[1][size]) ? 0 : 1;
 }
 const wchar_t *bench_vfg_q_name(int q) { return q == 2 ? tr(L"높음", L"high") : q == 1 ? tr(L"보통", L"medium") : tr(L"낮음", L"low"); }
-bool bench_nr_possible() { return nr_built() && nr_there() > 0 && nvidia_rtx(); }
+bool bench_nr_possible() { return !score_only() && nr_built() && nr_there() > 0 && nvidia_rtx(); }
 // 12-11 (user): DLSS 5 on the real path with the model in use (or the best one measured here) and the DLSS 5 settings in use.
 static void nr_test(BenchResult &r, int s, VideoFormat f, int frames)
 {
@@ -577,7 +645,7 @@ static DWORD WINAPI bench_main(void *)
     }
     tune.on = 1;
     tune.mult = 2;
-    int frames = full_run ? 180 : 75;
+    int frames = full_run ? 180 : 90;
     const int from = part.step + 1; // the first line to measure (after a stop: the one after it)
     if (from > 0) part_take(r);
     // the lines of this size that are still to do; none: its pictures are not needed either
@@ -688,7 +756,7 @@ static DWORD WINAPI bench_main(void *)
         }
         // 1.0.4: 3x and 4x really run at 60 fps (the largest first); kept when fewer than one original in twelve came while the
         // engine was still busy with the made pictures of the one before
-        if (ok && models[m].multi && c.state == 1 && !cancel)
+        if (ok && models[m].multi && c.state == 1 && !cancel && !score_only())
             for (int x = 4; x >= 3 && !cancel; x--)
             {
                 BenchCell t = c;
@@ -699,6 +767,27 @@ static DWORD WINAPI bench_main(void *)
                 logf("bench: %ls%ls %dx%d %dx: gen=%.2f/%.2f skipped=%d/%d missed=%d", models[m].name, tag, f.w, f.h, x, t.gen, t.gen95, t.skipped, t.frames, t.missed); // 12-11: missed too (an engine that makes nothing skips nothing)
                 if (t.skipped * 12 <= t.frames && t.missed * 12 <= t.frames && video_mult_now() >= x) { c.tried = x; c.gen_multi = t.gen95; break; }
             }
+        if (ok && !tag[0] && c.state == 1 && even_size(s) && !cancel) // 12-28: the timing for the score (see score_models)
+        {
+            tune.mult = 2;
+            vfg_for(tune.model, 2);
+            const int own = tune.flow;
+            if (rife) { tune.flow = even_flow(models[m], s); for (int i = 0; i < 180 && !cancel && (i < 12 || num.flow != tune.flow); i++) feed_one(f); }
+            // 30 fps to the dot meets the monitor's refresh at the same place all the time, another one in every run (VFG 4K 2.8 or
+            // 3.6 ms, RIFE lite 4.5 or 6.1). A little slower, so that each of the three parts goes over the whole refresh once.
+            static const bool dot = GetEnvironmentVariableW(L"PKAPP_BENCH_DOT", nullptr, 0) != 0; // tests: as it was
+            InterlockedExchange(&bench_alone, 1);
+            feed_hz = dot ? 30 : 1000.0 / (1000.0 / 30 + 1000.0 / std::max(24.0, (double)r.monitor_hz) / 32);
+            BenchCell t;
+            gpu_wake_wait("benchmark score", 2000); // true only when it had to wake the card
+            float clear = 0;
+            if (!cancel && measure(f, 96, t, &clear) && t.state == 1) r.even[m][s] = clear;
+            logf("bench: %ls %dx%d for the score: %.2f ms (95%% %.2f, missed %d of %d, flow %d)", models[m].name, f.w, f.h, r.even[m][s], t.gen95, t.missed, t.frames, (int)tune.flow);
+            InterlockedExchange(&bench_alone, 0);
+            feed_hz = 60;
+            if (rife) tune.flow = own;
+            for (int i = 0; i < 15 && !cancel; i++) feed_one(f);
+        }
         gpu_hold(false);
         tune.mult = 2;
         vfg_for(tune.model, 2);
@@ -712,8 +801,9 @@ static DWORD WINAPI bench_main(void *)
         }
         logf("bench: %ls%ls %dx%d state=%d ready=%.2f gen=%.2f/%.2f made=%.2f/%.2f missed=%d/%d flow=%d x60=%d x30=%d x120=%d", models[m].name, tag, f.w, f.h, c.state, c.ready, c.gen, c.gen95, c.made, c.made95, c.missed, c.frames, c.flow, c.mult60, c.mult30, c.mult120);
         };
-        for (int m = 0; m < model_count && !cancel; m++)
+        for (int m = 0; m < model_count && !cancel && !(m > 0 && only_vfg()); m++) // row 0 is NVIDIA VFG
         {
+            if (only_id() >= 0 && models[m].id != only_id()) { InterlockedIncrement(&bench_done); continue; }
             InterlockedExchange(&bench_model_now, m);
             BenchCell &c = r.cell[m][s];
             if (!r.reason[m].empty()) { c.state = 2; InterlockedIncrement(&bench_done); continue; }
@@ -724,7 +814,7 @@ static DWORD WINAPI bench_main(void *)
             bench_result.cell[m][s] = c; // shown while it runs
             InterlockedIncrement(&bench_done);
         }
-        for (int m = 0; m < model_count && !cancel; m++) // NVIDIA VFG high and low (the row above is medium)
+        for (int m = 0; m < model_count && !cancel && only_id() < 0; m++) // NVIDIA VFG high and low (the row above is medium)
         {
             if (models[m].id != 9) continue;
             if (r.cell[m][s].state != 1 && r.cell[m][s].state < 3) { InterlockedAdd(&bench_done, 2); continue; } // the steps of the two rows
@@ -781,7 +871,7 @@ static DWORD WINAPI bench_main(void *)
         out = _wfopen((data_dir() + L"\\benchmark.bin").c_str(), L"wb");
         if (out)
         {
-            int head[8] = {5, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
+            int head[8] = {6, r.models, (int)r.full | (int)r.game << 1, r.score, r.best_model, r.best_size, r.best_mult, r.fast_model};
             fwrite(head, sizeof head, 1, out);
             fwrite(r.model_id, sizeof r.model_id, 1, out);
             int mon[2] = {r.monitor_hz, r.monitor_h};
@@ -798,6 +888,7 @@ static DWORD WINAPI bench_main(void *)
             fwrite(nh, sizeof nh, 1, out);
             fwrite(r.nr, sizeof r.nr, 1, out);
             fwrite(r.vfg_q, sizeof r.vfg_q, 1, out); // 12-11: version 5
+            fwrite(r.even, sizeof r.even, 1, out); // 12-28: version 6
             fclose(out);
         }
     }
@@ -819,7 +910,7 @@ void bench_load()
     if (!in) return;
     BenchResult r;
     int head[8] = {}, mon[2] = {};
-    bool ok = fread(head, sizeof head, 1, in) == 1 && (head[0] >= 3 && head[0] <= 5) && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
+    bool ok = fread(head, sizeof head, 1, in) == 1 && (head[0] >= 3 && head[0] <= 6) && head[1] == model_count && fread(r.model_id, sizeof r.model_id, 1, in) == 1 && fread(mon, sizeof mon, 1, in) == 1 && fread(r.cell, sizeof r.cell, 1, in) == 1;
     auto take = [&](std::wstring &s) {
         int n = 0;
         ok = ok && fread(&n, sizeof n, 1, in) == 1 && n >= 0 && n < 500;
@@ -841,6 +932,7 @@ void bench_load()
     }
     if (ok && head[0] >= 5 && fread(r.vfg_q, sizeof r.vfg_q, 1, in) != 1)
         for (auto &k : r.vfg_q) for (auto &x : k) x = BenchCell();
+    if (ok && head[0] >= 6 && fread(r.even, sizeof r.even, 1, in) != 1) memset(r.even, 0, sizeof r.even);
     fclose(in);
     if (!ok) return;
     r.models = head[1];
@@ -908,6 +1000,7 @@ bool bench_resume()
     const bool ok = f && fread(&part, sizeof part, 1, f) == 1 && part.magic == PART_MAGIC && part.models == model_count && part.step >= 0 && part.step < STEPS * BENCH_SIZES;
     if (f) fclose(f);
     if (!ok) { bench_part_drop(); return false; }
+    part.gpu[127] = part.driver[47] = 0; // 12-26: a damaged file must not be read past its end
     kept = part.kept; // what was set before the benchmark
     const int s = part.step / STEPS, k = part.step % STEPS;
     if (k < BENCH_MODELS) { part.cell[k][s] = BenchCell(); part.cell[k][s].state = 3; }
@@ -948,7 +1041,7 @@ std::wstring bench_text(const BenchResult &r)
     auto add = [&](const wchar_t *f, auto... a) { swprintf(t, 256, f, a...); o += t; };
     add(L"%ls %ls  %ls  %ls\r\n", app_name(), APP_VERSION, tr(L"벤치마크", L"benchmark"), r.when.c_str());
     add(L"%ls\r\n", r.game ? tr(L"테스트 영상  게임 녹화", L"Test picture  game recording") : tr(L"테스트 영상  합성 이미지", L"Test picture  drawn"));
-    add(L"GPU  %ls (%ls)\r\nCPU  %ls\r\nRAM  %ls\r\n%ls  %d\r\n\r\n", r.gpu.c_str(), r.driver.c_str(), r.cpu.c_str(), r.ram.c_str(), tr(L"점수", L"Score"), r.score);
+    add(L"GPU  %ls (%ls)\r\nCPU  %ls\r\nRAM  %ls\r\n%ls  %d (%ls)\r\n\r\n", r.gpu.c_str(), r.driver.c_str(), r.cpu.c_str(), r.ram.c_str(), tr(L"점수", L"Score"), r.score, r.full ? tr(L"전체", L"full") : tr(L"빠르게", L"quick"));
     add(tr(L"[모델별 점수]  RTX 5080 = 1000 · 쓸 수 있는 모델 %d개의 평균이 점수예요\r\n", L"[Score of each model]  RTX 5080 = 1000 · the score is the mean of the %d models this card can use\r\n"), r.scored);
     for (int m = 0; m < r.models; m++)
     {

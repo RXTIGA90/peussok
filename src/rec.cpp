@@ -97,6 +97,7 @@ void rec_pause(bool on)
     else { paused_total += qpc() - paused_at; paused = false; logf("rec: going on"); }
 }
 
+static std::atomic<bool> rec_new{false}; // the first picture of a recording is still to come
 static void writer_loop()
 {
     HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -285,6 +286,7 @@ std::wstring rec_start()
     paused = false;
     paused_total = 0;
     af = app.audio;
+    rec_new = true;
     want = true;
     worker = std::thread(writer_loop);
     logf("rec: start");
@@ -418,6 +420,8 @@ void rec_frame(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11ShaderResourceView
     }
     if (g.dev != d || g.w != w || g.h != h)
         if (!make(d, w, h)) { logf("rec: no copies on the card"); want = false; wake.notify_all(); return; }
+    if (rec_new.exchange(false)) // 12-27: what the recording before left on the card is not this one's (it became the first picture, and the file stood still for as long as lay between the two)
+        for (int j = g.oldest = g.next = 0; j < RING; j++) g.busy[j] = false;
     collect(c, false);
     int i = g.next;
     if (g.busy[i]) { dropped++; return; } // the card has not finished the older ones

@@ -89,7 +89,7 @@ void replay_stop();
 struct Entry { const wchar_t *key; volatile LONG *v; int min, max; };
 static const Entry entries[] = {
     {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3}, {L"vfg_quality", &tune.vfg_q, 0, 3},
-    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"overlay", &tune.overlay, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1},
+    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"even_detail", &tune.even_detail, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"overlay", &tune.overlay, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_beauty", &tune.nr_beauty, 0, 100}, {L"nr_men", &tune.nr_men, 0, 1}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1}, {L"nr_model", &tune.nr_model, 0, 1},
     {L"range", &tune.range, 0, 2}, {L"fit", &tune.fit, 0, 1}, {L"osd", &tune.osd, 0, 3}, {L"corner", &tune.corner, 0, 3}, {L"volume", &audio_volume, 0, 100}, {L"mute", &audio_mute, 0, 1}, {L"audio_delay", &audio_delay, 0, 300}, {L"rec_codec", &rec_codec_pref, 0, 2}, {L"rec_quality", &rec_quality, 0, 2}, {L"rec_sound", &rec_sound, 0, 1}, {L"rec_made", &rec_made, 0, 1}, {L"on", &tune.on, 0, 1}, {L"cards", &app.cards, 0, 0xfff},
     {L"mine_hue", &mine_hue, 0, 359}, {L"mine_sat", &mine_sat, 0, 100}, {L"mine_base", &mine_base, 0, 359}, {L"mine_dark", &mine_dark, 0, 40}, {L"mine_glow", &mine_glow, 0, 120}};
 static LONG first[sizeof entries / sizeof entries[0]];
@@ -207,6 +207,15 @@ void tuning_load()
         ini_set(L"nr_fast", 0);
         ini_set(L"nr_v2", 1);
     }
+    // 12-25 (user recordings of a fast turn): DLSS 5 on the originals first, the pictures are made from those. Laid over the made
+    // pictures afterwards, its change was moved by our own motion search and came apart in blocks around hair, arms and shoulders.
+    // Once; a choice made after this stays.
+    if (!global_protect() && !ini_int(L"nr_order_v2", 0))
+    {
+        InterlockedExchange(&tune.nr_order, 1);
+        ini_set(L"nr_order", 1);
+        ini_set(L"nr_order_v2", 1);
+    }
     // 1.1.1 (12-05, user): the making time got its own card (bit 11) beside latency; it shows where latency was shown
     if (!ini_int(L"cards_v2", 0))
     {
@@ -222,6 +231,19 @@ void tuning_load()
         tune.nr_layers = 2;
         tune.nr_power = tune.nr_detail = tune.nr_tone = 100;
         tune.nr_keep = 0;
+    }
+    if (!ini_int(L"nr_looks_v2", 0)) // 12-27: the ready-made looks are gone (user); one of them left as it was goes back to the plain look, the strength stays
+    {
+        ini_set(L"nr_looks_v2", 1);
+        static const int gone[3][4] = {{110, 90, 20, 0}, {120, 90, 30, 0}, {120, 100, 20, 1}}; // detail, light, colour kept, style
+        for (auto &g : gone)
+            if (tune.nr_detail == g[0] && tune.nr_tone == g[1] && tune.nr_keep == g[2] && tune.nr_style == g[3])
+            {
+                tune.nr_detail = tune.nr_tone = 100;
+                tune.nr_keep = tune.nr_style = 0;
+                tuning_save();
+                break;
+            }
     }
     app.device = ini_text(L"device", L"");
     app.sound_in = ini_text(L"sound_in", L"");
@@ -883,7 +905,7 @@ static void drop_test_switches()
     if (wchar_t *e = GetEnvironmentStringsW())
     {
         for (wchar_t *p = e; *p; p += wcslen(p) + 1)
-            if (!wcsncmp(p, L"PKAPP_", 6) || !wcsncmp(p, L"PK_", 3)) { const wchar_t *q = wcschr(p, L'='); if (q) names.emplace_back(p, (size_t)(q - p)); }
+            if (!_wcsnicmp(p, L"PKAPP_", 6) || !_wcsnicmp(p, L"PK_", 3)) /* 12-26: names are not case-sensitive */ { const wchar_t *q = wcschr(p, L'='); if (q) names.emplace_back(p, (size_t)(q - p)); }
         FreeEnvironmentStringsW(e);
     }
     for (auto &n : names) { SetEnvironmentVariableW(n.c_str(), nullptr); _wputenv_s(n.c_str(), L""); }
@@ -1002,13 +1024,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     if ((guard_recovered() || guard_unclean()) && !testing && bench_part_there()) { capture.close(); screen.close(); if (bench_resume()) { app.bench_page = true; app_screen_changed(); } }
     else bench_part_drop(); // closed or ended by the person: not wanted any more
     if (wcsstr(cmd, L"--bench") && !bench_running) { app.bench_page = true; app_bench(wcsstr(cmd, L"--bench-full") != nullptr); app_screen_changed(); }
-    { // tests: PKAPP_REC = "start seconds", records from then on for that long
+    { // tests: PKAPP_REC = "start seconds", records from then on for that long ("start seconds pause seconds": twice)
         wchar_t v[32];
         if (GetEnvironmentVariableW(L"PKAPP_REC", v, 32))
         {
-            int a = 3, n = 5;
-            swscanf(v, L"%d %d", &a, &n);
-            std::thread([a, n] { Sleep((DWORD)a * 1000); app_video_record(true); Sleep((DWORD)n * 1000); app_video_record(false); }).detach();
+            int a = 3, n = 5, a2 = 0, n2 = 0;
+            swscanf(v, L"%d %d %d %d", &a, &n, &a2, &n2);
+            std::thread([a, n, a2, n2] { Sleep((DWORD)a * 1000); app_video_record(true); Sleep((DWORD)n * 1000); app_video_record(false); if (n2) { Sleep((DWORD)a2 * 1000); app_video_record(true); Sleep((DWORD)n2 * 1000); app_video_record(false); } }).detach();
         }
     }
     ULONGLONG begin = GetTickCount64();

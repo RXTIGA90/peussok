@@ -4,6 +4,7 @@
 // One function per part runs for painting and again for each mouse event: a widget draws itself when painting and reports a click
 // otherwise, so its place, look and action are written once. Coordinates: 96-dpi units.
 // All of this runs on the window thread without the graphics card; the picture path has its own threads and its own device.
+#include "beauty.h"
 #include "app.h"
 #include "screen.h"
 #include "overlay.h"
@@ -268,6 +269,7 @@ static void mix_row(Col &c, int id, const std::wstring &t, volatile LONG &v, int
     if (gui.changed) { InterlockedExchange(&v, n); theme_mix(); repaint_all(); }
     if (gui.released) tuning_save();
 }
+static void flag_row(Col &c, const wchar_t *icon, const std::wstring &t, const std::wstring &d, bool &v, void (*then)() = nullptr);
 static void page_theme(Col &c)
 {
     heading(c, tr(L"테마", L"Theme"));
@@ -292,6 +294,7 @@ static void page_theme(Col &c)
         if (pressed(x, y, w, 66)) { theme_use((int)i); repaint_all(); return; }
     }
     c.y += (float)((l.size() + 1) / 2) * 74 + 6;
+    flag_row(c, L"\xE7C4", tr(L"창 반투명 효과", L"Transparent window"), tr(L"바탕화면이 흐리게 비쳐 보여요", L"Shows the blurred desktop behind"), app.see_through);
     heading(c, tr(L"내 테마 만들기", L"Make your own"));
     mix_row(c, 40, tr(L"강조 색", L"Accent color"), mine_hue, 359, theme_preview(0));
     mix_row(c, 41, tr(L"강조 색 진하기", L"Accent strength"), mine_sat, 100, theme_preview(0));
@@ -344,8 +347,8 @@ static std::wstring rhythm_desc()
 }
 static std::wstring sync_desc()
 {
-    return tune.sync == 3 ? tr(L"고른 간격으로 바로 보내요 · 깜빡임이 적어요 · 권장", L"Sent at once, evenly: less flicker · recommended")
-         : tune.sync == 0 ? tr(L"찢어짐 없음 · 대기열만큼 지연이 늘어요", L"No tearing, latency grows with the queue")
+    return tune.sync == 3 ? tr(L"고른 간격으로 바로 보내요 · 깜빡임이 적어요 · 권장: 자동", L"Sent at once, evenly: less flicker · recommended: Auto")
+         : tune.sync == 0 ? tr(L"찢어짐이 없어요 · 지연이 약 3 ms 늘고, 아래 대기를 늘리면 더 늘어요", L"No tearing · about 3 ms more latency, more with a longer queue")
          : tune.sync == 1 ? tr(L"G-SYNC가 프레임마다 따라와요 · 지연이 짧아요", L"G-SYNC follows every frame, low latency")
                           : tr(L"기다리지 않아요 · 화면이 찢어질 수 있어요", L"Never waits, the picture may tear");
 }
@@ -367,8 +370,14 @@ static std::wstring rec_preset()
     latency_recommended_more((int)tune.model, share, margin);
     return share == 20 ? tr(L" · 권장: 초저지연", L" · recommended: Instant") : tr(L" · 권장: 균형", L" · recommended: Balanced");
 }
+// 12-26 (user: settings in order, nothing twice): a switch that rests because of another one says so
+static bool early_rests() { return tune.early && (tune.repair || (tune.nr && nr_there() > 0 && tune.nr_order == 1) || (app.signal && app.current.pixel == Pixel::mjpg)); }
 static std::wstring early_desc()
 {
+    if (early_rests())
+        return tune.repair ? tr(L"'얼굴·움직임 보정'을 켜 둔 동안은 쉬어요", L"Rests while Face and motion fix is on")
+             : tune.nr && nr_there() > 0 && tune.nr_order == 1 ? tr(L"DLSS 5를 '생성 전'에 적용하는 동안은 쉬어요", L"Rests while DLSS 5 is applied before generation")
+                                                               : tr(L"MJPEG로 받는 동안은 쉬어요", L"Rests with MJPEG input");
     std::wstring d = tune.early == 0 ? tr(L"원본이 다 들어온 뒤 만들어요 · 가장 정확해요", L"After the whole frame arrived: most exact")
                    : tune.early == 1 ? tr(L"끝부분을 예측해 먼저 시작해요 · 지연이 조금 줄어요", L"Guesses the last lines: a little less latency")
                                      : tr(L"더 많이 예측해 가장 먼저 시작해요 · 화면 아래쪽은 덜 정확해요", L"Guesses more, starts earliest: bottom less exact");
@@ -481,29 +490,31 @@ static void render_card(Col &c, bool numbers)
     else if (ask) hint = tr(L"드라이버가 이 모니터에서는 꺼 두었어요. 켤 때 화면이 1~2초 꺼질 수 있어요", L"Off in the driver for this monitor. The screen may go black for 1-2 s");
     else if (alone) hint = tr(L"다른 프로그램은 켜져 있어서 전체 화면이나 알림 때 화면이 까매질 수 있어요. 켜 보세요", L"On in other programs: the screen may go black in full screen or on notifications");
     else if (want && !active && !changed) hint = allowed == 1 ? app.fullscreen ? L"" : tr(L"준비됐어요. 전체 화면에서 작동해요", L"Ready. It works in full screen") : tr(L"아직 작동하지 않아요. NVIDIA 제어판 > G-SYNC 설정도 확인해 주세요", L"Not active yet. Check NVIDIA Control Panel > Set up G-SYNC");
-    int rows = numbers ? 4 : 3;
+    const bool queue = tune.sync == 0; // 12-26: the frame queue works with V-Sync only: shown only then
+    int rows = (numbers ? 3 : 2) + queue;
     const std::wstring sd = sync_desc(); // 12-12: wraps (it was cut off with "...")
     const float sdh = std::max(24.f, std::ceil(d_height(F_SMALL, sd, c.w - 32)));
     float h = 46 + sdh + 2 /* 1.0.5: what the chosen sync does */ + (float)rows * 44 + (hint.empty() ? 0.f : 44.f) + (changed ? 44.f : 0.f) + ((ask && step != ALLOW_BUSY) || alone ? 44.f : 0.f), y = c.y;
     box(c.x, y, c.w, h, 10, CARD, EDGE);
     text(F_ICON, ACCENT, c.x + 14, y + 4, 24, 40, A_CENTER, L"\xE7F4");
-    text(F_BOLD, TEXT, c.x + 50, y + 4, c.w - 64, 40, A_LEFT, tr(L"렌더링", L"Rendering"));
+    text(F_BOLD, TEXT, c.x + 50, y + 4, c.w - 64, 40, A_LEFT, tr(L"화면 동기화", L"Display sync"));
     { // 12-12 (user): the chosen display sync in green at the top, as on every other card
         const wchar_t *sn[4] = {tr(L"자동", L"Auto"), tr(L"수직", L"V-Sync"), tr(L"가변", L"VRR"), tr(L"끔", L"Off")};
-        text(F_BOLD, ACCENT_HI, c.x + c.w / 3, y + 4, c.w * 2 / 3 - 14, 40, A_RIGHT, std::wstring(tr(L"동기화 ", L"Sync ")) + sn[tune.sync == 3 ? 0 : std::min(3L, (LONG)tune.sync + 1)]);
+        text(F_BOLD, ACCENT_HI, c.x + c.w / 3, y + 4, c.w * 2 / 3 - 14, 40, A_RIGHT, sn[tune.sync == 3 ? 0 : std::min(3L, (LONG)tune.sync + 1)]);
     }
     y += 46;
     float lw = c.w * 0.36f, cx = c.x + 16 + lw, cw = c.w - lw - 30;
     auto name = [&](const wchar_t *t) { text(F_BODY, TEXT, c.x + 16, y, c.w * 0.5f, 36, A_LEFT, t); };
-    name(tr(L"화면 동기화", L"Display sync"));
     // 1.0.5: "auto" first (the newest picture at each refresh, no flicker of variable refresh); shown order -> setting
     static const LONG sync_of[4] = {3, 0, 1, 2};
     int shown_sync = tune.sync == 3 ? 0 : (int)tune.sync + 1;
-    int s = segments(cx, y + 2, cw, 32, {tr(L"자동", L"Auto"), tr(L"수직", L"V-Sync"), tr(L"가변", L"VRR"), tr(L"끔", L"Off")}, shown_sync);
+    int s = segments(c.x + 14, y + 2, c.w - 28, 34, {tr(L"자동", L"Auto"), tr(L"수직", L"V-Sync"), tr(L"가변", L"VRR"), tr(L"끔", L"Off")}, shown_sync);
     if (s >= 0) set(tune.sync, sync_of[s]);
     y += 40;
     text(F_SMALL, SOFT, c.x + 16, y, c.w - 32, sdh, A_WRAP, sd); // the whole width: beside the buttons it was cut off
     y += sdh + 6;
+    if (queue)
+    {
     name(tr(L"최대 프레임 대기", L"Frame queue"));
     float qx = c.x + c.w - 14 - 118;
     box(qx, y + 2, 118, 32, 9, ink(0, 0, 0, 70), EDGE);
@@ -517,6 +528,7 @@ static void render_card(Col &c, bool numbers)
         if (pressed(bx, y + 2, 34, 32, can)) set(tune.queue, tune.queue + (i ? 1 : -1));
     }
     y += 44;
+    }
     name(tr(L"G-SYNC 호환", L"G-SYNC compatible"));
     text(F_BODY, active && want ? ACCENT_HI : SOFT, c.x + c.w - 14 - 44 - 100, y, 92, 36, A_RIGHT, active && want ? tr(L"작동 중", L"Active") : want ? tr(L"켬", L"On") : tr(L"끔", L"Off"));
     if (toggle(c.x + c.w - 58, y + 6, want) && nvidia && step != ALLOW_BUSY)
@@ -676,7 +688,7 @@ static void record_row(Col &c)
         if (rec_dropped() > 0) say += fmt(tr(L" · 빠짐 %lld", L" · left out %lld"), rec_dropped());
     }
     else if (!e.empty()) say = e;
-    else say = tr(L"보이는 화면 그대로 (생성 프레임·소리 포함) · Ctrl\u2060+\u2060Alt\u2060+\u2060R", L"What you see, made frames and sound included · Ctrl\u2060+\u2060Alt\u2060+\u2060R");
+    else say = std::wstring(tr(L"Ctrl\u2060+\u2060Alt\u2060+\u2060R로도 돼요 · 지연은 늘지 않아요", L"Or Ctrl\u2060+\u2060Alt\u2060+\u2060R · no extra latency"));
     float more = std::max(0.f, std::ceil(d_height(F_SMALL, say, c.w - 64)) - 21.f); // a long line wraps and the card grows
     row_right = on ? 230.f : 124.f;
     float y = card_row(c, on ? L"\xE7C8" : L"\xE714", tr(L"녹화", L"Record"), L"", 88 + more);
@@ -714,7 +726,10 @@ static bool nr_row(Col &c)
     if (there < 0) say = tr(L"파일을 찾는 중", L"Looking for the file");
     else if (!there) say = tr(L"프쏙 폴더에 DLSS 5 파일이 없어요", L"The DLSS 5 file is missing from the PEUSSOK folder");
     else if (!on) say = tr(L"게임 화면을 실사 느낌으로 (RTX 30 이상)", L"Neural rendering (RTX 30 and newer)");
-    else if (!e.empty()) say = fmt(tr(L"쓸 수 없어요: %hs", L"Not available: %hs"), e.c_str());
+    else if (!e.empty())
+        say = e.find("comes with Peussok") != std::string::npos ? tr(L"파일이 바뀌어 있어서 열지 않았어요 · 프쏙을 다시 설치해 주세요", L"The file was changed and is not opened · install PEUSSOK again")
+            : e.find("needs RTX") != std::string::npos ? tr(L"RTX 30 이상과 최신 드라이버가 필요해요", L"Needs RTX 30 or newer and a recent driver")
+                                                       : fmt(tr(L"쓸 수 없어요: %hs", L"Not available: %hs"), e.c_str());
     else if (one > 0 && every > 1) say = fmt(tr(L"작동 중 · %.1f ms · 원본 %d장마다 (프레임 지키기)", L"Active · %.1f ms · every %d originals (keeps the frame rate)"), one, every);
     else say = one > 0 ? fmt(tr(L"작동 중 · %.1f ms", L"Active · %.1f ms"), one) : std::wstring(tr(L"준비 중", L"Loading"));
     float y = card_row(c, L"\xE793", tr(L"DLSS 5", L"DLSS 5"), say, on ? 176.f : 60.f);
@@ -753,7 +768,7 @@ static bool hdr_row(Col &c)
 {
     bool on = num.hdr == 2;
     row_right = 66;
-    float y = card_row(c, L"\xE706", L"HDR", hdr_busy() ? tr(L"바꾸고 있어요. 화면이 잠깐 꺼져요", L"Changing. The screen may go black briefly") : on && num.hdr_out ? fmt(tr(L"작동 중 · 최대 %ld nit", L"Active · peak %ld nits"), num.hdr_peak) : on ? std::wstring(tr(L"Windows HDR만 켜져 있어요", L"Only Windows HDR is on")) : std::wstring(tr(L"켤 때 화면이 1~2초 꺼질 수 있어요", L"The screen may go black for 1-2 s")));
+    float y = card_row(c, L"\xE706", tr(L"HDR로 보기", L"HDR output"), hdr_busy() ? tr(L"바꾸고 있어요. 화면이 잠깐 꺼져요", L"Changing. The screen may go black briefly") : on && num.hdr_out ? fmt(tr(L"작동 중 · 최대 %ld nit", L"Active · peak %ld nits"), num.hdr_peak) : on ? std::wstring(tr(L"Windows HDR만 켜져 있어요", L"Only Windows HDR is on")) : std::wstring(tr(L"일반(SDR) 게임 화면을 HDR 모니터에 맞게 밝게 보여 줘요 · 켤 때 화면이 1~2초 꺼질 수 있어요", L"Expands a normal (SDR) picture for an HDR monitor · the screen may go black for 1-2 s")));
     if (!toggle(c.x + c.w - 58, y + 18 - card_more / 2, on && tune.hdr) || hdr_busy()) return false;
     bool want = !(on && tune.hdr);
     set(tune.hdr, want);
@@ -902,7 +917,7 @@ static void page_home(Col &c)
     }
     c.y += 90;
     bool waits = tune.model == 100, early = preset_early[now >= 0 ? now : 2] && waits; // these do not start early (1.0.5: 3x and 4x do)
-    text(F_SMALL, SOFT, c.x, c.y, c.w, 22, A_CENTER, waits ? std::wstring(tr(L"이 모델은 원본을 바로 보여 줘요", L"This model shows source frames at once")) : early ? std::wstring(tr(L"2배에서만 더 빨라져요", L"Faster with 2x only")) : (now >= 0 ? std::wstring(a[now]) : std::wstring(tr(L"사용자 설정", L"Custom settings"))) + rec_preset());
+    text(F_SMALL, SOFT, c.x, c.y, c.w, 22, A_CENTER, waits ? std::wstring(tr(L"이 모델은 원본을 바로 보여 줘요", L"This model shows source frames at once")) : early ? std::wstring(tr(L"2배에서만 더 빨라져요", L"Faster with 2x only")) : early_rests() && (now == 0 || now == 1) ? early_desc() : (now >= 0 ? std::wstring(a[now]) : std::wstring(tr(L"사용자 설정", L"Custom settings"))) + rec_preset());
     c.y += 30;
     { // 1.0.5: frame rhythm on the home page too, with what it does
         const float ry = c.y;
@@ -925,7 +940,6 @@ static void page_home(Col &c)
     if (button(c.x, c.y, c.w, 40, tr(L"내 컴퓨터에 맞는 설정 찾기", L"Find the best settings for this PC"), false, true, L"\xEC4A")) { open_bench(); return; }
     c.y += 46;
     note(c, fmt(tr(L"F11 전체 화면 · F1 설정 · %ls 켜고 끄기", L"F11 full screen · F1 panel · %ls on/off"), app_hotkey_name().c_str()));
-    note(c, tr(L"자세한 설정: 생성 · 화질 · 화면 · 입력 · 소리 · 녹화 탭", L"More: the Generation, Quality, Display, Input, Sound and Record tabs"));
 }
 static void model_rows(Col &c)
 {
@@ -981,7 +995,7 @@ static void gpu_card(Col &c)
         for (const wchar_t *cut : {L"NVIDIA GeForce ", L"AMD Radeon ", L"Intel(R) ", L"NVIDIA ", L"AMD "}) if (used.rfind(cut, 0) == 0) { used = used.substr(wcslen(cut)); break; }
         row_value = used; // 12-12: the card in use, in green
         int r = choice_row(c, L"\xE7F4", tr(L"생성할 그래픽카드", L"Card for frame generation"), names, now,
-                           tr(L"바꾸면 다음 실행부터 적용돼요 · 게임은 Windows 그래픽 설정에서 다른 카드로 정하세요", L"Takes effect at the next start · set the game to the other card in Windows graphics settings"));
+                           tr(L"노트북은 GeForce RTX나 Radeon RX를 직접 고르세요 · 다시 켜면 적용돼요", L"On a laptop choose the GeForce RTX or Radeon RX here · applied after a restart"));
         if (r >= 0 && r != now && r <= (int)cards.size()) { ini_set(L"gpu_name", r == 0 ? std::wstring() : cards[(size_t)r - 1]); repaint_all(); }
         if (chosen != started)
         {
@@ -998,12 +1012,12 @@ static void gpu_clock(Col &c)
         static const bool nv = [] { IDXGIAdapter1 *a = video_adapter(); DXGI_ADAPTER_DESC1 d; return a && SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x10DE; }();
         if (nv)
         {
-            heading(c, tr(L"그래픽카드 클럭", L"Graphics card clock"));
+            if (video_gpu_names().empty()) heading(c, tr(L"그래픽카드", L"Graphics card")); // otherwise under the one of gpu_card
             static volatile LONG perf = -1;
             static std::wstring bad;
             if (perf < 0) perf = ini_int(L"max_perf", 1) != 0;
             row_right = 66;
-            const std::wstring d = bad.empty() ? std::wstring(tr(L"프쏙이 켜져 있는 동안만 그래픽카드 클럭을 높게 유지해요 · 다른 프로그램은 그대로 · 권장: 켬", L"Keeps the card's clock up only while Peussok runs · other programs stay as they are · recommended: on"))
+            const std::wstring d = bad.empty() ? std::wstring(tr(L"프쏙을 쓰는 동안만 클럭을 높게 유지해서 끊김을 줄여요 · 권장: 켬", L"Keeps the clock up while Peussok runs: fewer stutters · recommended: on"))
                                                : fmt(tr(L"드라이버 설정을 바꾸지 못했어요 (%ls)", L"The driver setting could not be changed (%ls)"), bad.c_str());
             float y = card_row(c, L"\xE945", tr(L"그래픽카드 최대 성능", L"Graphics card at full speed"), d);
             if (toggle(c.x + c.w - 58, y + 18 - card_more / 2, perf != 0))
@@ -1036,12 +1050,13 @@ static void page_generate(Col &c)
         heading(c, L"NVIDIA VFG");
         // 1.1.7 (12-09, user): automatic first (high, low when the card cannot keep up); medium blends two pictures in fast motion
         const wchar_t *now = video_vfg_auto_now();
+        // 12-25 (user): automatic = medium, then low; high only by hand (video.cpp vfg_medium_top)
         // 12-10 (user): automatic = high in the middle (3x / 4x: the other pictures from it on medium), medium, then low (video.cpp vfg_mix)
         // 12-11 (user): automatic no longer lowers by itself (video.cpp vfg_auto_lower); a heavy moment is told here, not over the picture
         // 12-12 (user): but where high cannot keep up at all it lowers to medium (video.cpp vfg_auto_floor), also told here
         // 12-12 (user): what is used now goes in green at the top; the words say what automatic does, briefly
-        std::wstring d = fam == FAMILY_DLSSG ? tr(L"DLSS FG가 빠른 장면에 함께 쓰는 VFG · 자동은 높음, 못 따라가면 보통 → 낮음 · 직접 고르면 보통까지", L"The VFG DLSS FG uses for fast scenes · Auto: High, then Medium and Low if the card falls behind · by hand at most Medium")
-                                             : tr(L"자동은 높음으로 만들고, 못 따라가면 보통 → 낮음으로 낮춰요 · 보통·낮음은 빠른 움직임에서 겹쳐 보일 수 있어요", L"Auto makes High, then Medium and Low if the card falls behind · Medium and Low can blend two pictures in fast motion");
+        std::wstring d = fam == FAMILY_DLSSG ? tr(L"DLSS FG가 빠른 장면에 함께 쓰는 VFG · 자동은 보통, 못 따라가면 낮음 · 높음을 골라도 보통까지", L"The VFG DLSS FG uses for fast scenes · Auto: Medium, then Low if the card falls behind · High is made as Medium")
+                                             : tr(L"자동은 보통으로 만들고, 못 따라가면 낮음으로 낮춰요 · 높음은 빠른 움직임이 더 또렷하지만 지연이 늘어요", L"Auto makes Medium, then Low if the card falls behind · High is clearer in fast motion but adds delay");
         d += video_vfg_heavy_note(); // 12-11: VFG and the VFG beside DLSS FG
         const std::vector<std::wstring> qn = {tr(L"자동", L"Auto"), tr(L"낮음", L"Low"), tr(L"보통", L"Medium"), tr(L"높음", L"High")};
         const int shown = tune.vfg_q == 3 ? 0 : (int)tune.vfg_q + 1;
@@ -1049,99 +1064,132 @@ static void page_generate(Col &c)
         int q = segment_row(c, L"\xE7C2", tr(L"VFG 화질", L"VFG quality"), d, qn, shown, 1 << 30, tune.vfg_q == 3 && !now_name.empty() ? qn[0] + tr(L" · 지금 ", L" · now ") + now_name : std::wstring());
         if (q >= 0) set(tune.vfg_q, q == 0 ? 3 : q - 1);
     }
-    heading(c, tr(L"지연 · 모델마다 따로 저장", L"Latency (kept per model)"));
+    { // the preset of the home page is these values
+        const int pr = preset_now();
+        const wchar_t *pn[4] = {tr(L"초저지연", L"Instant"), tr(L"저지연", L"Fast"), tr(L"균형", L"Balanced"), tr(L"화질 우선", L"Quality")};
+        heading(c, tr(L"지연 · 모델마다 따로 저장", L"Latency (kept per model)"), std::wstring(tr(L"홈 프리셋: ", L"Preset: ")) + (pr >= 0 ? pn[pr] : tr(L"사용자 설정", L"Custom")));
+    }
     double refresh = num.hz_mhz ? 1000000.0 / num.hz_mhz : 0, share = num.share.get();
     // 1.0.5: frame rhythm. Even: every picture the same time on screen, on one timeline (no flicker with G-SYNC, a game that drops
     // below 30 fps without stops); latency first: the made pictures right before the original, for "Generated frame time"
     int p = segment_row(c, L"\xE916", tr(L"프레임 리듬", L"Frame rhythm"), rhythm_desc() + rec_pace(), {tr(L"고르게", L"Even"), tr(L"지연 우선", L"Latency first")}, tune.pace ? 0 : 1);
     if (p >= 0) set(tune.pace, p == 0 ? 1 : 0);
-    slider_row(c, L"\xE916", 10, tr(L"생성 프레임 표시 시간", L"Generated frame time"), tune.pace == 1 ? fmt(tr(L"고르게 · %.1f ms", L"even · %.1f ms"), share) : share > 0 ? fmt(L"%ld%% · %.1f ms%ls", tune.share, share, tune.sync && refresh > share ? tr(L" (<1주기)", L" (<1 refresh)") : L"") : fmt(L"%ld%%", tune.share), tr(L"짧으면 지연이 줄고, 길면 움직임이 고르게 보여요", L"Shorter: less latency · longer: smoother"), tune.share, 20, 50, 25);
+    // 12-26: shown only where it does something: "even" gives every picture the same time (video.cpp even_mode)
+    if ((!tune.pace || (overlay_active() && !video_overlay_even())) && fam != FAMILY_DLSSG && fam != FAMILY_FSR3 && fam != FAMILY_AMDFG)
+        slider_row(c, L"\xE916", 10, tr(L"생성 프레임 표시 시간", L"Generated frame time"), share > 0 ? fmt(L"%ld%% · %.1f ms%ls", tune.share, share, tune.sync && refresh > share ? tr(L" (<1주기)", L" (<1 refresh)") : L"") : fmt(L"%ld%%", tune.share), tr(L"짧으면 지연이 줄고, 길면 움직임이 고르게 보여요", L"Shorter: less latency · longer: smoother"), tune.share, 20, 50, 25);
     slider_row(c, L"\xE81C", 11, tr(L"여유 시간", L"Safety margin"), fmt(L"%.1f ms", tune.margin_x10 / 10.0), tr(L"늘리면 끊김이 줄고, 줄이면 지연이 짧아져요", L"Higher: steadier · lower: less latency"), tune.margin_x10, 0, 30, 1);
     const std::vector<std::wstring> early_names = {tr(L"끔", L"Off"), tr(L"약", L"Low"), tr(L"강", L"High")};
-    int e = segment_row(c, L"\xE945", tr(L"선행 생성", L"Start early"), early_desc(), early_names, tune.early, 1 << 30, early_names[(size_t)std::min(2L, std::max(0L, (LONG)tune.early))] + (tune.early && num.ahead.get() > 50 ? tr(L" · 작동 중", L" · active") : L""));
+    int e = segment_row(c, L"\xE945", tr(L"선행 생성", L"Start early"), early_desc(), early_names, tune.early, 1 << 30, early_names[(size_t)std::min(2L, std::max(0L, (LONG)tune.early))] + (early_rests() ? tr(L" · 쉬는 중", L" · resting") : tune.early && num.ahead.get() > 50 ? tr(L" · 작동 중", L" · active") : L""));
     if (e >= 0) set(tune.early, e);
     heading(c, tr(L"생성 프레임 보호 · 모델마다 따로 저장", L"Protecting made frames (kept per model)"));
     // 1.1.1: each model keeps its own switches; the line says what this model is recommended (12-04 night tests)
     int rh, rt, rr;
     protect_recommended((int)tune.model, rh, rt, rr);
     auto rec = [](int on) { return std::wstring(on ? tr(L" · 권장: 켬", L" · recommended: on") : tr(L" · 권장: 끔", L" · recommended: off")); };
-    switch_row(c, L"\xE7B5", tr(L"HUD 보호", L"HUD protection"), tr(L"조준선·고정 HUD가 일그러지지 않게 해요", L"Keeps crosshairs and fixed HUD steady") + rec(rh), tune.hud);
+    switch_row(c, L"\xE7B5", tr(L"HUD 보호", L"HUD protection"), (tune.nr && nr_there() > 0 ? tr(L"조준선·고정 HUD의 모양과 색을 지켜요 (DLSS 5 제외)", L"Keeps crosshairs and fixed HUD as they are (no DLSS 5 on them)") : tr(L"조준선·고정 HUD가 일그러지지 않게 해요", L"Keeps crosshairs and fixed HUD steady")) + rec(rh), tune.hud);
     // 12-24 (user): the switch works the way of the chosen model; with VFG it is the moving HUD apart (hudlayer.cpp), which takes a little time
     switch_row(c, L"\xE8D2", tr(L"글자 보호", L"Text protection"), (fam == FAMILY_VFG ? tr(L"움직이는 글자·아이콘·지도가 깨지지 않게 해요 · 끄면 지연이 조금 줄어요", L"Keeps moving text, icons and maps whole · off: a little less latency") : tr(L"자막·안내 글자가 깨지지 않게 해요", L"Keeps subtitles and text clean")) + rec(rt), tune.text);
-    switch_row(c, L"\xE7B5", tr(L"반투명 HUD 보호 (실험)", L"See-through HUD protection (trial)"), tr(L"비쳐 보이는 미니맵·패널의 선이 끌려가지 않게 해요 · 켜고 몇 초 뒤부터 동작", L"Keeps lines of see-through minimaps in place · works a few seconds after it is on") + rec(0), tune.overlay);
+    switch_row(c, L"\xE7C4", tr(L"반투명 HUD 보호 (실험)", L"See-through HUD protection (trial)"), tr(L"비쳐 보이는 미니맵·패널의 선이 끌려가지 않게 해요 · 켜고 몇 초 뒤부터 동작", L"Keeps lines of see-through minimaps in place · works a few seconds after it is on") + rec(0), tune.overlay);
     switch_row(c, L"\xE77B", tr(L"얼굴·움직임 보정 (실험)", L"Face and motion fix (trial)"), tr(L"움직임이 어긋나 깨진 부분을 바로잡아요", L"Fixes areas the motion got wrong") + rec(rr), tune.repair);
     slider_row(c, L"\xE8B2", 12, tr(L"장면 전환 감지", L"Scene cut detection"), tune.cut ? fmt(L"%ld", tune.cut) : tr(L"끔", L"Off"), tr(L"장면이 바뀔 때 겹쳐 보이면 낮추세요", L"Lower it if scene cuts look blended"), tune.cut, 0, 96, 40);
 }
+// 12-26 (user: settings in order of use, nothing twice): DLSS 5 first, what is seldom touched folded away
 static void page_picture(Col &c)
 {
-    heading(c, tr(L"선명도", L"Sharpness"));
-    slider_row(c, L"\xE7B3", 13, tr(L"선명도", L"Sharpness"), tune.sharpen ? fmt(L"%ld%%", tune.sharpen) : tr(L"끔", L"Off"), L"", tune.sharpen, 0, 100, -1);
-    switch_row(c, L"\xE7A9", tr(L"생성 프레임만 샤프닝", L"Sharpen generated frames only"), tr(L"원본은 그대로 두고 생성 프레임만 선명하게", L"Source frames stay untouched"), tune.sharpen_made);
-    heading(c, tr(L"색", L"Color"));
-    int f = segment_row(c, L"\xE790", tr(L"색 범위", L"Color range"), tr(L"검은색이 뜨거나 뭉개지면 바꿔 보세요", L"Change it if black looks gray or crushed"), {tr(L"자동", L"Automatic"), tr(L"제한", L"Limited"), tr(L"전체", L"Full")}, tune.range == 0 ? 0 : tune.range == 2 ? 1 : 2);
-    if (f >= 0) set(tune.range, f == 0 ? 0 : f == 1 ? 2 : 1);
     if (nr_built())
     {
+        static bool more;
         heading(c, tr(L"DLSS 5", L"DLSS 5"));
         if (nr_row(c)) return;
         if (tune.nr)
         {
-            // ready-made looks, and everything on its own
-            static const int looks[4][6] = {{1, 100, 100, 100, 0, 0}, {2, 100, 110, 90, 20, 0}, {4, 100, 120, 90, 30, 0}, {3, 100, 120, 100, 20, 1}}; // step, strength, detail, light, colour kept, style
-            int look = -1;
-            for (int i = 0; i < 4; i++)
-                if (tune.nr_layers == looks[i][0] && tune.nr_power == looks[i][1] && tune.nr_detail == looks[i][2] && tune.nr_tone == looks[i][3] && tune.nr_keep == looks[i][4] && tune.nr_style == looks[i][5]) look = i;
-            int k = segment_row(c, L"\xE735", tr(L"프리셋", L"Preset"), tr(L"아래에서 세부 조정할 수 있어요", L"Fine-tune it below"), {tr(L"약하게", L"Light"), tr(L"실사", L"Real"), tr(L"아주 실사", L"Strong"), tr(L"선명", L"Vivid")}, look, 1 << 30, look < 0 ? std::wstring(tr(L"사용자 설정", L"Custom")) : std::wstring());
-            if (k >= 0)
+            slider_row(c, L"\xE77B", 29, tr(L"얼굴 보정", L"Face filter"), tune.nr_beauty ? fmt(L"%ld%%", tune.nr_beauty) : std::wstring(tr(L"끔", L"Off")),
+                       beauty_state() < 0 ? tr(L"이 윈도우에는 얼굴 찾기 기능이 없어서 쓸 수 없어요", L"This Windows has no face finder, so it cannot be used")
+                                          : tr(L"피부 결은 살리고 얼룩과 주름만 줄여요 · 눈은 크게, 얼굴은 갸름하게 · 80%부터 해 보세요", L"Keeps the texture of the skin, less blotches and lines, larger eyes, a slim face · try 80% first"),
+                       tune.nr_beauty, 0, 100, 0);
+            if (tune.nr_beauty)
+                switch_row(c, L"\xE77B", tr(L"남자 얼굴도 보정", L"Men's faces too"), tr(L"끄면 남자 얼굴은 원래대로 둬요 · 보정이 빠진 여자 얼굴이 있으면 켜 보세요", L"Off: men stay as they are · if a woman's face is left out, turn this on"), tune.nr_men);
+            switch_row(c, L"\xE89A", tr(L"반으로 나눠 비교", L"Split view"), tr(L"왼쪽은 DLSS 5 없이, 오른쪽은 적용해서 보여 줘요 · 프쏙을 끄면 꺼져요", L"Left without DLSS 5, right with it · off again at the next start"), tune.nr_split);
+        }
+        if (tune.nr || nr_there() <= 0) // without its file: how to get it
+        {
+            if (nr_there() > 0)
             {
-                tune.nr_layers = looks[k][0];
-                tune.nr_power = looks[k][1];
-                tune.nr_detail = looks[k][2];
-                tune.nr_tone = looks[k][3];
-                tune.nr_keep = looks[k][4];
-                tune.nr_style = looks[k][5];
-                tuning_save();
+                if (button(c.x, c.y, c.w, 36, more ? tr(L"DLSS 5 세부 설정 접기", L"Hide DLSS 5 details") : tr(L"DLSS 5 세부 설정 펼치기 (모양 · 속도 · 떨림)", L"Show DLSS 5 details (look, speed, flicker)"), more, true, more ? L"\xE70E" : L"\xE70D"))
+                {
+                    more = !more;
+                    gui.mode = MOVE;
+                    repaint_all();
+                    return;
+                }
+                c.y += 44;
             }
-            slider_row(c, L"\xE9E9", 14, tr(L"세기", L"Amount"), fmt(L"%ld%%", tune.nr_power), L"", tune.nr_power, 0, 200, 100);
+        }
+        if (tune.nr && nr_there() > 0 && more)
+        {
+            int k;
+            heading(c, tr(L"DLSS 5 모양", L"DLSS 5 look"));
+            slider_row(c, L"\xE9E9", 14, tr(L"강도 미세 조정", L"Strength, fine"), fmt(L"%ld%%", tune.nr_power), tr(L"위 '강도'를 더 잘게 맞춰요 · 100%가 기본", L"Fine steps on top of Strength · 100% is the default"), tune.nr_power, 0, 200, 100);
             slider_row(c, L"\xE7B3", 15, tr(L"디테일", L"Detail"), fmt(L"%ld%%", tune.nr_detail), tr(L"옷감·피부·바닥의 질감", L"Texture of cloth, skin and ground"), tune.nr_detail, 0, 200, 100);
             slider_row(c, L"\xE706", 16, tr(L"명암", L"Light"), fmt(L"%ld%%", tune.nr_tone), tr(L"어두워 보이면 줄이세요", L"Lower it if it looks too dark"), tune.nr_tone, 0, 200, 100);
             slider_row(c, L"\xE790", 17, tr(L"원래 색 유지", L"Keep original color"), fmt(L"%ld%%", tune.nr_keep), tr(L"색이 이상하면 늘리세요", L"Raise it if colors look wrong"), tune.nr_keep, 0, 100, 0);
             k = segment_row(c, L"\xE790", tr(L"스타일", L"Style"), L"", {tr(L"기본", L"Default"), tr(L"자연", L"Natural"), tr(L"영화", L"Cinematic")}, tune.nr_style);
             if (k >= 0) set(tune.nr_style, k);
+            heading(c, tr(L"DLSS 5 속도와 떨림", L"DLSS 5 speed and flicker"));
+            k = segment_row(c, L"\xE8CB", tr(L"적용 순서", L"Order"), tune.nr_order ? tr(L"원본에 먼저 적용하고 생성해요 · 캐릭터 둘레가 가장 깨끗해요", L"Applied to the originals first · cleanest around characters")
+                                                                                     : tr(L"생성한 뒤 적용해요 · 지연이 조금 짧지만 빠른 회전에서 캐릭터 둘레가 깨질 수 있어요", L"Applied after the frames are made · a little less delay, but edges may break up in fast turns"),
+                            {tr(L"생성 뒤", L"After"), tr(L"생성 전 (기본)", L"Before (default)")}, tune.nr_order);
+            if (k >= 0) set(tune.nr_order, k);
+            k = segment_row(c, L"\xE950", tr(L"DLSS 5 모델", L"DLSS 5 model"), tune.nr_model ? tr(L"머리카락과 옷감이 더 섬세해요 · 지연이 조금 늘어요", L"Finer hair and cloth · a little more delay") : tr(L"가볍고 빨라요", L"Light and fast"), {tr(L"빠름 (기본)", L"Fast (default)"), tr(L"정밀", L"Fine")}, tune.nr_model);
+            if (k >= 0) set(tune.nr_model, k);
             k = segment_row(c, L"\xE7C2", tr(L"처리 해상도", L"Processing size"), tr(L"낮을수록 빨라요 · 디테일은 원본 해상도로 살려요", L"Smaller is faster · detail is kept"), {tr(L"빠름", L"Fast"), tr(L"보통", L"Normal"), tr(L"원본", L"Full")}, tune.nr_size);
             if (k >= 0) set(tune.nr_size, k);
-            k = segment_row(c, L"\xE8CB", tr(L"적용 순서", L"Order"), tune.nr_order ? tr(L"원본에 먼저 적용하고 생성해요 · 빠른 움직임에서 깜빡일 수 있어요", L"Applied to the originals first · may flicker in fast motion")
-                                                                                     : tr(L"생성한 뒤 적용해요 · 깜빡임이 가장 적어요", L"Applied after the frames are made · least flicker"),
-                            {tr(L"생성 뒤 (기본)", L"After (default)"), tr(L"생성 전", L"Before")}, tune.nr_order);
-            if (k >= 0) set(tune.nr_order, k);
             slider_row(c, L"\xE9F5", 22, tr(L"깜빡임 억제", L"Flicker reduction"), fmt(L"%ld%%", tune.nr_steady), tr(L"높을수록 질감 떨림이 줄어요 · 너무 높으면 잔상이 생겨요", L"Higher: steadier texture · too high: trails"), tune.nr_steady, 0, 95, 90);
         }
-        note(c, tr(L"DLSS 5 파일은 프쏙 폴더에 들어 있어요. 켜면 선행 생성은 꺼져요. 고정된 HUD는 원래 색을 유지해요", L"The DLSS 5 file comes with PEUSSOK. Start early does not work with it. A fixed HUD keeps its colors"), 2);
-        // how to get the file: NVIDIA's own file only, never a changed or downloaded copy
-        static bool how;
-        if (button(c.x, c.y, c.w, 36, how ? tr(L"DLSS 5 파일 안내 닫기", L"Close: about the DLSS 5 file") : tr(L"DLSS 5 파일 안내", L"About the DLSS 5 file"), how, true, L"\xE946"))
+        if ((tune.nr && more) || nr_there() <= 0)
         {
-            how = !how;
-            gui.mode = MOVE;
-            repaint_all();
-            return;
-        }
-        c.y += 44;
-        if (how)
-        {
-            std::wstring s = tr(L"DLSS 5 파일(nvngx_dlssnr.dll)은 프쏙 폴더에 들어 있어요. 모든 그래픽카드가 이 파일을 써요. RTX 50에서 NVIDIA 원본 파일을 쓰고 싶으면 프로그램 폴더 안 nr-original 폴더에 넣으세요.\n\n"
-                                L"파일이 없어졌다면 프쏙을 다시 받아서 그 파일을 Peussok.exe가 있는 폴더에 넣으세요. 다음에 켤 때 바로 써요. (아래 '프로그램 폴더 열기')\n\n"
-                                L"출처를 모르는 파일은 넣지 마세요. 최신 NVIDIA 드라이버가 필요해요.",
-                                L"The DLSS 5 file (nvngx_dlssnr.dll) comes with PEUSSOK. Every card uses this file. To use NVIDIA's original file on an RTX 50 card, put it in the nr-original folder inside the program folder.\n\n"
-                                L"If it is missing, download PEUSSOK again and put that file in the folder of Peussok.exe. It is used on the next start (Open program folder below).\n\n"
-                                L"Do not use files of unknown origin. Needs a current NVIDIA driver.");
-            float th = std::ceil(d_height(F_SMALL, s, c.w - 8)) + 4;
-            text(F_SMALL, TEXT, c.x + 4, c.y, c.w - 8, th, A_WRAP, s);
-            c.y += th + 8;
-            if (button(c.x, c.y, c.w, 36, tr(L"프로그램 폴더 열기", L"Open program folder"), false, true, L"\xE838")) { gui.mode = MOVE; ShellExecuteW(nullptr, L"open", exe_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); return; }
+            // where the file comes from (12-26: said openly, licenses/NOTICE-NVIDIA-DLSS5.txt) and how to get it back
+            static bool how;
+            if (button(c.x, c.y, c.w, 36, how ? tr(L"DLSS 5 파일 안내 닫기", L"Close: about the DLSS 5 file") : tr(L"DLSS 5 파일 안내", L"About the DLSS 5 file"), how, true, L"\xE946"))
+            {
+                how = !how;
+                gui.mode = MOVE;
+                repaint_all();
+                return;
+            }
             c.y += 44;
+            if (how)
+            {
+                std::wstring s = tr(L"DLSS 5 파일(nvngx_dlssnr.dll)은 프쏙 폴더에 들어 있고, 모든 그래픽카드가 이 파일을 써요. NVIDIA 파일을 ShortFuse(RenoDX)가 RTX 50이 아닌 카드에서도 돌아가게 고친 것이라 NVIDIA 서명이 없어요. 권리는 NVIDIA에 있어요. 자세한 출처는 licenses 폴더에 있어요.\n\n"
+                                    L"RTX 50에서 NVIDIA 원본 파일을 쓰고 싶으면 프로그램 폴더 안 nr-original 폴더에 넣으세요.\n\n"
+                                    L"파일이 없어졌다면 프쏙을 다시 받아서 그 파일을 Peussok.exe가 있는 폴더에 넣으세요. 다음에 켤 때 바로 써요. (아래 '프로그램 폴더 열기')\n\n"
+                                    L"출처를 모르는 파일은 넣지 마세요. 최신 NVIDIA 드라이버가 필요해요.",
+                                    L"The DLSS 5 file (nvngx_dlssnr.dll) comes with PEUSSOK and every card uses it. It is NVIDIA's file, changed by ShortFuse (RenoDX) to run on cards other than RTX 50 as well, so it has no NVIDIA signature. The rights are NVIDIA's. Details are in the licenses folder.\n\n"
+                                    L"To use NVIDIA's original file on an RTX 50 card, put it in the nr-original folder inside the program folder.\n\n"
+                                    L"If it is missing, download PEUSSOK again and put that file in the folder of Peussok.exe. It is used on the next start (Open program folder below).\n\n"
+                                    L"Do not use files of unknown origin. Needs a current NVIDIA driver.");
+                float th = std::ceil(d_height(F_SMALL, s, c.w - 8)) + 4;
+                text(F_SMALL, TEXT, c.x + 4, c.y, c.w - 8, th, A_WRAP, s);
+                c.y += th + 8;
+                if (button(c.x, c.y, c.w, 36, tr(L"프로그램 폴더 열기", L"Open program folder"), false, true, L"\xE838")) { gui.mode = MOVE; ShellExecuteW(nullptr, L"open", exe_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); return; }
+                c.y += 44;
+            }
         }
     }
+    heading(c, tr(L"선명도와 색", L"Sharpness and color"));
+    slider_row(c, L"\xE7B3", 13, tr(L"선명도", L"Sharpness"), tune.sharpen ? fmt(L"%ld%%", tune.sharpen) : tr(L"끔", L"Off"), tr(L"원본과 생성 프레임을 모두 또렷하게 해요", L"Sharpens source and generated frames alike"), tune.sharpen, 0, 100, -1);
+    { // 12-26: one choice (two switches before: with "sharpen generated frames only" on, the matching did nothing)
+        const int now = tune.sharpen_made ? 1 : tune.even_detail ? 2 : 0;
+        const int k = segment_row(c, L"\xE9A6", tr(L"생성 프레임 선명도", L"Generated frame sharpness"),
+                                  now == 2 ? tr(L"원본보다 흐린 곳만 채워서 무늬가 출렁이지 않아요 · 권장", L"Fills in only what is softer than the source: no pulsing detail · recommended")
+                                  : now == 0 ? tr(L"만든 그대로 보여 줘요 · 원본보다 조금 흐릴 수 있어요", L"As made: may look a little softer than the source")
+                                  : tune.sharpen ? tr(L"위 '선명도'를 쓰는 동안은 쉬어요", L"Rests while Sharpness above is used")
+                                                 : tr(L"생성 프레임 전체를 같은 세기로 또렷하게 해요", L"Sharpens the whole generated frame evenly"),
+                                  {tr(L"끔", L"Off"), tr(L"샤프닝", L"Sharpen"), tr(L"원본에 맞춤", L"Match source")}, now);
+        if (k >= 0) { tune.sharpen_made = k == 1; set(tune.even_detail, k == 2); }
+    }
+    int f = segment_row(c, L"\xE790", tr(L"색 범위", L"Color range"), tr(L"검은색이 뜨거나 뭉개지면 바꿔 보세요", L"Change it if black looks gray or crushed"), {tr(L"자동", L"Automatic"), tr(L"제한", L"Limited"), tr(L"전체", L"Full")}, tune.range == 0 ? 0 : tune.range == 2 ? 1 : 2);
+    if (f >= 0) set(tune.range, f == 0 ? 0 : f == 1 ? 2 : 1);
 }
 // A row with a field that shows the chosen value; a click opens the list (the system's own menu). The index chosen, or -1.
 // A choice like the model list: the row opens in place and lists the choices in the program's own look (not a Windows menu).
@@ -1272,8 +1320,9 @@ static void page_input(Col &c)
             names.push_back(L"[" + k.substr(0, k.find(L'|')) + L"] " + tr(L"(열려 있지 않음)", L"(not open)"));
             at.push_back((size_t)-1);
         }
-        mark(MK_DEVICE, c.x, c.y, c.w, 60);
+        const float device_top = c.y;
         int r = choice_row(c, kind == 1 ? L"\xE7F4" : kind == 2 ? L"\xE737" : L"\xE7F4", kind == 1 ? tr(L"모니터", L"Monitor") : kind == 2 ? tr(L"창", L"Window") : tr(L"장치", L"Device"), names, now);
+        mark(MK_DEVICE, c.x, device_top, c.w, c.y - device_top - 8); // the guide lights the whole card
         if (r >= 0 && r != now && at[(size_t)r] != (size_t)-1)
         {
             app.device = app.devices[at[(size_t)r]].path;
@@ -1287,8 +1336,6 @@ static void page_input(Col &c)
     if (button(c.x, c.y, c.w, 36, kind == 2 ? tr(L"창 목록 새로 고침", L"Refresh the window list") : kind == 1 ? tr(L"모니터 다시 찾기", L"Search monitors again") : tr(L"캡처보드 다시 찾기", L"Search for cards again"), false, true, L"\xE72C")) { app_refresh_devices(); app_open(); return; }
     c.y += 44;
     if (!app.problem.empty()) note(c, app.problem, 2, AMBER);
-    gpu_card(c);
-    gpu_clock(c); // 12-17 (user): moved here from the Generation tab
     if (scr)
     {
         // a monitor or a window: nothing to choose, the picture comes as it is shown
@@ -1296,26 +1343,23 @@ static void page_input(Col &c)
         { // 1.1.2: the picture laid over the game, input goes to the game (overlay.cpp)
             row_right = 66;
             float y = card_row(c, L"\xE7F4", tr(L"게임 위에 겹쳐 보기 (PC 게임)", L"Show over the game (PC games)"),
-                               tr(L"받는 창·모니터 바로 위에 생성된 화면을 겹쳐요. 마우스·키보드는 그대로 게임으로 가요. 프쏙 창을 앞으로 가져오면 잠시 숨어요 · Ctrl+Alt+O",
-                                  L"Lays the made picture right over the window or monitor taken. Mouse and keys still go to the game. Hidden while PEUSSOK's window is in front · Ctrl+Alt+O"));
+                               tr(L"생성된 화면을 게임 바로 위에 보여 줘요. 마우스·키보드는 그대로 게임으로 가요 · Ctrl+Alt+O",
+                                  L"Shows the made picture right over the game. Mouse and keys still go to the game · Ctrl+Alt+O"));
             if (toggle(c.x + c.w - 58, y + 18 - card_more / 2, app.overlay)) { app.overlay = !app.overlay; tuning_save(); }
         }
         if (app.overlay)
-            note(c, tr(L"게임은 '창 모드'나 '전체 창(보더리스)'으로 두세요. 독점 전체 화면 게임 위에는 겹칠 수 없어요. 게임에는 아무것도 넣지 않고 화면만 받아요",
-                       L"Run the game windowed or borderless: an exclusive full screen game cannot be covered. Nothing is put into the game; only its picture is taken"), 2);
-        note(c, kind == 2 ? tr(L"리모트 플레이(PXPlay, PS Remote Play 등)나 PC 게임 창을 받아서 프레임 생성을 걸어요. 그 창만 받으니까 프쏙을 그 위에 전체 화면으로 띄워도 돼요",
-                               L"Takes the window of remote play (PXPlay, PS Remote Play...) or a PC game. Only that window is taken, so PEUSSOK can cover it in full screen")
-                          : tr(L"모니터 화면 전체를 받아서 프레임 생성을 걸어요. 같은 모니터에 프쏙을 전체 화면으로 띄우면, 프쏙 화면은 원격·녹화 프로그램에 보이지 않아요",
-                               L"Takes the whole monitor. With PEUSSOK full screen on that same monitor, other capture programs (remote desktop, OBS) do not see PEUSSOK"), 3);
-        note(c, kind == 2 ? tr(L"창 캡처는 그 창 안쪽만 받아요. 다른 창이 위를 덮어도 괜찮지만, 최소화하면 화면이 멈춰요. 리모트 플레이는 그 프로그램에서 해상도와 60fps를 가장 높게 맞춰 두세요",
-                               L"Window capture takes only the inside of that window. Other windows may cover it, but a minimized window stops the picture. Set remote play to its highest resolution and 60 fps")
-                          : tr(L"모니터 캡처는 그 모니터 화면 전체를 받아요. 화면에서 무엇이 바뀌든 새 프레임으로 들어오니, 리모트 플레이는 '창'을 고르는 게 더 좋아요",
-                               L"Monitor capture takes the whole monitor; any change on it counts as a new frame. For remote play, Window is better"), 3);
-        note(c, tr(L"소리는 PC에서 이미 나오고 있어서 프쏙은 다시 틀지 않아요. 녹화할 때만 PC 소리를 같이 담아요",
-                   L"The PC already plays the sound, so PEUSSOK does not play it again. Recordings take the PC's sound"), 3);
+            note(c, tr(L"게임은 '창 모드'나 '전체 창(보더리스)'으로 두세요. 독점 전체 화면 위에는 겹칠 수 없어요. 프쏙 창을 앞으로 가져오면 겹친 화면이 잠시 숨어요",
+                       L"Run the game windowed or borderless: an exclusive full screen game cannot be covered. The picture hides while PEUSSOK's window is in front"), 2);
+        note(c, kind == 2 ? tr(L"그 창 안쪽만 받아요. 다른 창이 덮어도 괜찮지만, 최소화하면 화면이 멈춰요. 리모트 플레이는 그 프로그램의 해상도와 fps를 가장 높게 맞춰 두세요",
+                               L"Takes only the inside of that window. Other windows may cover it, but a minimized window stops the picture. Set remote play to its highest resolution and frame rate")
+                          : tr(L"모니터 화면 전체를 받아요. 리모트 플레이는 '창'을 고르는 게 더 좋아요. 같은 모니터에 프쏙을 전체 화면으로 띄우면 원격·녹화 프로그램에는 프쏙이 보이지 않아요",
+                               L"Takes the whole monitor. For remote play, Window is better. With PEUSSOK full screen on the same monitor, other capture programs do not see it"), 2);
+        note(c, tr(L"소리는 PC에서 그대로 나와요. 녹화할 때만 함께 담아요", L"The PC plays the sound as usual; recordings take it too"));
         heading(c, tr(L"입력 신호", L"Input signal"));
         if (!app.current.w || num.captured == 0) note(c, tr(L"아직 화면이 안 들어와요. 창이 열려 있고 최소화되지 않았는지 확인해 주세요", L"No picture yet. Check that the window is open and not minimized"), 2, AMBER);
         else note(c, fmt(tr(L"입력 중 %d×%d · 약 %.0f fps · 소리 %ls", L"Receiving %d×%d · about %.0f fps · sound %ls"), app.current.w, app.current.h, app.current.fps, app.audio.rate ? fmt(L"%d Hz", app.audio.rate).c_str() : tr(L"없음", L"none")));
+        gpu_card(c);
+        gpu_clock(c);
         return;
     }
 
@@ -1398,6 +1442,14 @@ static void page_input(Col &c)
         }
     }
 
+    // 12-26: on this tab, with the format it is a part of
+    // the console's HDR: the card is opened as P010 (10 bits) and the picture is kept as HDR10 (BT.2020, PQ)
+    static bool console_hdr;
+    console_hdr = app.want.pixel == Pixel::p010;
+    flag_row(c, L"\xE7F4", tr(L"콘솔 HDR 입력", L"Console HDR input"),
+             tr(L"콘솔에서 HDR을 켰다면 켜세요 · 10비트로 받아서 하늘 같은 곳의 색 띠가 줄어요", L"For a console with HDR on · 10 bits, smoother gradients"),
+             console_hdr, [] { app.want.pixel = console_hdr ? Pixel::p010 : Pixel::none; app_open(); tuning_save(); });
+
     // ---- what arrives ----
     heading(c, tr(L"입력 신호", L"Input signal"));
     static ULONGLONG seen_at;
@@ -1429,9 +1481,10 @@ static void page_input(Col &c)
              3, AMBER);
     }
     note(c, tr(L"다른 프로그램이 캡처보드를 다른 해상도로 먼저 열어 두면 8~33 ms 늦게 들어와요", L"If another program opened the card at another size first, frames arrive 8-33 ms later"), 2);
+    gpu_card(c); // 12-26: after the input itself (it stood between the device and its format)
+    gpu_clock(c); // 12-17 (user): moved here from the Generation tab
     if (reopen) { tuning_save(); app_open(); }
 }
-static void flag_row(Col &c, const wchar_t *icon, const std::wstring &t, const std::wstring &d, bool &v, void (*then)() = nullptr);
 static void page_screen(Col &c)
 {
     heading(c, tr(L"화면", L"Display"));
@@ -1440,30 +1493,25 @@ static void page_screen(Col &c)
     if (s >= 0) { app_fullscreen(s == 0); return; }
     s = segment_row(c, L"\xE9A6", tr(L"화면 채우기", L"Scaling"), L"", {tr(L"비율 유지", L"Keep aspect"), tr(L"꽉 채우기", L"Stretch")}, tune.fit);
     if (s >= 0) set(tune.fit, s);
+    flag_row(c, L"\xE706", tr(L"모니터 절전 방지", L"Keep the monitor on"), tr(L"게임 화면이 들어오는 동안 모니터가 꺼지지 않아요", L"While there is a game signal"), app.awake);
     heading(c, tr(L"동기화", L"Sync"));
     render_card(c, false);
-    note(c, tr(L"자동이 가장 무난해요 · 수직은 찢어짐이 없지만 지연이 약 3 ms 늘어요 · 최대 프레임 대기는 수직일 때만 적용돼요", L"Auto suits most · V-Sync: no tearing, about 3 ms more latency · the frame queue applies with V-Sync only"), 2);
     if (num.hdr > 0)
     {
         heading(c, L"HDR");
         if (hdr_row(c)) return;
+        if (num.hdr == 2 && tune.hdr) // 12-26: they do nothing while it is off
+        {
         slider_row(c, L"\xE706", 18, tr(L"기본 밝기", L"Base brightness"), fmt(L"%ld nit", tune.hdr_white), tr(L"기본 흰색 밝기 (SDR 화이트)", L"Brightness of ordinary white"), tune.hdr_white, 80, 400, 200);
         slider_row(c, L"\xE793", 19, tr(L"하이라이트", L"Highlights"), fmt(L"%ld%%", tune.hdr_boost), tr(L"햇빛·조명 같은 밝은 부분의 밝기", L"How bright sunlight and lamps get"), tune.hdr_boost, 0, 100, 50);
-        note(c, tr(L"SDR 화면을 HDR 모니터에 맞게 밝게 보여 줘요", L"Expands a normal (SDR) picture to HDR. A console's HDR picture keeps its own colours"), 2);
+        }
     }
-    // the console's HDR: the card is opened as P010 (10 bits) and the picture is kept as HDR10 (BT.2020, PQ)
-    static bool console_hdr;
-    console_hdr = app.want.pixel == Pixel::p010;
-    flag_row(c, L"\xE7F4", tr(L"콘솔 HDR 입력", L"Console HDR input"),
-             tr(L"콘솔에서 HDR을 켰다면 켜세요. 캡처보드가 SDR로 변환한 영상을 10비트로 받아 색 띠(밴딩)가 줄어요", L"For a console with HDR on: the card's SDR picture in 10 bits, smoother gradients"),
-             console_hdr, [] { app.want.pixel = console_hdr ? Pixel::p010 : Pixel::none; app_open(); tuning_save(); });
-    heading(c, tr(L"화면 오버레이 (OSD)", L"On-screen overlay"));
+    heading(c, tr(L"게임 화면 위 숫자 (OSD)", L"Numbers over the game (OSD)"));
     s = segment_row(c, L"\xE9D9", tr(L"표시", L"Show"), L"", {tr(L"끔", L"Off"), L"fps", tr(L"지연", L"Latency"), tr(L"전문가", L"Expert")}, tune.osd);
     if (s >= 0) set(tune.osd, s);
+    if (!tune.osd) return;
     s = segment_row(c, L"\xE744", tr(L"위치", L"Position"), L"", {L"↖", L"↗", L"↙", L"↘"}, tune.corner);
     if (s >= 0) set(tune.corner, s);
-    heading(c, tr(L"모니터", L"Monitor"));
-    flag_row(c, L"\xE706", tr(L"모니터 절전 방지", L"Keep the monitor on"), tr(L"영상이 들어오는 동안만", L"While there is a game signal"), app.awake);
 }
 static const wchar_t *card_name(int i)
 {
@@ -1535,10 +1583,9 @@ static void hotkey_row(Col &c)
 }
 static void page_settings(Col &c)
 {
-    heading(c, tr(L"언어와 모양", L"Language and appearance"));
+    heading(c, tr(L"언어와 창", L"Language and window"));
     int s = segment_row(c, L"\xF2B7", tr(L"언어", L"Language"), tr(L"자동: Windows에서 쓰는 언어", L"Automatic: Windows language"), {tr(L"자동", L"Automatic"), L"한국어", L"English"}, (int)app_language);
     if (s >= 0) { set(app_language, s); gui.mode = MOVE; names_again(); return; }
-    flag_row(c, L"\xE7C4", tr(L"창 반투명 효과", L"Transparent window"), tr(L"바탕화면이 흐리게 비쳐 보여요", L"Shows the blurred desktop behind"), app.see_through);
     flag_row(c, L"\xE840", tr(L"창을 항상 위에", L"Always on top"), tr(L"다른 창을 써도 가려지지 않아요", L"Stays above other windows"), app.topmost, app_topmost);
     heading(c, tr(L"시작 설정", L"On startup"));
     row_right = 66;
@@ -1552,7 +1599,7 @@ static void page_settings(Col &c)
     if (s >= 0) { app.start_full = s; tuning_save(); }
     heading(c, tr(L"단축키", L"Shortcuts"));
     hotkey_row(c);
-    note(c, tr(L"녹화: Ctrl+Alt+R · 일시정지: Ctrl+Alt+P · F11 전체 화면 · F1 설정 · M 음소거 · ↑↓ 소리", L"Record: Ctrl+Alt+R · Pause: Ctrl+Alt+P · F11 full screen · F1 panel · M mute · Up/Down volume"), 2);
+    note(c, tr(L"어디서나: Ctrl+Alt+R 녹화 · Ctrl+Alt+P 녹화 일시정지 · Ctrl+Alt+O 게임 위에 겹쳐 보기\n프쏙 창에서: F11 전체 화면 · F1 설정 · M 음소거 · ↑↓ 소리 크기", L"Anywhere: Ctrl+Alt+R record · Ctrl+Alt+P pause recording · Ctrl+Alt+O show over the game\nIn this window: F11 full screen · F1 panel · M mute · Up/Down volume"), 2);
     heading(c, tr(L"파일과 초기화", L"Files and reset"));
     float w = (c.w - 6) / 2;
     if (button(c.x, c.y, w, 36, tr(L"설정·기록 폴더", L"Open data folder"), false, true, L"\xE838")) { gui.mode = MOVE; ShellExecuteW(nullptr, L"open", data_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
@@ -1589,8 +1636,9 @@ static void page_sound(Col &c)
     if (lat > 1 && button(c.x, c.y, c.w, 36, fmt(tr(L"화면 지연에 맞추기 (%.0f ms)", L"Match the picture's delay (%.0f ms)"), lat), false, true, L"\xE916"))
         set(audio_delay, (int)std::lround(std::min(300.0, lat)));
     if (lat > 1) c.y += 44;
+    if (!app.sound) return; // the switch above says it is off
     heading(c, tr(L"오디오 입력", L"Sound coming in"));
-    if (app.sound && !screen_path(app.device))
+    if (!screen_path(app.device))
     {
         // USB cards (Live Gamer Ultra and the like) bring their sound as a sound device of their own: automatic finds the one named like the card, or it is chosen here
         std::vector<std::wstring> names = {tr(L"자동 (캡처보드 소리)", L"Automatic (the card's sound)")};
@@ -1610,15 +1658,12 @@ static void page_sound(Col &c)
             return;
         }
     }
-    if (!app.sound) note(c, tr(L"캡처보드 소리가 꺼져 있어요", L"The card's sound is off"), 1, AMBER);
-    else if (!app.audio.rate) note(c, tr(L"소리를 찾지 못했어요. 위 '소리 장치'에서 캡처보드 이름이 들어간 장치를 골라 보세요", L"No sound found. Pick the device named after your card under Sound device above"), 2, AMBER);
+    if (!app.audio.rate) note(c, tr(L"소리를 찾지 못했어요. 위 '소리 장치'에서 캡처보드 이름이 들어간 장치를 골라 보세요", L"No sound found. Pick the device named after your card under Sound device above"), 2, AMBER);
     else
     {
         if (!app.sound_name.empty()) note(c, fmt(tr(L"소리: %ls", L"Sound: %ls"), app.sound_name.c_str()));
-        note(c, fmt(tr(L"%d Hz · %d채널 · %d비트", L"%d Hz · %d channels · %d bit"), app.audio.rate, app.audio.channels, app.audio.bits));
-        note(c, fmt(tr(L"오디오 버퍼 %.0f ms · 끊김 %lld번", L"Sound waiting %.0f ms · gaps %lld"), audio_buffer_ms(), (long long)audio_gaps));
+        note(c, fmt(tr(L"%d Hz · %d채널 · %d비트 · 버퍼 %.0f ms · 끊김 %lld번", L"%d Hz · %d channels · %d bit · buffer %.0f ms · gaps %lld"), app.audio.rate, app.audio.channels, app.audio.bits, audio_buffer_ms(), (long long)audio_gaps));
     }
-    note(c, tr(L"M 음소거 · ↑↓ 소리 크기", L"M mute · Up/Down volume"));
 }
 // ---- Record tab ----
 // 1.0.4 (12-03): the picker runs on a thread of its own and the window goes on. Before, the window waited for that thread
@@ -1670,7 +1715,7 @@ static void page_record(Col &c)
     int mb4k[3] = {48, 80, 128};
     k = segment_row(c, L"\xE7B3", tr(L"화질", L"Quality"), fmt(tr(L"4K 60fps HEVC 기준 약 %d Mbps", L"About %d Mbps for 4K 60 HEVC"), mb4k[std::min(2L, std::max(0L, (LONG)rec_quality))]), {tr(L"작게", L"Smaller"), tr(L"보통", L"Normal"), tr(L"높게", L"High")}, (int)rec_quality);
     if (k >= 0) set(rec_quality, k);
-    switch_row(c, L"\xE767", tr(L"소리 넣기", L"Include sound"), tr(L"캡처보드 소리를 AAC로 함께 저장", L"The card's sound as AAC"), rec_sound);
+    switch_row(c, L"\xE767", tr(L"소리 넣기", L"Include sound"), tr(L"게임 소리를 함께 저장해요", L"Records the game's sound too"), rec_sound);
     // where the files go
     if (picking == 2) { rec_set_folder(picked); ini_set(L"rec_folder", picked); picking = 0; }
     std::wstring dir = rec_folder();
@@ -1686,7 +1731,6 @@ static void page_record(Col &c)
     if (button(c.x + c.w - 90, y + 13, 76, 34, tr(L"열기", L"Open"))) ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     std::wstring last = rec_file();
     if (!last.empty()) note(c, fmt(tr(L"마지막 파일: %ls", L"Last file: %ls"), last.c_str()), 2);
-    note(c, tr(L"위쪽 녹화 버튼(전체 화면 버튼 옆)이나 Ctrl+Alt+R로도 시작·정지할 수 있어요. 그래픽카드 인코더를 써서 지연에 영향이 없어요", L"The record button at the top (beside full screen) or Ctrl+Alt+R start and stop it too. The graphics card's encoder is used, so latency does not change"), 2);
 }
 static float panel_width();
 // ---- user guide: the window goes dark, one place at a time is lit and explained (Next / Back / Skip) ----
@@ -1703,18 +1747,18 @@ static const GuideStep guide_steps[] = {
      L"게임 화면의 프레임을 늘려서 더 부드럽게 보여 줘요. 캡처보드로 받은 콘솔 게임도, PC 게임 창도 돼요. 30fps 게임은 60fps 이상으로 보여요.\n\n먼저 입력을 고르고, 벤치마크로 이 컴퓨터에 맞는 설정을 넣은 다음 중요한 곳을 짧게 둘러볼게요.",
      L"PEUSSOK shows a game with more frames: a console through a capture card or a PC game window. A 30 fps game looks like 60 fps or more.\n\nFirst choose the input and let the benchmark set what suits this PC, then a short tour."},
     {P_INPUT, M_DEVICE, L"입력 고르기", L"Choose the input",
-     L"왼쪽 '입력' 탭이에요. 콘솔이 연결된 캡처보드를 고르세요. 형식·해상도·초당 장수는 '자동'이 가장 좋아요.\n\nPC 게임이나 리모트 플레이는 입력 종류에서 '창'을 고르고 그 창을 고르세요. '게임 위에 겹쳐 보기'를 켜면 게임 창 위에 바로 보여요.", L"The Input tab on the left. Choose the card your console is connected to and leave the format on Automatic.\n\nFor a PC game or remote play, choose Window as the input type and pick its window. Turn on Show over the game to see it right over the game window."},
+     L"왼쪽 '입력' 탭이에요. 콘솔이 연결된 캡처보드를 고르세요. 디코드 형식·해상도·프레임 레이트는 '자동'이 가장 좋아요.\n\nPC 게임이나 리모트 플레이는 입력 종류에서 '창'을 고르고 그 창을 고르세요. '게임 위에 겹쳐 보기'를 켜면 게임 창 위에 바로 보여요.", L"The Input tab on the left. Choose the card your console is connected to and leave the format on Automatic.\n\nFor a PC game or remote play, choose Window as the input type and pick its window. Turn on Show over the game to see it right over the game window."},
     // 12-23 (user: "사용자 가이드 누르면 사용중인 그래픽카드 선택하라고 안내해줘"): on every PC
     {P_INPUT, M_CARD, L"사용 중인 그래픽카드 고르기", L"Choose your graphics card",
-     L"'생성할 그래픽카드'에서 사용 중인 그래픽카드(GeForce RTX, Radeon RX)를 선택하고 '다시 켜서 적용'을 누르세요.\n\n노트북은 꼭 확인하세요. '자동'으로 두면 느린 내장 그래픽(Intel, Radeon Graphics)이 골라질 수 있어요.",
-     L"Choose your graphics card (GeForce RTX, Radeon RX) under Card for frame generation and press Restart to apply.\n\nCheck this on a laptop: Automatic may take the slow graphics of the processor (Intel, Radeon Graphics)."},
+     L"'입력' 탭 아래쪽 '생성할 그래픽카드'에서 사용 중인 그래픽카드(GeForce RTX, Radeon RX)를 선택하고 '다시 켜서 적용'을 누르세요.\n\n노트북은 꼭 확인하세요. '자동'으로 두면 느린 내장 그래픽(Intel, Radeon Graphics)이 골라질 수 있어요.",
+     L"Choose your graphics card (GeForce RTX, Radeon RX) under Card for frame generation, lower on the Input tab, and press Restart to apply.\n\nCheck this on a laptop: Automatic may take the slow graphics of the processor (Intel, Radeon Graphics)."},
     {P_HOME, M_RAIL_BENCH, L"내 컴퓨터에 맞추기 (꼭 한 번)", L"Fit it to this PC (do this once)",
      L"왼쪽 '벤치마크'에서 '전체'를 한 번 돌려 주세요. 모델마다 몇 배까지 되는지, NVIDIA VFG는 높음·보통·낮음 중 어디까지 되는지 재요 (몇 분 걸려요).\n\n끝나면 게임 프레임(30·60fps)을 고르고 '이 설정 쓰기'를 누르세요. 이 컴퓨터에 맞는 모델·배수·화질이 들어가요.",
      L"Run Full once in Benchmark on the left. It measures how far each model goes on this PC, and which NVIDIA VFG quality (high, medium, low) keeps up (a few minutes; the capture pauses meanwhile).\n\nThen pick your game's frame rate (30 or 60 fps) and press Use these settings: model, multiplier, quality and frame rhythm are set for this PC."},
     {P_HOME, M_POWER, L"켜고 끄기", L"On and off",
      L"가운데 원을 누르면 프레임 생성이 켜지고 꺼져요. 원 안에는 지금 보이는 fps와 원본 fps가 나와요. 단축키(기본 Ctrl+Alt+G)로도 돼요.", L"Click the circle to switch frame generation on or off. It shows the frames you see and the source frames. The hotkey (Ctrl+Alt+G by default) works too."},
     {P_HOME, M_PRESETS, L"반응과 화질 고르기", L"Response or quality",
-     L"모델을 고르면 그 모델에 맞는 프리셋이 자동으로 골라져요 (아래 '이 모델 권장'). 반응이 중요한 게임은 '초저지연', 부드러움이 중요하면 '화질 우선'을 고르세요. 바꾼 값은 모델마다 기억해요.", L"Choosing a model picks the preset that suits it ('recommended for this model' below). Instant for fast games, Quality for the smoothest motion. Your choice is kept per model."},
+     L"모델을 고르면 그 모델에 맞는 프리셋이 자동으로 골라져요 (아래 '권장'). 반응이 중요한 게임은 '초저지연', 부드러움이 중요하면 '화질 우선'을 고르세요. 바꾼 값은 모델마다 기억해요.", L"Choosing a model picks the preset that suits it ('recommended' below). Instant for fast games, Quality for the smoothest motion. Your choice is kept per model."},
     {P_HOME, M_PRESETS, L"지연을 줄이려면", L"For the lowest latency",
      L"위 줄의 '지연'은 원본이 들어와서 화면에 나올 때까지의 시간이에요. 프리셋을 바꾸면 바로 달라져요. '생성'은 그래픽카드가 프레임을 만드는 시간이에요.\n\n지연을 줄이려면\n· '초저지연' 프리셋을 고르세요\n· 프레임 리듬을 '지연 우선'으로 (다음 단계)\n· 배수를 낮추세요 (4배 → 2배)\n· 전체 화면, G-SYNC·FreeSync를 켜세요",
      L"'Latency' in the line above is the time from an original coming in to the screen: it changes as soon as you pick a preset. 'Making' is the time the graphics card takes to make the frames.\n\nFor the lowest latency\n· pick Instant\n· set the frame rhythm to Latency first (next step)\n· use a lower multiplier (4x → 2x)\n· play in full screen with G-SYNC / FreeSync on"},
@@ -1837,9 +1881,9 @@ static void reset_bar(Col &c, int p)
     switch (p)
     {
     case P_GENERATE: tuning_reset_keys({L"model", L"multiplier", L"share", L"margin", L"rife_flow", L"vfg_quality", L"early", L"pace", L"cut", L"hud", L"text", L"repair", L"overlay"}); break;
-    case P_PICTURE: tuning_reset_keys({L"sharpen", L"sharpen_made", L"range", L"nr", L"nr_style", L"nr_power", L"nr_size", L"nr_layers", L"nr_detail", L"nr_tone", L"nr_keep", L"nr_skin", L"nr_steady", L"nr_fast", L"nr_order"}); break;
-    case P_SCREEN: tuning_reset_keys({L"fit", L"sync", L"queue", L"hdr", L"hdr_in", L"hdr_white", L"hdr_boost", L"osd", L"corner"}); break;
-    case P_INPUT: { bool hdr_input = app.want.pixel == Pixel::p010; app.want = VideoFormat(); if (hdr_input) app.want.pixel = Pixel::p010; tuning_save(); app_open(); break; } // the console's HDR stays as chosen
+    case P_PICTURE: tuning_reset_keys({L"sharpen", L"sharpen_made", L"range", L"nr", L"nr_style", L"nr_power", L"nr_size", L"nr_layers", L"nr_detail", L"nr_tone", L"nr_keep", L"nr_skin", L"nr_beauty", L"nr_men", L"nr_steady", L"nr_fast", L"nr_order", L"nr_model", L"even_detail"}); tune.nr_split = 0; break;
+    case P_SCREEN: tuning_reset_keys({L"fit", L"sync", L"queue", L"hdr", L"hdr_white", L"hdr_boost", L"osd", L"corner"}); app.awake = true; tuning_save(); break;
+    case P_INPUT: app.want = VideoFormat(); app.want_rate = false; tuning_reset_keys({L"hdr_in"}); app_open(); break; // 12-26: the console's HDR is on this tab now
     case P_SOUND: app.sound = true; tuning_reset_keys({L"volume", L"mute", L"audio_delay"}); break;
     case P_RECORD: rec_set_folder(L""); ini_set(L"rec_folder", L""); tuning_reset_keys({L"rec_codec", L"rec_quality", L"rec_sound", L"rec_made"}); break;
     case P_DATA: tuning_reset_keys({L"cards"}); break;
@@ -2117,8 +2161,8 @@ static void draw_bench(float W, float H)
     else
     {
         const bool nr5 = bench_nr_possible(); // 12-11: DLSS 5 is measured too (4K in the quick run, every size in the full one)
-        if (main_button(bx - 186, y + 10, 186, 42, nr5 ? tr(L"전체 (약 3~7분)", L"Full (3-7 min)") : tr(L"전체 (약 2~4분)", L"Full (2-4 min)"), L"\xE768")) { app_bench(true); app_screen_changed(); return; }
-        if (button(bx - 346, y + 10, 152, 42, nr5 ? tr(L"빠르게 (약 1~3분)", L"Quick (1-3 min)") : tr(L"빠르게 (약 1~2분)", L"Quick (1-2 min)"))) { app_bench(false); app_screen_changed(); return; }
+        if (main_button(bx - 186, y + 10, 186, 42, nr5 ? tr(L"전체 (약 4~9분)", L"Full (4-9 min)") : tr(L"전체 (약 3~6분)", L"Full (3-6 min)"), L"\xE768")) { app_bench(true); app_screen_changed(); return; }
+        if (button(bx - 346, y + 10, 152, 42, nr5 ? tr(L"빠르게 (약 3~5분)", L"Quick (3-5 min)") : tr(L"빠르게 (약 2~4분)", L"Quick (2-4 min)"))) { app_bench(false); app_screen_changed(); return; }
     }
     y += 70;
     float cw = (w - 12) / 2, ch = 156;
@@ -2142,7 +2186,7 @@ static void draw_bench(float W, float H)
     {
         text(F_SMALL, SOFT, sx + 18, y + 10, 120, 22, A_LEFT, tr(L"점수", L"Score"));
         text(F_HUGE, ACCENT_HI, sx + 18, y + 28, 190, 60, A_LEFT, fmt(L"%d", r.score));
-        text(F_SMALL, SOFT, sx + 18, y + 92, 180, 20, A_LEFT, r.when + (r.full ? L"" : tr(L" · 빠르게", L" · quick")) + (r.game ? tr(L" · 게임 화면", L" · game") : L""));
+        text(F_SMALL, SOFT, sx + 18, y + 92, 180, 20, A_LEFT, r.when + (r.full ? tr(L" · 전체", L" · full") : tr(L" · 빠르게", L" · quick")) + (r.game ? tr(L" · 게임 화면", L" · game") : L""));
         text(F_SMALL, SOFT, sx + 18, y + 112, 190, 40, A_WRAP, fmt(tr(L"쓸 수 있는 모델 %d개의 평균\nRTX 5080 = 1000", L"Mean of the %d models it can use\nRTX 5080 = 1000"), r.scored));
         float rx = sx + 214, rw = cw - 230;
         text(F_SMALL, SOFT, rx, y + 10, rw, 22, A_LEFT, tr(L"추천 설정", L"Recommended"));
@@ -2309,6 +2353,8 @@ static float data_height(float h)
 static int px(float v) { return (int)(v * (float)dpi / 96 + 0.5f); }
 static void backdrop(HWND w, bool on)
 {
+    wchar_t e[4]; // tests: 0 = without the blurred desktop
+    if (GetEnvironmentVariableW(L"PKAPP_BACK", e, 4) && e[0] == L'0') on = false;
     MARGINS m = {on ? -1 : 0, on ? -1 : 0, on ? -1 : 0, on ? -1 : 0};
     DwmExtendFrameIntoClientArea(w, &m);
     int type = on ? 3 : 1; // the blurred desktop, or none

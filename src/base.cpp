@@ -73,6 +73,18 @@ std::string utf8(const std::wstring &w)
     if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &u[0], n, nullptr, nullptr);
     return u;
 }
+// 12-26: people send this file when they ask for help: the Windows user name in a path is left out
+static void hide_user(char *line)
+{
+    static const std::string home = [] { wchar_t p[MAX_PATH] = L""; GetEnvironmentVariableW(L"USERPROFILE", p, MAX_PATH); return utf8(p); }();
+    static const char mark[] = "%USERPROFILE%";
+    if (home.size() < 4) return;
+    std::string s = line;
+    bool any = false;
+    for (size_t i = 0; i + home.size() <= s.size(); i++)
+        if (!_strnicmp(s.c_str() + i, home.c_str(), home.size())) { s.replace(i, home.size(), mark); i += sizeof mark - 2; any = true; }
+    if (any) snprintf(line, 1024, "%s", s.c_str());
+}
 void logf(const char *format, ...)
 {
     char line[1024];
@@ -80,6 +92,7 @@ void logf(const char *format, ...)
     va_start(a, format);
     vsnprintf(line, sizeof line, format, a);
     va_end(a);
+    hide_user(line);
     AcquireSRWLockExclusive(&log_lock);
     if (log_file) { fprintf(log_file, "%10.3f %s\r\n", ms_of(qpc() - log_start) / 1000.0, line); fflush(log_file); }
     ReleaseSRWLockExclusive(&log_lock);

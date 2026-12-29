@@ -380,7 +380,7 @@ int replace_import(HMODULE m, const char *dll, const char *name, void *ours, voi
 bool sm86_card()
 {
     static const bool yes = [] {
-        HMODULE c = LoadLibraryW(L"nvcuda.dll");
+        HMODULE c = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         typedef int(__stdcall * Init)(unsigned);
         typedef int(__stdcall * Get)(int *, int);
         auto init = c ? reinterpret_cast<Init>(reinterpret_cast<void *>(GetProcAddress(c, "cuInit"))) : nullptr;
@@ -406,7 +406,7 @@ void dlssg_ampere_prepare(const std::wstring &dir)
         state = 1;
         return;
     }
-    cuda = LoadLibraryW(L"nvcuda.dll");
+    cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     HMODULE m = LoadLibraryExW((dir + L"\\nvngx_dlssg.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!m || !cuda)
     {

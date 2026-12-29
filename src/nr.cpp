@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "shaderset.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -12,6 +13,7 @@
 #include <dxgi1_6.h>
 #include <softpub.h>
 #include <wincrypt.h>
+#include <bcrypt.h>
 #include <wintrust.h>
 
 // ---- the DLSS 5 file ----
@@ -19,7 +21,7 @@ static std::wstring found;
 static bool looked;
 static std::mutex look; // the signature of 250 MB takes half a second
 static std::atomic<int> known{-1};
-static bool nvidia_signed(const std::wstring &file)
+bool file_nvidia_signed(const std::wstring &file)
 {
     WINTRUST_FILE_INFO fi{};
     fi.cbStruct = sizeof fi;
@@ -45,6 +47,30 @@ static bool nvidia_signed(const std::wstring &file)
                 }
     d.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &policy, &d);
+    return ok;
+}
+static bool nvidia_signed(const std::wstring &file) { return file_nvidia_signed(file); }
+// 12-26: a runtime without NVIDIA's signature is opened only when it is, byte for byte, the one that comes with Peussok
+static bool ours_unchanged(const std::wstring &file)
+{
+    static const BYTE want[32] = {0xcd, 0xfa, 0x6c, 0x1e, 0xc7, 0x84, 0x86, 0x71, 0x82, 0x16, 0x4c, 0x78, 0x36, 0xf3, 0x24, 0xf0, 0x87, 0xb5, 0xc9, 0xf3, 0x74, 0xd0, 0xc9, 0xfe, 0x46, 0xf5, 0x49, 0x99, 0xfe, 0xab, 0xf3, 0xed};
+    HANDLE f = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    BCRYPT_ALG_HANDLE a = nullptr;
+    BCRYPT_HASH_HANDLE h = nullptr;
+    BYTE got[32] = {};
+    bool ok = BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0 && BCryptCreateHash(a, &h, nullptr, 0, nullptr, 0, 0) >= 0;
+    std::vector<BYTE> part(1 << 20);
+    for (DWORD n = 0; ok;)
+    {
+        ok = ReadFile(f, part.data(), (DWORD)part.size(), &n, nullptr) != 0;
+        if (!ok || !n) break;
+        ok = BCryptHashData(h, part.data(), n, 0) >= 0;
+    }
+    ok = ok && BCryptFinishHash(h, got, 32, 0) >= 0 && !memcmp(got, want, 32);
+    if (h) BCryptDestroyHash(h);
+    if (a) BCryptCloseAlgorithmProvider(a, 0);
+    CloseHandle(f);
     return ok;
 }
 static bool there(const std::wstring &f) { return GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -85,7 +111,7 @@ std::wstring nr_file()
     if (found.empty()) found = exe_dir() + L"\\nvngx_dlssnr.dll";
     if (!there(found)) found = data_dir() + L"\\dlss5\\nvngx_dlssnr.dll";
     if (!there(found)) found.clear();
-    else logf("nr: file %s (%s)", utf8(found).c_str(), nvidia_signed(found) ? "signed by NVIDIA" : "the one that comes with Peussok");
+    else logf("nr: file %s (%s)", utf8(found).c_str(), nvidia_signed(found) ? "signed by NVIDIA" : "without NVIDIA's signature: compared before it is opened");
     known = !found.empty();
     return found;
 }
@@ -108,7 +134,7 @@ static struct
     Result (*eval)(ID3D12GraphicsCommandList *, const void *, const void *, void *);
     Result (*drop)(void *);
 } ngx;
-enum { SET_D3D12 = 1, SET_UI = 4, SET_F = 6, GET_I = 11 }; // places in the parameter object's table
+enum { SET_D3D12 = 1, SET_I = 3, SET_UI = 4, SET_F = 6, GET_I = 11 }; // places in the parameter object's table
 template <class T> static void put(void *p, int slot, const char *n, T v) { (*(void (***)(void *, const char *, T))p)[slot](p, n, v); }
 static std::wstring core()
 {
@@ -167,6 +193,7 @@ static bool acc_ok[KEYS];
 static ID3D11Texture2D *low_t;
 static ID3D11ShaderResourceView *low_s;
 static ID3D11RenderTargetView *low_r;
+static Own low_b, pair_o; // for mix(): the soft change evened out; the change with the brightness beside it
 static Own ui_o, ui_k[KEYS + 1]; // where the game's HUD is, a quarter the size of the picture
 static int layers_now;
 static ID3D12Device *dev12;
@@ -187,7 +214,7 @@ static ID3D11Texture2D *hold_t[2];
 static ID3D11ShaderResourceView *hold_s[2];
 static ID3D11RenderTargetView *hold_r[2];
 static int hold_turn;
-static ID3D11PixelShader *ps_msel, *ps_guard, *ps_glow, *ps_glow1, *ps_cum, *ps_down, *ps_motion, *ps_mix, *ps_hold, *ps_low, *ps_ui, *ps_uinear, *ps_uisum, *ps_acc, *ps_btw, *ps_btw2, *ps_bsel, *ps_bfill, *ps_lone, *ps_move;
+static ID3D11PixelShader *ps_msel, *ps_guard, *ps_glow, *ps_glow1, *ps_cum, *ps_down, *ps_motion, *ps_mix, *ps_pair, *ps_lowb, *ps_hold, *ps_low, *ps_ui, *ps_uinear, *ps_uisum, *ps_acc, *ps_btw, *ps_btw2, *ps_bsel, *ps_bfill, *ps_lone, *ps_move;
 static ID3D11SamplerState *smp;
 static ID3D11Buffer *cb;
 static ID3D11Device *made_on;
@@ -374,9 +401,21 @@ static const char src[] =
     "float3 lift(float3 o,float3 d,float g){const float3 Y=float3(0.2126,0.7152,0.0722);float y=dot(o,Y),m=max(o.r,max(o.g,o.b)),z=max(dot(o+d,Y),1e-4),q=max(z,min(z/(1-g*max(max(y,0.85*m)-PG0,0)),y));"
     // a small lamp is pressed far more than its scene: that one goes back towards the game's own, and so does any bright mark that all but goes out
     " float c=(y-q)/(y+1e-4),w=max(0.85*smoothstep(0.4,0.65,m)*saturate((g-0.15)/0.3)*saturate(c/0.12),smoothstep(0.3,0.5,m)*smoothstep(0.18,0.35,c));return lerp((o+d)*q/z-o,0,w);}"
-"float4 mix(V v):SV_Target{float3 o=t0.SampleLevel(s,v.uv,0).rgb,d=JB>0?grow(v.uv,o):t2.SampleLevel(s,v.uv,0).rgb;float k=power;"
-    " float4 l4=0;float2 e=8/size.zw;[unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++)l4+=t6.SampleLevel(s,v.uv+float2(i,j)*e,0)*(2-abs(i))*(2-abs(j));l4/=16;float3 l=l4.rgb;"
-    " if(LIN){d=back(o,d);l=back(o,l);}else if(BLACK>0){float top=max(o.r,max(o.g,o.b));d=min(d,top);l=min(l,top);}"
+// 12-25 night (0.40 -> less at 4K): what mix() needs of the small pictures is worked out once on the small picture (pair(): the change and the
+    // brightness beside it; lowb(): the soft change evened out), not for every pixel of the big one. The result is the same.
+    "Texture2D pr:register(t9);"
+    "float4 pair(V v):SV_Target{uint tw,th;t1.GetDimensions(tw,th);bool big=tw>size.z*1.5;float3 c1=t1.SampleLevel(s,v.uv,0).rgb;return float4(t2.SampleLevel(s,v.uv,0).rgb,dot(big?c1:tin(c1),float3(0.2126,0.7152,0.0722)));}"
+    "float4 lowb(V v):SV_Target{float4 l4=0;float2 e=8/size.zw;[unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++)l4+=t0.SampleLevel(s,v.uv+float2(i,j)*e,0)*(2-abs(i))*(2-abs(j));return l4/16;}"
+    "float3 grow2(float2 uv,float3 o){float2 p=uv*size.zw-0.5,f=frac(p),b=floor(p);float3 r=0;float w=0;float y=dot(o,float3(0.2126,0.7152,0.0722));"
+    " [unroll]for(int i=0;i<4;i++){float2 e=float2(i&1,i>>1);float4 q=pr.Load(int3(clamp(b+e,0,size.zw-1),0));"
+    "  float x=(e.x?f.x:1-f.x)*(e.y?f.y:1-f.y)*exp(-abs(q.a-y)*JK)+1e-5;r+=q.rgb*x;w+=x;}return r/w;}"
+    // back() with what both calls share worked out before (o in light, and as sRGB writes it; dec() of the latter is o in light again)
+    "float3 back2(float3 o,float3 ol,float3 p,float3 d){const float3 Y=float3(0.2126,0.7152,0.0722);float3 n=max(dec(p+d),0);"
+    " if(DK1>0){float yo=dot(ol,Y),r=clamp(dot(n,Y)/max(yo,1e-6),0.2,3);r=lerp(1,r,smoothstep(DY0,DY1,pow(yo,1/2.4)));n=lerp(ol*r,n,smoothstep(DK0,DK1,o));}"
+    " return pow(n,1/2.4)-o;}"
+"float4 mix(V v):SV_Target{float3 o=t0.SampleLevel(s,v.uv,0).rgb,d=JB>0?grow2(v.uv,o):t2.SampleLevel(s,v.uv,0).rgb;float k=power;"
+    " float4 l4=t6.SampleLevel(s,v.uv,0);float3 l=l4.rgb;" // evened out by lowb()
+    " if(LIN){float3 so=saturate(o),ol=pow(so,2.4),p=ol<=0.0031308?12.92*ol:1.055*so-0.055;d=back2(o,ol,p,d);l=back2(o,ol,p,l);}else if(BLACK>0){float top=max(o.r,max(o.g,o.b));d=min(d,top);l=min(l,top);}"
     " if(GLOW>0){float g=t8.Load(int3(0,0,0)).r;d=lift(o,d,g);l=lift(o,l,g);}"
     // 12-23 (sparks on a dark screen came out hollow, their middle at half of what the game drew): a small mark much brighter than what is
     // around it (12 small pixels away) is a light, however dim, and is not pressed down. A dark place as such has nothing brighter in it and stays.
@@ -384,18 +423,18 @@ static const char src[] =
     "  [unroll]for(int i=0;i<8;i++){float2 z;sincos(i*0.785398,z.y,z.x);float3 n=t1.SampleLevel(s,v.uv+z*12/size.zw,0).rgb;a+=dot(big?n:tin(n),Yl);}"
     "  d*=1-smoothstep(0.12,0.3,c)*smoothstep(1.8,3,y/(a/8+0.02));}}"
     " if(PURE>0)return float4(saturate(o+d*k),1);"
-    " float m0=smooth>0?max(skin(v.uv),smoothstep(0.35,0.65,l4.a))*smooth:0;" // what lies within skin (a bright spot, a shadow) belongs to it
+    " float m0=0;[branch]if(smooth>0)m0=max(skin(v.uv),smoothstep(0.35,0.65,l4.a))*smooth;" // what lies within skin (a bright spot, a shadow) belongs to it
     " float3 f=(d-l)*look.x*(1-0.9*m0);float fy=dot(f,float3(0.2126,0.7152,0.0722));d=l*look.y;float3 Y=float3(0.2126,0.7152,0.0722);float dl=dot(d,Y);d*=dl<0?1-0.55*m0:1;d+=f;"
     // the skin's own fine texture, taken down a little; edges (eyes, lips, outlines) stay
-    " if(m0>0.02){float3 a=0;float w=0;[unroll]for(int q=0;q<8;q++){float2 z;sincos(q*0.785398,z.y,z.x);[unroll]for(int g=1;g<=2;g++){float3 n=t0.SampleLevel(s,v.uv+z*g*3/size.xy,0).rgb;float x=exp(-dot(n-o,n-o)*260);a+=n*x;w+=x;}}o=lerp(o,(a+o)/(w+1),0.7*m0);}"
+    " [branch]if(m0>0.02){float3 a=0;float w=0;[unroll]for(int q=0;q<8;q++){float2 z;sincos(q*0.785398,z.y,z.x);[unroll]for(int g=1;g<=2;g++){float3 n=t0.SampleLevel(s,v.uv+z*g*3/size.xy,0).rgb;float x=exp(-dot(n-o,n-o)*260);a+=n*x;w+=x;}}o=lerp(o,(a+o)/(w+1),0.7*m0);}"
     " d=lerp(d,dot(d,Y)*(o+0.02)/(dot(o,Y)+0.02),max(max(look.z,m0),0.85*smoothstep(0.4,0.7,dot(o,Y))));" // the same colour, lighter or darker
-    " if(hud>0){float m=0;[unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++)m+=t5.SampleLevel(s,v.uv+float2(x,y)*8/size.xy,0).r;float b=0;[unroll]for(int q=-2;q<=2;q++)[unroll]for(int p=-2;p<=2;p++)b+=t5.SampleLevel(s,v.uv+float2(p,q)*36/size.xy,0).r;"
+    " [branch]if(hud>0){float m=0;[unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++)m+=t5.SampleLevel(s,v.uv+float2(x,y)*8/size.xy,0).r;float b=0;[unroll]for(int q=-2;q<=2;q++)[unroll]for(int p=-2;p<=2;p++)b+=t5.SampleLevel(s,v.uv+float2(p,q)*36/size.xy,0).r;"
     " float2 z=abs(v.uv-float2(0.5,0.54))/float2(0.22,0.42);float mid=1-smoothstep(0.85,1.1,max(z.x,z.y));" // the player in the middle is no HUD, however still it stands
     " k*=1-max(smoothstep(0.5,0.75,m/9),smoothstep(0.26,0.38,b/25))*(1-mid);}"
     " [branch]if(UI>0&&band(v.uv.y)>0){float u=ui(v.uv)*band(v.uv.y);if(UI>1)return float4(lerp(o,float3(1,0,0),u),1);k*=1-u;}"
-    " float ey=PX>0?dot(d,float3(0.2126,0.7152,0.0722)):fy;float3 ex=ey*(o+0.02)/(dot(o,float3(0.2126,0.7152,0.0722))+0.02)*(1-smoothstep(PA,PB,abs(ey)));"
+    " float ey=PX>0?dot(d,float3(0.2126,0.7152,0.0722)):fy;float3 ex=0;[branch]if(k>1){ex=ey*(o+0.02)/(dot(o,float3(0.2126,0.7152,0.0722))+0.02)*(1-smoothstep(PA,PB,abs(ey)));"
     " if(PX>1){float2 q=6/size.zw;float my=0;[unroll]for(int i=0;i<8;i++){float2 z;sincos(i*0.785398,z.y,z.x);my+=dot(t1.SampleLevel(s,v.uv+z*q,0).rgb,float3(0.2126,0.7152,0.0722));}my/=8;float cy=dot(o,float3(0.2126,0.7152,0.0722))-my;if(ey*cy<0)ex*=1-smoothstep(PF0,PF1,abs(cy));}"
-    " else if(PF1>0){float2 q=4/size.zw;float mf=0;[unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++)mf=max(mf,length(flow.SampleLevel(s,v.uv+float2(i,j)*q,0)));ex*=1-smoothstep(PF0,PF1,mf);}"
+    " else if(PF1>0){float2 q=4/size.zw;float mf=0;[unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++)mf=max(mf,length(flow.SampleLevel(s,v.uv+float2(i,j)*q,0)));ex*=1-smoothstep(PF0,PF1,mf);}}"
     // 12-21: above 100 only the fine detail goes further, as lighter or darker in the pixel's own colour, and not where it is large
     // (a moving shadow the network is late with); before, all of it doubled: shadows faded and turned greenish at 200
     " return float4(saturate(o+d*min(k,1)+ex*max(k-1,0)),1);}";
@@ -440,7 +479,7 @@ static ID3DBlob *compile(const char *entry, const char *target)
     release(e);
     return b;
 }
-static const ShaderName shader_names[] = {{"vs", "vs_5_0"}, {"vs_hold", "vs_5_0"}, {"hold", "ps_5_0"}, {"cum", "ps_5_0"}, {"low", "ps_5_0"}, {"uifind", "ps_5_0"}, {"uinear", "ps_5_0"}, {"uisum", "ps_5_0"}, {"acc", "ps_5_0"}, {"btw", "ps_5_0"}, {"btw2", "ps_5_0"}, {"bsel", "ps_5_0"}, {"bfill", "ps_5_0"}, {"lone", "ps_5_0"}, {"move", "ps_5_0"}, {"down", "ps_5_0"}, {"motion", "ps_5_0"}, {"msel", "ps_5_0"}, {"mix", "ps_5_0"}, {"guard", "ps_5_0"}, {"glow", "ps_5_0"}, {"glow1", "ps_5_0"}};
+static const ShaderName shader_names[] = {{"vs", "vs_5_0"}, {"vs_hold", "vs_5_0"}, {"hold", "ps_5_0"}, {"cum", "ps_5_0"}, {"low", "ps_5_0"}, {"lowb", "ps_5_0"}, {"pair", "ps_5_0"}, {"uifind", "ps_5_0"}, {"uinear", "ps_5_0"}, {"uisum", "ps_5_0"}, {"acc", "ps_5_0"}, {"btw", "ps_5_0"}, {"btw2", "ps_5_0"}, {"bsel", "ps_5_0"}, {"bfill", "ps_5_0"}, {"lone", "ps_5_0"}, {"move", "ps_5_0"}, {"down", "ps_5_0"}, {"motion", "ps_5_0"}, {"msel", "ps_5_0"}, {"mix", "ps_5_0"}, {"guard", "ps_5_0"}, {"glow", "ps_5_0"}, {"glow1", "ps_5_0"}};
 static ShaderSet shader_set(shader_names, compile);
 void nr_prepare() { shader_set.start(); }
 static bool shaders(ID3D11Device *d)
@@ -472,6 +511,8 @@ static bool shaders(ID3D11Device *d)
     ps_motion = pixel("motion");
     ps_msel = pixel("msel");
     ps_mix = pixel("mix");
+    ps_pair = pixel("pair");
+    ps_lowb = pixel("lowb");
     ps_guard = pixel("guard");
     ps_glow = pixel("glow");
     ps_glow1 = pixel("glow1");
@@ -482,7 +523,7 @@ static bool shaders(ID3D11Device *d)
     d->CreateSamplerState(&sd, &smp);
     D3D11_BUFFER_DESC b{64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     d->CreateBuffer(&b, nullptr, &cb);
-    return vs && vs_hold && ps_cum && ps_hold && ps_low && ps_ui && ps_uinear && ps_uisum && ps_acc && ps_btw && ps_btw2 && ps_bsel && ps_bfill && ps_lone && ps_move && ps_down && ps_motion && ps_mix && smp && cb;
+    return vs && vs_hold && ps_cum && ps_hold && ps_low && ps_ui && ps_uinear && ps_uisum && ps_acc && ps_btw && ps_btw2 && ps_bsel && ps_bfill && ps_lone && ps_move && ps_down && ps_motion && ps_mix && ps_pair && ps_lowb && smp && cb;
 }
 static bool shared(ID3D11Device *d, Shared &x, int w, int h, DXGI_FORMAT f)
 {
@@ -588,6 +629,10 @@ static void **import_slot(HMODULE m, const char *fn)
 }
 static std::string snippet_start(const std::wstring &file, const std::wstring &dir)
 {
+    const LONGLONG t0 = qpc();
+    const bool same = ours_unchanged(file);
+    logf("nr: the file %s (%.0f ms)", same ? "is the one that comes with Peussok" : "is changed: not opened", ms_of(qpc() - t0));
+    if (!same) return "the DLSS 5 file is not the one that comes with Peussok: install Peussok again";
     static HMODULE nvapi = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); // kept: the file's own FreeLibrary must not unload it
     if (!nvapi) return "NVAPI";
     HMODULE m = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -788,7 +833,7 @@ void nr_close()
     drop(in);
     drop(mv);
     drop(cmask);
-    for (Own *o : {&own_in, &own_mv, &cum[0], &cum[1], &cum[2], &prev_in, &guard_o, &bsel_o, &glow_o[0], &glow_o[1], &glow_m, &ui_o}) { release(o->r); release(o->s); release(o->t); }
+    for (Own *o : {&own_in, &own_mv, &cum[0], &cum[1], &cum[2], &prev_in, &guard_o, &bsel_o, &low_b, &pair_o, &glow_o[0], &glow_o[1], &glow_m, &ui_o}) { release(o->r); release(o->s); release(o->t); }
     for (Own &o : ui_k) { release(o.r); release(o.s); release(o.t); }
     share_on = false;
     for (auto &o : outs) drop(o);
@@ -814,7 +859,7 @@ std::string nr_stats()
     return t;
 }
 double nr_ms() { return ready ? took.get() : 0; }
-std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers)
+std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers, int model)
 {
     nr_close();
     if (nr_file().empty()) return "no runtime";
@@ -892,6 +937,7 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         mine(prev_in);
         ad.Format = ld.Format;
         mine(guard_o);
+        mine(pair_o);
         prev_ok = false;
         D3D11_TEXTURE2D_DESC sd = ad;
         ad.Width = (UINT)std::max(1, w / 4);
@@ -916,6 +962,12 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
             ad.Width = (UINT)std::max(1, nw / 4);
             ad.Height = (UINT)std::max(1, nh / 4);
             mine(bsel_o);
+            ad = whole;
+        }
+        {
+            const D3D11_TEXTURE2D_DESC whole = ad;
+            ad = ld;
+            mine(low_b);
             ad = whole;
         }
         for (auto &o : cum) mine(o);
@@ -957,9 +1009,20 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
             ui("CreationNodeMask", 1);
             ui("VisibilityNodeMask", 1);
             ui("DLSSNR.Enabled", 1);
-            static const unsigned preset = [] { char e[8]; return GetEnvironmentVariableA("PKAPP_NR_PRESET", e, sizeof e) ? (unsigned)atoi(e) : 0u; }(); // tests
-            ui("DLSSNR.Hint.Render.Preset", preset);
+            static const int preset_test = [] { char e[8]; return GetEnvironmentVariableA("PKAPP_NR_PRESET", e, sizeof e) ? atoi(e) : -1; }(); // tests
+            // 12-25: the file holds two networks. 0 (its own choice) and 2: the small one, 1: the big one (4K on a 5080: 2.0 and 3.5 ms)
+            const unsigned preset = preset_test >= 0 ? (unsigned)preset_test : model == 1 ? 1u : 0u;
+            put(params, SET_I, "DLSSNR.Hint.Render.Preset", (int)preset); // a signed number: as an unsigned one the network does not see it
             logf("nr: preset %u", preset);
+            if (GetEnvironmentVariableW(L"PKAPP_NR_SIZES", nullptr, 0)) // tests: every size said, nothing to scale
+            {
+                for (const char *n : {"DLSSNR.InputWidth", "DLSSNR.OutputWidth", "DLSSNR.Output.Width"}) ui(n, (unsigned)nw);
+                for (const char *n : {"DLSSNR.InputHeight", "DLSSNR.OutputHeight", "DLSSNR.Output.Height"}) ui(n, (unsigned)nh);
+                ui("DLSSNR.Upscaling", 0);
+                fl("DLSSNR.Scale", 1);
+                fl("DLSSNR.ScalingRatio", 1);
+                ui("PerfQualityValue", 1);
+            }
             ui("DLSSNR.Style", (unsigned)style);
             ui("DLSSNR.UseAutoMask", 1); // people are found by the network, so that their skin can be held back
             fl("DLSSNR.SkinStructureStrength", -1);
@@ -1053,7 +1116,7 @@ static void draw_pass(ID3D11DeviceContext *c, ID3D11PixelShader *p, ID3D11Render
 {
     const bool timed = prof.now && prof.n < 12 && prof.ts[2 * prof.n + 1];
     if (timed) { prof.ps[prof.n] = p; c->End(prof.ts[2 * prof.n]); }
-    ID3D11ShaderResourceView *none[9] = {};
+    ID3D11ShaderResourceView *none[10] = {};
     ID3D11RenderTargetView *nort = nullptr;
     D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1068,7 +1131,16 @@ static void draw_pass(ID3D11DeviceContext *c, ID3D11PixelShader *p, ID3D11Render
     c->Draw(3, 0);
     if (timed) c->End(prof.ts[2 * prof.n++ + 1]);
     c->OMSetRenderTargets(1, &nort, nullptr);
-    c->PSSetShaderResources(0, 9, none);
+    c->PSSetShaderResources(0, 10, none);
+}
+// The change over the full picture (t0 full, t1 small or made, t2 the change, ... as mix() reads them).
+static void mix_pass(ID3D11DeviceContext *c, ID3D11RenderTargetView *target, std::initializer_list<ID3D11ShaderResourceView *> in9)
+{
+    std::array<ID3D11ShaderResourceView *, 9> t;
+    std::copy(in9.begin(), in9.end(), t.begin());
+    draw_pass(c, ps_lowb, low_b.r, std::max(1, nw / 8), std::max(1, nh / 8), {t[6]});
+    draw_pass(c, ps_pair, pair_o.r, nw, nh, {nullptr, t[1], t[2]});
+    draw_pass(c, ps_mix, target, W, H, {t[0], t[1], t[2], t[3], t[4], t[5], low_b.s, t[7], t[8], pair_o.s});
 }
 static void find_glow(ID3D11DeviceContext *c, ID3D11ShaderResourceView *small, ID3D11ShaderResourceView *change)
 {
@@ -1116,7 +1188,7 @@ bool nr_between(ID3D11DeviceContext *c, ID3D11ShaderResourceView *made, ID3D11Re
         draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, made, acc_s[KEYS]});
         draw_pass(c, ps_uinear, ui_o.r, std::max(1, W / 4), std::max(1, H / 4), {made, nullptr, nullptr, nullptr, nullptr, nullptr, ui_k[a].s, ui_k[b].s});
         draw_pass(c, ps_uisum, ui_k[KEYS].r, std::max(1, W / 4), std::max(1, H / 4), {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ui_o.s});
-        draw_pass(c, ps_mix, target, W, H, {made, made, acc_s[KEYS], nullptr, mvk_s[b], hold_s[hold_turn], low_s, ui_k[KEYS].s, glow_o[glow_turn].s});
+        mix_pass(c, target, {made, made, acc_s[KEYS], nullptr, mvk_s[b], hold_s[hold_turn], low_s, ui_k[KEYS].s, glow_o[glow_turn].s});
         prof_end(c, "made");
     }
     ReleaseSRWLockExclusive(&lock);
@@ -1288,7 +1360,7 @@ static bool share(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D1
     draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, own_in.s, acc_s[key]});
     draw_pass(c, ps_ui, ui_o.r, std::max(1, W / 4), std::max(1, H / 4), {full});
     draw_pass(c, ps_uisum, ui_k[key].r, std::max(1, W / 4), std::max(1, H / 4), {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ui_o.s});
-    draw_pass(c, ps_mix, target, W, H, {full, own_in.s, acc_s[key], nullptr, own_mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
+    mix_pass(c, target, {full, own_in.s, acc_s[key], nullptr, own_mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
     InterlockedIncrement(&st_runs);
     since++;
     if (think_due) // nobody came by to start it (nothing is made): now
@@ -1330,7 +1402,7 @@ static bool settle(ID3D11DeviceContext4 *c)
     }
     find_glow(c, in.s, acc_s[key]);
     draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, in.s, acc_s[key]});
-    draw_pass(c, ps_mix, owed.target, W, H, {owed.full, in.s, acc_s[key], nullptr, mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
+    mix_pass(c, owed.target, {owed.full, in.s, acc_s[key], nullptr, mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
     acc_ok[key] = true;
     prof_end(c, "original");
     return true;
@@ -1442,7 +1514,7 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
             draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, in.s, acc_s[key]});
             draw_pass(c, ps_ui, ui_o.r, std::max(1, W / 4), std::max(1, H / 4), {full});
             draw_pass(c, ps_uisum, ui_k[key].r, std::max(1, W / 4), std::max(1, H / 4), {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ui_o.s});
-            draw_pass(c, ps_mix, target, W, H, {full, in.s, acc_s[key], nullptr, mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
+            mix_pass(c, target, {full, in.s, acc_s[key], nullptr, mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
         }
     }
     prof_end(c, "original");

@@ -65,6 +65,7 @@ std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
               get(fn_import, prefix + "_ctx_import") && get(fn_generate, prefix + "_ctx_generate") && get(fn_ctx_destroy, prefix + "_ctx_destroy") &&
               get(fn_error, m.family == FAMILY_RIFE ? "pk_gpu_bench_error" : prefix + "_error");
     fn_flow = nullptr;
+    fn_go = nullptr;
     fn_protect_want = nullptr; fn_protect = nullptr; fn_flow_size = nullptr; fn_import_flow = nullptr;
     if (m.family == FAMILY_RIFE)
     {
@@ -120,6 +121,9 @@ std::string Engine::open(const ModelInfo &m, int w, int h, int flow)
         vfg_ampere_prepare(); // RTX 30 (vfg_ampere.cpp); nothing on other cards
         void *(*c)(int, int, uint8_t *) = nullptr;
         if (get(c, prefix + "_ctx_create")) ctx = c(w, h, id);
+        void (*defer)(void *, int) = nullptr;
+        static const bool at_once = GetEnvironmentVariableW(L"PKAPP_VFG_ATONCE", nullptr, 0) != 0; // tests: as before
+        if (ctx && !at_once && get(defer, prefix + "_ctx_defer") && get(fn_go, prefix + "_ctx_go")) defer(ctx, 1);
         vfg_ampere_report();
     }
     else

@@ -14,6 +14,7 @@
 #include <map>
 #include <dwmapi.h>
 #include <atomic>
+#include "beauty.h"
 #include <cmath>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
@@ -117,11 +118,24 @@ static const char hud_src[] =
     "float held(float2 p){int2 c=clamp(int2(p),int2(0,0),int2(full)-1);if(useHud&&MapR[c])return 1;float w=0;"
     " if(useText){float b=BlockR.SampleLevel(lin,p/(float2(CW,CH)*4.0*STEP),0);if(b>0.0&&(Bits[min(c/(int)STEP,int2(DW,DH)-1)]&2u)){float3 d=abs(Prev[c].rgb-Org[c].rgb);w=b*saturate((0.10-max(d.r,max(d.g,d.b)))/0.05);}}"
     " if(fpad2.x>0.5)w=max(w,OvW.SampleLevel(lin,p/full,0));return w;}"
+    // 12-25: made pictures are softer than the originals (measured against left-out originals: 53-79% of their fine detail), and shown in turn with
+    // them the detail pumps. cs_detail: how much fine detail each 16x16 block has; cs_gain: how much a made picture lacks against the two originals
+    // around it at that place (0 where it has as much: still places, HUD); ps_compose adds that much, held near the colours around the pixel.
+    // Little of it on a strong edge: the thin lines a model leaves around someone who moves would stand out more.
+    "RWTexture2D<float> DetOut:register(u0);"
+    "[numthreads(8,8,1)]void cs_detail(uint3 id:SV_DispatchThreadID){uint w,h;DetOut.GetDimensions(w,h);if(id.x>=w||id.y>=h)return;uint sw,sh;Src.GetDimensions(sw,sh);int2 e=int2(sw,sh)-1;const float3 lw=float3(0.299,0.587,0.114);float n=0;"
+    " [unroll]for(int y=0;y<8;y++)[unroll]for(int x=0;x<8;x++){int2 q=min(int2(id.xy)*16+int2(x,y)*2+int2(y&1,0),e);float a=dot(Src[max(q-int2(1,0),0)].rgb+Src[min(q+int2(1,0),e)].rgb+Src[max(q-int2(0,1),0)].rgb+Src[min(q+int2(0,1),e)].rgb,lw)*0.25;n+=abs(dot(Src[q].rgb,lw)-a);}DetOut[id.xy]=n*(255.0/64.0);}"
+    "Texture2D<float> DetA:register(t0),DetB:register(t1),DetG:register(t2);"
+    "[numthreads(8,8,1)]void cs_gain(uint3 id:SV_DispatchThreadID){uint w,h;DetOut.GetDimensions(w,h);if(id.x>=w||id.y>=h)return;float a=0,g=0;"
+    " [unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++){int2 q=clamp(int2(id.xy)+int2(x,y),int2(0,0),int2(w,h)-1);a+=lerp(DetA[q],DetB[q],fx.x);g+=DetG[q];}a/=9;g/=9;DetOut[id.xy]=clamp(2.0*((a+0.15)/(g+0.15)-1.0),0.0,3.0);}"
+    "Texture2D<float> GainM:register(t16);"
+    "float3 even(int2 q,float2 p,float3 g){float k=GainM.SampleLevel(lin,p/full,0);if(k<0.03)return g;int2 e=int2(full)-1;float3 a=Gen[max(q-int2(1,0),0)].rgb,b=Gen[min(q+int2(1,0),e)].rgb,c=Gen[max(q-int2(0,1),0)].rgb,d=Gen[min(q+int2(0,1),e)].rgb;"
+    " float3 lo=min(g,min(min(a,b),min(c,d))),hi=max(g,max(max(a,b),max(c,d))),r=(hi-lo)*0.5;k*=1-0.85*smoothstep(0.06,0.25,max(r.r,max(r.g,r.b))*2);return saturate(clamp(g+k*(g-(a+b+c+d)*0.25),lo-r,hi+r));}"
     "float4 ps_compose(float4 p:SV_Position):SV_Target{int2 q=int2(p.xy);float pt=0;"
     // a replaced panel: before and after everything else, or the averages below would mix the old letters in again
     " if(popOpt.x>0.5){float2 l=p.xy-popBox.xy,h=popBox.zw-p.xy;if(popBox.x<=0)l.x=1e9;if(popBox.y<=0)l.y=1e9;if(popBox.z>=full.x)h.x=1e9;if(popBox.w>=full.y)h.y=1e9;"
     "  pt=saturate(min(min(l.x,l.y),min(h.x,h.y))/popOpt.y);if(popOpt.w>0.5&&pt>0)return float4(lerp(Org[q].rgb,float3(1,0.8,0),0.35),1);if(pt>=1)return float4(Org[q].rgb,1);}"
-    " if(useHud&&MapR[q])return float4(Org[q].rgb,1);float3 g=Gen[q].rgb;"
+    " if(useHud&&MapR[q])return float4(Org[q].rgb,1);float3 g=Gen[q].rgb;if(fx.w>0.5)g=even(q,p.xy,g);"
     // RIFE made this pixel from the older original at p+f.xy (share m) and the newer at p+f.zw. Where one of these lies on the HUD but
     // p does not, a piece of the HUD was dragged here: made again from the other one, or from the originals in place when both do.
     " if(popOpt.z>0.5){uint2 rs;Rf.GetDimensions(rs.x,rs.y);float2 u=p.xy/full;float hh=rs.y*0.5,y=clamp(u.y*hh,0.5,hh-0.5)/rs.y;float4 f=Rf.SampleLevel(lin,float2(u.x,y),0);"
@@ -295,12 +309,14 @@ static UINT64 fence_next, fence_of[INPUTS];
 static UINT64 fence_shown[INPUTS];
 static ID3D11VertexShader *vs_full, *vs_hud;
 static ID3D11PixelShader *ps_convert, *ps_compose;
-static ID3D11ComputeShader *cs_count, *cs_map, *cs_luma, *cs_bits, *cs_cell, *cs_act, *cs_block;
+static ID3D11ComputeShader *cs_count, *cs_map, *cs_luma, *cs_bits, *cs_cell, *cs_act, *cs_block, *cs_detail, *cs_gain;
 static ID3D11Buffer *cb_convert, *cb_hud, *cb_text, *cb_flags;
 // text protection: luma of the last two originals, what each pixel is (two, alternating), counts per cell, memory, blocks
 static struct Map { ID3D11Texture2D *t; ID3D11ShaderResourceView *s; ID3D11UnorderedAccessView *u; } t_luma[2], t_bits[2], t_cell, t_mem, t_act, t_block;
 static int text_turn, text_pairs, text_dw, text_dh;
 static Map o_luma[2], o_ema, o_ev, o_h, o_w;
+static Map det[INPUTS], det_made, det_gain; // even_detail
+static uint64_t det_id[INPUTS];
 static int ov_turn, ov_pairs, ov_w, ov_h;
 static unsigned ov_count;
 static ID3D11ComputeShader *cs_ov_luma, *cs_ov_map, *cs_ov_dh, *cs_ov_dv;
@@ -407,6 +423,9 @@ static std::wstring vfg_low_key()
 // 12-10 (user): =2 is the default for automatic; PKAPP_VFG_MIX=0 (the 1.1.7 automatic: high, low) or =1 for tests
 static int vfg_mix_kind() { static const int k = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_VFG_MIX", e, 4) && e[0] >= L'0' && e[0] <= L'2' ? e[0] - L'0' : 2; }(); return k; }
 static bool vfg_mix() { return vfg_mix_kind() != 0; }
+// 12-25 (user, after the delay table: high is 31 / 45 / 50 ms at 2x / 3x / 4x on a 5080, medium 23 / 31 / 33): automatic makes medium,
+// low when the card falls behind; high only when chosen by hand. PKAPP_VFG_AUTO_HIGH=1: high first, as from 1.1.7 to 12-25.
+static bool vfg_medium_top() { static const bool h = GetEnvironmentVariableW(L"PKAPP_VFG_AUTO_HIGH", nullptr, 0) > 0; return vfg_mix() && !h; }
 static bool vfg_mix_low; // two models: medium did not keep up either (4K 60 fps 2x on a 5080), low for the rest of the run
 // 12-11 (user: "가운데부터로 해줘"): a lower quality was remembered across starts (ini) and kept for the whole run: one heavy moment
 // (DLSS 5 on at 4x, or a menu at 60 fps: "high -> medium (23.5 ms for 16.7)") left every later start on medium, also with DLSS 5
@@ -418,10 +437,10 @@ static int vfg_fps_now() { return src_ms > 1 ? std::max(10, (int)std::lround(100
 static void vfg_lowered() { vfg_drop_fps = vfg_fps_now(); }
 static void vfg_try_high(const char *why)
 {
-    if (vfg_low_h < 0 && !vfg_mix_low) return;
-    vfg_low_h = -1;
+    if ((vfg_low_h < 0 || vfg_medium_top()) && !vfg_mix_low) return;
+    vfg_low_h = vfg_medium_top() ? H : -1;
     vfg_mix_low = false;
-    logf("engine: VFG quality automatic: high again (%s)", why);
+    logf("engine: VFG quality automatic: %s again (%s)", vfg_medium_top() ? "medium" : "high", why);
 }
 // 12-11 (user: "자동으로 높음에서 보통으로 내렸나? 그렇게 하지 말고 그냥 프쏙 홈에 보여 줘, 프레임에 보여 주지 말고"): automatic keeps
 // high; when it would have lowered, nothing is written over the picture: the home screen's VFG row says so (video_vfg_heavy_note).
@@ -447,6 +466,7 @@ static void vfg_heavy(const char *what, long long late, long long of)
 std::wstring video_vfg_floor_home()
 {
     if (tune.vfg_q != 3 || !vfg_floor_at || vfg_low_h != H || GetTickCount64() - vfg_floor_at > 600000) return {};
+    if (vfg_medium_top() && !vfg_mix_low) return {}; // medium is where it starts
     const bool low = !(vfg_mix() && !vfg_mix_low);
     return low ? tr(L"VFG 자동: 그래픽카드에 맞춰 낮음으로 만들어요", L"VFG Auto: Low, to keep up")
                : tr(L"VFG 자동: 그래픽카드에 맞춰 보통으로 만들어요", L"VFG Auto: Medium, to keep up");
@@ -455,6 +475,7 @@ std::wstring video_vfg_heavy_note()
 {
     // 12-12 (user: "안내가 너무 길고 ... 중복하는설명도 있고"): the row says "자동 · 지금 보통" in green already: only why, in one short line
     if (tune.vfg_q != 3) return {};
+    if (vfg_medium_top()) return vfg_floor_at && vfg_mix_low && vfg_low_h == H ? tr(L"\n그래픽카드가 보통을 못 따라가 낮췄어요", L"\nLowered: the card could not keep up with Medium") : L"";
     if (vfg_floor_at && vfg_low_h == H) return tr(L"\n그래픽카드가 높음을 못 따라가 낮췄어요", L"\nLowered: the card could not keep up with High");
     if (!vfg_heavy_n || GetTickCount64() - vfg_heavy_at > 600000) return {};
     return tr(L"\n높음이 무거운 장면이 있어요 · 끊기면 보통을 골라 보세요", L"\nHigh is heavy in places · if it stutters, choose Medium");
@@ -476,14 +497,14 @@ static int vfg_quality_now()
         if (sig >= 0 && now_sig != sig)
         {
             step_of[sig] = {vfg_low_h, vfg_mix_low, GetTickCount64()};
-            const bool lowered = vfg_low_h >= 0 || vfg_mix_low;
+            const bool lowered = (vfg_low_h >= 0 && !vfg_medium_top()) || vfg_mix_low;
             auto it = step_of.find(now_sig);
             auto part = [](long long v, int at, int bits) { return (v >> at) & ((1 << bits) - 1); };
             const bool heavier = part(now_sig, 8, 8) == part(sig, 8, 8) && part(now_sig, 0, 4) >= part(sig, 0, 4) && part(now_sig, 4, 1) >= part(sig, 4, 1) && part(now_sig, 5, 3) >= part(sig, 5, 3);
             if (retry_all) vfg_try_high("settings changed");
             else if (it != step_of.end() && GetTickCount64() - it->second.at < 600000)
             {
-                if (it->second.low_h != vfg_low_h || it->second.mix_low != vfg_mix_low) logf("engine: VFG quality automatic: as before with these settings (%s)", it->second.low_h >= 0 || it->second.mix_low ? "lowered" : "high");
+                if (it->second.low_h != vfg_low_h || it->second.mix_low != vfg_mix_low) logf("engine: VFG quality automatic: as before with these settings (%s)", (it->second.low_h >= 0 && !vfg_medium_top()) || it->second.mix_low ? "lowered" : vfg_medium_top() ? "medium" : "high");
                 vfg_low_h = it->second.low_h;
                 vfg_mix_low = it->second.mix_low;
             }
@@ -493,6 +514,7 @@ static int vfg_quality_now()
         }
         sig = now_sig;
     }
+    if (vfg_medium_top() && vfg_low_h != H) { vfg_low_h = H; vfg_mix_low = false; } // the start, or another picture size: medium is tried anew
     if (vfg_low_h == H) return vfg_mix() && !vfg_mix_low ? 1 : 0;
     static std::wstring last_key;
     static bool last_low;
@@ -501,7 +523,7 @@ static int vfg_quality_now()
     return last_low ? (vfg_mix() && !vfg_mix_low ? 1 : 0) : 2;
 }
 int video_engine_vfgq() { return engine_vfgq; } // 12-12: the benchmark waits for the quality it asked for
-const wchar_t *video_vfg_auto_now() { return tune.vfg_q == 3 ? (vfg_low_h == H ? (vfg_mix() && !vfg_mix_low ? L"medium" : L"low") : L"high") : nullptr; }
+const wchar_t *video_vfg_auto_now() { return tune.vfg_q == 3 ? (vfg_low_h == H || vfg_medium_top() ? (vfg_mix() && !vfg_mix_low ? L"medium" : L"low") : L"high") : nullptr; }
 static int flow_level, flow_user, flow_n;
 static double flow_ms;
 static ULONGLONG flow_since;
@@ -709,6 +731,11 @@ static bool wait_converted(int slot, UINT64 value = 0);
 // just after that flip.
 static bool gap_off = GetEnvironmentVariableW(L"PKAPP_NO_GAP", nullptr, 0) != 0;
 static double gap_waited; // ms, for the pair statistics (PKAPP_STATS)
+// 12-28: all of them, the worker thread only. A wait for a flip is our own choice, not work: counted as work, RIFE 4.15 lite at 4K was
+// 3.6 or 5.5 ms in the benchmark (score 952-1341 on the same card), its motion size 1/4 or 1/8 from run to run, and in a game the
+// automatic size could go down on a card that was fast enough. PKAPP_GAP_IN=1 (tests): as before.
+static double gap_sum;
+static double gap_since(double from) { static const bool in = GetEnvironmentVariableW(L"PKAPP_GAP_IN", nullptr, 0) != 0; return in ? 0 : gap_sum - from; }
 static void flip_gap(double need_ms)
 {
     if (gap_off) return;
@@ -729,6 +756,7 @@ static void flip_gap(double need_ms)
         if (!next || next - now > ticks_of(need_ms + 0.5)) return;
         wait_until(next + ticks_of(0.7));
         gap_waited += ms_of(qpc() - now);
+        gap_sum += ms_of(qpc() - now);
     }
 }
 // phase: where between the two originals a made picture lies (for the motion statistics: the game's moment it shows, taken as
@@ -954,7 +982,7 @@ static void free_input()
     release(hud_map);
     stream.buffer = -1;
     known_count = 0;
-    for (Map *x : {&t_luma[0], &t_luma[1], &t_bits[0], &t_bits[1], &t_cell, &t_mem, &t_act, &t_block, &o_luma[0], &o_luma[1], &o_ema, &o_ev, &o_h, &o_w}) { release(x->s); release(x->u); release(x->t); }
+    for (Map *x : {&t_luma[0], &t_luma[1], &t_bits[0], &t_bits[1], &t_cell, &t_mem, &t_act, &t_block, &o_luma[0], &o_luma[1], &o_ema, &o_ev, &o_h, &o_w, &det[0], &det[1], &det[2], &det_made, &det_gain}) { release(x->s); release(x->u); release(x->t); }
     ov_pairs = 0;
     ov_count = 0;
     hud_sources = 0;
@@ -1051,6 +1079,11 @@ static bool make_input(const VideoFormat &f)
         for (auto &x : o_luma) fine = fine && make_map(x, ov_w, ov_h, DXGI_FORMAT_R8_UNORM);
         fine = fine && make_map(o_ema, ov_w, ov_h, DXGI_FORMAT_R32_FLOAT) && make_map(o_ev, ov_w, ov_h, DXGI_FORMAT_R32_UINT) && make_map(o_h, ov_w, ov_h, DXGI_FORMAT_R8_UNORM) && make_map(o_w, ov_w, ov_h, DXGI_FORMAT_R8_UNORM);
         if (!fine) logf("overlay: maps not made");
+        fine = true;
+        for (auto &x : det) fine = fine && make_map(x, (W + 15) / 16, (H + 15) / 16, DXGI_FORMAT_R16_FLOAT);
+        fine = fine && make_map(det_made, (W + 15) / 16, (H + 15) / 16, DXGI_FORMAT_R16_FLOAT) && make_map(det_gain, (W + 15) / 16, (H + 15) / 16, DXGI_FORMAT_R16_FLOAT);
+        if (!fine) { logf("detail: maps not made"); release(det_gain.u); }
+        for (auto &x : det_id) x = 0;
     }
     for (auto &x : t_bits) ok = ok && make_map(x, (int)dw, (int)dh, DXGI_FORMAT_R8_UINT);
     ok = ok && make_map(t_cell, (int)cw, (int)ch, DXGI_FORMAT_R8G8B8A8_UINT) && make_map(t_mem, (int)cw, (int)ch, DXGI_FORMAT_R32_UINT) && make_map(t_act, (int)cw, (int)ch, DXGI_FORMAT_R8_UINT) && make_map(t_block, (int)cw, (int)ch, DXGI_FORMAT_R8_UNORM);
@@ -1213,6 +1246,86 @@ static double pan_ratio(const std::vector<uint8_t> &a, const std::vector<uint8_t
             best = std::min(best, s);
         }
     return zero > 0.5 ? best / zero : 1;
+}
+// 12-27 (user recording, a club): lights that go on or off at once change the picture as much as a cut does, so 302 times in 23 minutes no
+// picture was made there and the game stood for 42-55 ms. The outlines stay where they are: both pictures 240 x 135, each point over its
+// own surroundings, the edges of that, compared in 8 x 4 parts (without the top and bottom eighth or more: black bars, map, subtitles).
+// The middle one of the 32: 63 real cuts 0.17 at most, 310 of 374 light changes over 0.25. 0.3 ms, only when a cut was found.
+static double outline_match(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
+{
+    const bool small = W >= 256 && H >= 128 && a.size() == (size_t)(W / 8) * (H / 8) * 4;
+    const int rows = small ? H / 8 : fmt.h / 8, sw = small ? W / 8 : fmt.w;
+    const int gw = 240, gh = std::min(135, rows);
+    if (a.size() != b.size() || a.empty() || rows < 80 || sw < gw) return 0;
+    const size_t line = a.size() / (size_t)rows;
+    const int bpp = (int)(line / (size_t)sw);
+    if (bpp < 1) return 0;
+    const int off = small || fmt.pixel == Pixel::bgra || fmt.pixel == Pixel::bgr24 || fmt.pixel == Pixel::uyvy || fmt.pixel == Pixel::p010 ? 1 : 0;
+    const int y0 = gh / 8, y1 = gh * 4 / 5, h = y1 - y0;
+    static std::vector<float> g, t, u, e[2];
+    const size_t n = (size_t)gw * h;
+    g.resize(n); t.resize(n); u.resize(n);
+    // two box means one after the other: close to a round (Gaussian) one
+    auto blur = [&](std::vector<float> &v, int r) {
+        for (int pass = 0; pass < 2; pass++)
+        {
+            for (int y = 0; y < h; y++)
+            {
+                const float *p = &v[(size_t)y * gw];
+                float *q = &t[(size_t)y * gw], s = 0;
+                for (int x = -r; x <= r; x++) s += p[std::min(std::max(x, 0), gw - 1)];
+                for (int x = 0; x < gw; x++) { q[x] = s / (2 * r + 1); s += p[std::min(x + r + 1, gw - 1)] - p[std::max(x - r, 0)]; }
+            }
+            for (int x = 0; x < gw; x++) u[x] = 0;
+            for (int y = -r; y <= r; y++) { const float *p = &t[(size_t)std::min(std::max(y, 0), h - 1) * gw]; for (int x = 0; x < gw; x++) u[x] += p[x]; }
+            for (int y = 0; y < h; y++)
+            {
+                const float *in = &t[(size_t)std::min(y + r + 1, h - 1) * gw], *out = &t[(size_t)std::max(y - r, 0) * gw];
+                float *q = &v[(size_t)y * gw];
+                for (int x = 0; x < gw; x++) { q[x] = u[x] / (2 * r + 1); u[x] += in[x] - out[x]; }
+            }
+        }
+    };
+    for (int k = 0; k < 2; k++)
+    {
+        const std::vector<uint8_t> &d = k ? b : a;
+        for (int y = 0; y < h; y++)
+        {
+            const int r0 = (y + y0) * rows / gh, r1 = std::max(r0 + 1, (y + y0 + 1) * rows / gh);
+            for (int x = 0; x < gw; x++)
+            {
+                const int x0 = x * sw / gw, x1 = std::max(x0 + 1, (x + 1) * sw / gw), step = std::max(1, (x1 - x0) / 4);
+                unsigned s = 0, m = 0;
+                for (int r = r0; r < r1; r++) for (int i = x0; i < x1; i += step, m++) s += d[line * (size_t)r + (size_t)i * bpp + off];
+                g[(size_t)y * gw + x] = (float)s / m;
+            }
+        }
+        e[k] = g;
+        blur(e[k], 3);
+        for (size_t i = 0; i < n; i++) g[i] = (g[i] + 6) / (e[k][i] + 6);
+        for (int y = 0; y < h; y++)
+        {
+            const float *p = &g[(size_t)std::max(y - 1, 0) * gw], *q = &g[(size_t)y * gw], *r = &g[(size_t)std::min(y + 1, h - 1) * gw];
+            for (int x = 0; x < gw; x++)
+            {
+                const int l = std::max(x - 1, 0), m = std::min(x + 1, gw - 1);
+                const float dx = p[m] + 2 * q[m] + r[m] - p[l] - 2 * q[l] - r[l], dy = r[l] + 2 * r[x] + r[m] - p[l] - 2 * p[x] - p[m];
+                e[k][(size_t)y * gw + x] = sqrtf(dx * dx + dy * dy);
+            }
+        }
+        blur(e[k], 1);
+    }
+    float part[32];
+    for (int k = 0; k < 32; k++)
+    {
+        const int ya = h * (k / 8) / 4, yb = h * (k / 8 + 1) / 4, xa = gw * (k % 8) / 8, xb = gw * (k % 8 + 1) / 8;
+        double sa = 0, sb = 0, aa = 0, bb = 0, ab = 0, m = (yb - ya) * (xb - xa);
+        for (int y = ya; y < yb; y++) for (int x = xa; x < xb; x++) { const double p = e[0][(size_t)y * gw + x], q = e[1][(size_t)y * gw + x]; sa += p; sb += q; aa += p * p; bb += q * q; ab += p * q; }
+        const double va = aa / m - sa * sa / m / m, vb = bb / m - sb * sb / m / m;
+        part[k] = va < 1e-6 || vb < 1e-6 ? 0.f : (float)((ab / m - sa * sb / m / m) / sqrt(va * vb)); // an even part (black, fog) tells nothing: 0
+    }
+    std::sort(part, part + 32);
+    return (part[15] + part[16]) * 0.5;
 }
 // 1.0.4 (12-03): the second largest of 8 x 8 parts. A person running over a still background changes little of the whole
 // picture (sample_difference stays low) but much of one part; DLSS FG lays such a person over itself twice (user report)
@@ -1657,6 +1770,28 @@ static NrStep nr_step_of()
 // Skin, 0 to 100: how young. 0: all the structure the network gives people. More: less of it, and the skin is smoothed as well.
 static float nr_skin_of() { return std::max(0.f, 1.f - (float)tune.nr_skin / 50.f * 0.7f); }
 static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0, nr_every_now}; }
+// 12-25: DLSS 5 against the picture without it: the left half of `to` is the plain one again, a white line between. Inside gl.
+static void split_line(int to)
+{
+    ID3D11DeviceContext1 *c1 = nullptr;
+    if (!rtv[to] || FAILED(ctx->QueryInterface(IID_PPV_ARGS(&c1)))) return;
+    const LONG half = std::max(2L, (LONG)W / 1280);
+    const float white[4] = {1, 1, 1, 1};
+    D3D11_RECT r = {W / 2 - half, 0, W / 2 + half, H};
+    c1->ClearView(rtv[to], white, &r, 1);
+    c1->Release();
+}
+static void split_half(int to, int plain)
+{
+    static const bool test = GetEnvironmentVariableW(L"PKAPP_NR_SPLIT", nullptr, 0) && InterlockedExchange(&tune.nr_split, 1) == 0; // tests
+    (void)test;
+    if (!tune.nr_split) return;
+    D3D11_BOX b = {0, 0, 0, (UINT)(W / 2), (UINT)H, 1};
+    ctx->CopySubresourceRegion(tex[to], 0, 0, 0, 0, tex[plain], 0, &b);
+    split_line(to);
+}
+// 12-27: the face filter over what DLSS 5 drew into picture i. Inside gl.
+static void beauty_on(int i) { if (tune.nr_beauty > 0 && rtv[i]) beauty_draw(ctx, rtv[i], srvTex[i], W, H, (float)tune.nr_beauty / 100.f, tune.nr_men != 0); }
 // A made picture between the originals a and b, with what the network changed in both: the model never sees that, so made pictures and
 // originals differ no more than without it. Worker.
 static bool nr_will(int a, int b) { return have_nr && raw_used[raw_of(a)] && (nr_owed == b || raw_used[raw_of(b)]); }
@@ -1667,6 +1802,8 @@ static void nr_settle_now() // inside gl
     if (nr_settle(ctx4))
     {
         raw_used[raw_of(s)] = true;
+        beauty_on(NRO0 + raw_of(s));
+        if (s < INPUTS) split_half(NRO0 + raw_of(s), s);
         InterlockedIncrement(&nr_good);
         if (fence && s < INPUTS) ctx4->Signal(fence, fence_shown[s] = ++fence_next);
         ctx->Flush();
@@ -1706,6 +1843,7 @@ static int nr_finish(int t, int a, int b, float f, UINT64 owe = 0)
     // 12-25: 60 -> 240 fps on the 5080: 212-229 pictures a second the simple way, 182-207 with the better one (the card was full)
     look.light = src_ms > 0 && src_ms / std::max(2, (int)mult_now) < 5.0;
     bool ok = have_nr && rtv[NRM0 + turn] && nr_between(ctx, srvTex[t], rtv[NRM0 + turn], raw_of(a), raw_of(b), f, tune.hud && hud_sources >= 31, look);
+    if (ok) { beauty_on(NRM0 + turn); split_half(NRM0 + turn, t); }
     UINT64 mark = ok ? gpu_mark() : 0;
     ReleaseSRWLockExclusive(&gl.l);
     LONGLONG w0 = qpc();
@@ -1821,7 +1959,9 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
         nr_fed_slot = slot;
         if (extra_ready()) motion = extra_motion(&mw, &mh);
     }
+    if (tune.nr_beauty > 0) beauty_see(ctx, srvTex[slot], W, H, reset);
     raw_used[k] = nr_run(ctx4, srvTex[slot], motion, mw, mh, tune.hud && hud_sources >= 31 ? s_map : nullptr, rtv[NRO0 + k], reset || !motion, nr_look(), k, !before && slot < INPUTS && nr_late_ok());
+    if (raw_used[k] && !nr_owes()) { beauty_on(NRO0 + k); split_half(NRO0 + k, slot); }
     if (raw_used[k] && nr_owes()) { raw_used[k] = false; nr_owed = slot; }
     if (raw_used[k]) InterlockedIncrement(&nr_good);
     if (raw_used[k] && before)
@@ -2322,7 +2462,17 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         const bool jump_cut = jump && !new_shot && !turn && !again;
         if (jump && !new_shot && again && d <= level) turn = true; // goes on as a new shot, like a turn
         cut = (d > level && !turn) || jump_cut;
+        // 12-27: the lights changed, the scene did not: pictures are made as in a new shot
+        static const double flash_min = [] { wchar_t e[16]; return GetEnvironmentVariableW(L"PKAPP_FLASH", e, 16) ? _wtof(e) : 0.25; }(); // tests: 9 = as before
+        if (cut && flash_min < 2)
+        {
+            const LONGLONG t0 = qpc();
+            const double same_place = outline_match(sample_of[slot], sample_of[cur]);
+            if (same_place > flash_min) { cut = 0; turn = true; }
+            logf("video: %s (d %.1f, outlines %.2f, %.1f ms)", cut ? "a cut" : "only the lights, not a cut", d, same_place, ms_of(qpc() - t0));
+        }
         if (jump) jump_at = tq;
+        if (cut && !nr_reset) beauty_cut();
         if (cut || turn) new_shot = true;
         else if (!jump && !same) new_shot = false;
         if (!same) usual = 0.9 * usual + 0.1 * std::min(d, 2 * usual + 1);
@@ -2447,7 +2597,9 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     bool fix = repair_on() && extra_both_ready();
     const bool ov = ov_mode() && ov_pairs >= 1 && o_w.s;
     const bool drag = rf_now && rf_s && (hud || text || ov);
-    if (!hud && !text && !fix && !ov && !pop_rule) return false;
+    const bool tight = src_ms > 0 && src_ms / std::max(2, (int)mult_now) < 5.0; // 60 -> 240 fps: no time to spare (227 against 231 pictures a second)
+    const bool even = tune.even_detail && !tune.sharpen_made && !tight && cs_detail && cs_gain && det_gain.u && older >= 0 && older < INPUTS && original >= 0 && original < INPUTS;
+    if (!hud && !text && !fix && !ov && !pop_rule && !even) return false;
     AcquireSRWLockExclusive(&gl.l);
     D3D11_VIEWPORT vp = {0, 0, (float)W, (float)H, 0, 1};
     ID3D11ShaderResourceView *fm = nullptr, *fw = nullptr;
@@ -2467,9 +2619,33 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     ID3D11ShaderResourceView *hm[2] = {};
     const bool spare = fix && !fix_hud && fam == FAMILY_VFG && hudlayer_pair(ids[older], original, ids[original]) && (hm[0] = hudlayer_mask(older)) && (hm[1] = hudlayer_mask(original));
     static const bool ov_again = [] { wchar_t v[4]; return !(GetEnvironmentVariableW(L"PKAPP_OV_AGAIN", v, 4) && v[0] == L'0'); }();
-    struct { UINT hud, text, fix, clamp; float w, h, pad2[2], fx[4], pop[4], opt[4]; } flags = {hud, text, fix, clamp_mode, (float)W, (float)H, {ov ? (float)ov_mode() : 0.f, ov_agree() ? 1.f : 0.f}, {at, fam == FAMILY_VFG && hudlayer_pair(ids[older], original, ids[original]) ? ov_far : 0.3f, spare ? fix_show ? 2.f : 1.f : 0.f, 0}, {(float)pop_box[0], (float)pop_box[1], (float)pop_box[2], (float)pop_box[3]}, {pop_rule ? 1.f : 0.f, std::max(2.f, 2.5f * W / 960), drag ? 1.f : 0.f, rife_protect_mode() == 2 ? 1.f : 0.f}};
+    struct { UINT hud, text, fix, clamp; float w, h, pad2[2], fx[4], pop[4], opt[4]; } flags = {hud, text, fix, clamp_mode, (float)W, (float)H, {ov ? (float)ov_mode() : 0.f, ov_agree() ? 1.f : 0.f}, {at, fam == FAMILY_VFG && hudlayer_pair(ids[older], original, ids[original]) ? ov_far : 0.3f, spare ? fix_show ? 2.f : 1.f : 0.f, even ? 1.f : 0.f}, {(float)pop_box[0], (float)pop_box[1], (float)pop_box[2], (float)pop_box[3]}, {pop_rule ? 1.f : 0.f, std::max(2.f, 2.5f * W / 960), drag ? 1.f : 0.f, rife_protect_mode() == 2 ? 1.f : 0.f}};
     ID3D11Buffer *cb[2] = {cb_text, cb_flags};
     ctx->UpdateSubresource(cb_flags, 0, nullptr, &flags, 0, 0);
+    if (even)
+    {
+        const UINT gx = ((UINT)(W + 15) / 16 + 7) / 8, gy = ((UINT)(H + 15) / 16 + 7) / 8;
+        ID3D11ShaderResourceView *no3[3] = {};
+        ID3D11UnorderedAccessView *nou = nullptr;
+        ctx->CSSetShader(cs_detail, nullptr, 0);
+        auto look = [&](int t, Map &m) {
+            ctx->CSSetShaderResources(0, 1, &srvTex[t]);
+            ctx->CSSetUnorderedAccessViews(0, 1, &m.u, nullptr);
+            ctx->Dispatch(gx, gy, 1);
+        };
+        for (int t : {older, original}) if (det_id[t] != ids[t] || !ids[t]) { look(t, det[t]); det_id[t] = ids[t]; }
+        look(made, det_made);
+        ctx->CSSetUnorderedAccessViews(0, 1, &nou, nullptr);
+        ID3D11ShaderResourceView *three[3] = {det[older].s, det[original].s, det_made.s};
+        ctx->CSSetShader(cs_gain, nullptr, 0);
+        ctx->CSSetConstantBuffers(2, 1, &cb_flags);
+        ctx->CSSetShaderResources(0, 3, three);
+        ctx->CSSetUnorderedAccessViews(0, 1, &det_gain.u, nullptr);
+        ctx->Dispatch(gx, gy, 1);
+        ctx->CSSetUnorderedAccessViews(0, 1, &nou, nullptr);
+        ctx->CSSetShaderResources(0, 3, no3);
+        ctx->PSSetShaderResources(16, 1, &det_gain.s);
+    }
     ctx->PSSetConstantBuffers(1, 2, cb);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs_hud, nullptr, 0);
@@ -2489,7 +2665,9 @@ static bool compose(int target, int made, int older, int original, UINT64 *later
     if (ov) ctx->PSSetShaderResources(12, 1, none);
     if (drag) ctx->PSSetShaderResources(13, 1, none);
     if (spare) ctx->PSSetShaderResources(14, 2, none);
+    if (even) ctx->PSSetShaderResources(16, 1, none);
     if (ov_again && fam == FAMILY_VFG) hudlayer_paste(ctx, rtv[target], older, ids[older], original, ids[original], srvTex[older], srvTex[original], at, true); // the icons that move, whole again
+    if (tune.nr_split && tune.nr_order == 1 && nr_wanted() && have_nr) split_line(target);
     UINT64 mark = gpu_mark();
     ReleaseSRWLockExclusive(&gl.l);
     if (later && mark) { *later = mark; return true; }
@@ -2628,7 +2806,7 @@ static int game_count(const Job &j)
     // 12-03: 2x too, where the engine makes a picture at any moment (VFG, RIFE) and the 3x/4x pictures are there (have_multi):
     // replay at 25-29 fps, a 50 ms pair had one picture in its middle (25 ms steps among 16.7 ones); now two, 16.7 ms apart.
     // 12-03: only for a game around 30 (pairs of two scans): with the usual pair taken for one scan (35 fps) a 33 ms pair of 2x got 4.
-    const bool two_ok = j.m == 2 && have_multi && engine_multi && multi2_wanted() && base > 1.5 * scan;
+    const bool two_ok = j.m == 2 && !bench_running /* 12-28: a 2x row of the benchmark is one picture a pair; with two its time doubled now and then (RIFE lite 4.8 / 8.4 ms) */ && have_multi && engine_multi && multi2_wanted() && base > 1.5 * scan;
     { static int said; if (j.m == 2 && pair > 45 && said < 4) { said++; logf("gametime: 2x long pair %.1f: multi %d/%d wanted %d off %d family %d src %.1f", pair, (int)have_multi, (int)engine_multi, (int)multi2_wanted(), (int)multi2_off, engine_family(), src_ms); } }
     if (ct_mode() < 2 || (j.m != 4 && j.m != 3 && !two_ok) || engine_family() == FAMILY_DLSSG || scan > 20) return j.m; // DLSS FG makes only 1/m 2/m...
     // night sweep: DLSS 5 at full size with 4x (and size 2 with 5 layers) did not keep up: pictures were left out at random
@@ -3145,7 +3323,7 @@ static void flow_check(double took)
         logf("engine: RIFE motion size 1/%d", level == 1 ? 2 : level == 2 ? 4 : 8);
     };
     wchar_t key[40];
-    swprintf(key, 40, L"rife_auto_%d_%d", engine_model, H);
+    swprintf(key, 40, L"rife_auto2_%d_%d", engine_model, H);
     if (user != flow_user) { flow_user = user; set(user ? user : std::max(flow_base(engine_model), ini_int(key, 1))); return; }
     if (user || ++flow_n <= 5) return;
     if (flow_n == 6) { flow_ms = took; flow_since = GetTickCount64(); }
@@ -3601,7 +3779,8 @@ static DWORD WINAPI worker_main(void *)
                 if (warm && was_want && !want) warm_pair = j.ida; // the first pair after VFG: VFG once more (DLSS FG is fed)
                 was_want = want;
                 use_alt = want || (warm && warm_pair == j.ida);
-                if (alt_too_heavy() || alt_paused()) use_alt = false; // 1.1.0: a slow card with a fast game or DLSS 5 (see alt_too_heavy)
+                if (bench_alone) use_alt = false; // 12-28: the timing for the score is DLSS FG alone (VFG went off and on by itself: 1.7 or 3.8 ms, score 929-1885 on the same card); the table and what is recommended stay as in a game
+                else if (alt_too_heavy() || alt_paused()) use_alt = false; // 1.1.0: a slow card with a fast game or DLSS 5 (see alt_too_heavy)
                 static const bool stats = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
                 static int n, by; static LONGLONG said;
                 n++; by += use_alt;
@@ -3612,6 +3791,7 @@ static DWORD WINAPI worker_main(void *)
             {
                 tried = true;
                 LONGLONG t0 = qpc(), first = 0, step = 0;
+                const double gap0 = gap_sum;
                 const int gc_two = j.m == 2 ? game_count(j) : 0; // 12-03: 2x, a long pair may get two pictures (the 3x/4x way below)
                 if (j.m > 2 || gc_two > 2)
                 {
@@ -3723,11 +3903,12 @@ static DWORD WINAPI worker_main(void *)
                         if (gt && i > 1) ct_late = std::max(ct_late, ms_of(now - first - step * (i - 1)) + 0.5); // 1.0.5: ready after its moment
                         if (gt && first + step * (i - 1) < now - ticks_of(3.0)) ct_lost = true;
                         if (!skip && !(gt && first + step * (i - 1) < now - ticks_of(3.0))) post(show, 1, first + step * (i - 1), j.arrival, j.idb * 2 - 1, ph);
+                        if (i == 1) (use_alt ? alt : engine).go(); // 12-25: the next one, now that the first is finished (it waited 1.5 ms behind it)
                         if (i == 1 && nr_owed == j.b) { AcquireSRWLockExclusive(&gl.l); nr_think(ctx4); ctx->Flush(); ReleaseSRWLockExclusive(&gl.l); }
                     }
                     num.generate.add(ms_of(qpc() - t0));
                     // 12-12 (3070 18th): the benchmark's 3x / 4x runs logged gen=0.00 (no sample here); a made picture's share of the pair
-                    if (bench_on && bench_n < BENCH_MAX) { bench_sample[bench_n] = {0.0f, (float)(ms_of(qpc() - t0) / std::max(1, (int)mk - 1)), (float)ms_of(qpc() - j.arrival)}; InterlockedIncrement(&bench_n); }
+                    if (bench_on && bench_n < BENCH_MAX) { bench_sample[bench_n] = {0.0f, (float)((ms_of(qpc() - t0) - gap_since(gap0)) / std::max(1, (int)mk - 1)), (float)(ms_of(qpc() - j.arrival) - gap_since(gap0))}; InterlockedIncrement(&bench_n); }
                     { // PKAPP_STATS: where the time of a 3x/4x pair goes
                         static const bool on = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
                         static LONGLONG said; static double tot, mk_sum, gaps; static int pairs;
@@ -3751,7 +3932,7 @@ static DWORD WINAPI worker_main(void *)
                         last_due = orig;
                         ct_prev = gt ? ct_cur : on_card_clock(j.arrival);
                         ct_expect = gt ? orig + step + ticks_of(1.0) : 0;
-                        flow_check(ms_of(qpc() - j.arrival));
+                        flow_check(ms_of(qpc() - j.arrival) - (engine_family() == FAMILY_RIFE ? gap_since(gap0) : 0.0));
                         predict(j); // 1.0.5: so that the next original can start early (3x, 4x)
                     }
                 }
@@ -3759,6 +3940,7 @@ static DWORD WINAPI worker_main(void *)
                 {
                     made = true;
                     LONGLONG t1 = qpc();
+                    const double gap_made = gap_since(gap0);
                     num.generate.add(ms_of(t1 - t0));
                     engine_ms = 0.9 * engine_ms + 0.1 * std::min(50.0, gap2() && last_engine_wall > 0 ? last_engine_wall : ms_of(t1 - t0));
                     int show = OUT0 + j.out;
@@ -3796,7 +3978,7 @@ static DWORD WINAPI worker_main(void *)
                             ct_expect = gc2 > 0 ? orig + st + ticks_of(1.0) : 0;
                             if (how == EARLY_COMPLETE) predict(j);
                         }
-                        flow_check(ms_of(t1 - t0) + 0.5);
+                        flow_check(ms_of(t1 - t0) + 0.5 - (engine_family() == FAMILY_RIFE ? gap_made : 0.0));
                         j.early = false; // done
                     }
                     else
@@ -3810,7 +3992,7 @@ static DWORD WINAPI worker_main(void *)
                     LONGLONG now = qpc();
                     num.hud.add(ms_of(now - t1));
                     num.made.add(ms_of(now - j.arrival));
-                    if (bench_on && bench_n < BENCH_MAX) { bench_sample[bench_n] = {(float)ready_ms, (float)ms_of(t1 - t0), (float)ms_of(now - j.arrival)}; InterlockedIncrement(&bench_n); }
+                    if (bench_on && bench_n < BENCH_MAX) { bench_sample[bench_n] = {(float)ready_ms, (float)(ms_of(t1 - t0) - gap_made), (float)(ms_of(now - j.arrival) - gap_since(gap0))}; InterlockedIncrement(&bench_n); }
                     lead(ms_of(now - j.arrival));
                     LONGLONG want = j.arrival + ticks_of(lead_ms), mid = std::max(want, now), half = ticks_of(src_ms * 0.5);
                     if (last_due && mid < last_due + ticks_of(gap_after_original())) mid = last_due + ticks_of(gap_after_original());
@@ -3828,7 +4010,7 @@ static DWORD WINAPI worker_main(void *)
                     last_due = orig;
                     ct_prev = gc2 > 0 ? ct_cur : on_card_clock(j.arrival);
                     ct_expect = gc2 > 0 ? orig + st + ticks_of(1.0) : 0;
-                    flow_check(j.early ? ms_of(qpc() - t0) : ms_of(qpc() - j.arrival));
+                    flow_check((j.early ? ms_of(qpc() - t0) : ms_of(qpc() - j.arrival)) - (engine_family() == FAMILY_RIFE ? gap_since(gap0) : 0.0));
                     predict(j);
                     }
                     else if (how == EARLY_ORIGINAL) { LONGLONG now = qpc(); post(j.b, 0, now, j.arrival, j.idb * 2); last_due = now; ct_prev = on_card_clock(j.arrival); ct_expect = 0; }
@@ -3898,11 +4080,11 @@ static DWORD WINAPI setup_main(void *)
         int want = tune.model, w = W, h = H;
         if (w <= 0 || !tex[0]) continue;
         { // the trial of DLSS 5
-            static int nw, nh, ns = -1, nl = -1, nk = -1, nc = -1, again;
+            static int nw, nh, ns = -1, nl = -1, nk = -1, nc = -1, nm = -1, again;
             static bool was, trying;
             bool asked = tune.nr && (!bench_running || bench_nr);
             int lines = tune.nr_size == 0 ? 720 : tune.nr_size == 1 ? 1080 : 4320;
-            bool other = nw != w || nh != h || ns != tune.nr_style || nl != lines || nk != nr_step_of().layers || nc != nr_choice();
+            bool other = nw != w || nh != h || ns != tune.nr_style || nl != lines || nk != nr_step_of().layers || nc != nr_choice() || nm != tune.nr_model;
             if (!asked || other) { InterlockedExchange(&nr_bad, 0); again = 0; }
             if (trying && (!asked || nr_good > 60)) { trying = false; ini_set(L"nr_trying", 0); } // it works
             bool on = nr_wanted();
@@ -3933,10 +4115,11 @@ static DWORD WINAPI setup_main(void *)
                 nl = lines;
                 nk = nr_step_of().layers;
                 nc = nr_choice();
+                nm = tune.nr_model;
                 InterlockedExchange(&nr_good, 0);
                 trying = true;
                 ini_set(L"nr_trying", 1); // if the program does not survive this, it is off at the next start
-                std::string why = fence ? nr_open(dev, adapter, w, h, lines, ns, nk) : "Direct3D 11.4";
+                std::string why = fence ? nr_open(dev, adapter, w, h, lines, ns, nk, nm) : "Direct3D 11.4";
                 if (why.empty() && again > 2) { why = "it stops again and again"; nr_close(); }
                 if (!why.empty())
                 {
@@ -4077,7 +4260,7 @@ static DWORD WINAPI setup_main(void *)
             ReleaseSRWLockExclusive(&gl.l);
         }
         wchar_t key[40];
-        swprintf(key, 40, L"rife_auto_%d_%d", want, h);
+        swprintf(key, 40, L"rife_auto2_%d_%d", want, h);
         flow_user = tune.flow;
         flow_level = info->family == FAMILY_RIFE && (int64_t)w * h >= 1920LL * 1080 ? (flow_user ? flow_user : std::max(flow_base(want), ini_int(key, 1))) : 0;
         flow_n = 0;
@@ -5199,6 +5382,8 @@ bool video_start(HWND w)
     cs_cell = make_cs(dev, hud_src, "cs_cell");
     cs_act = make_cs(dev, hud_src, "cs_act");
     cs_block = make_cs(dev, hud_src, "cs_block");
+    cs_detail = make_cs(dev, hud_src, "cs_detail");
+    cs_gain = make_cs(dev, hud_src, "cs_gain");
     D3D11_BUFFER_DESC b{32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     dev->CreateBuffer(&b, nullptr, &cb_convert);
     dev->CreateBuffer(&b, nullptr, &cb_text);

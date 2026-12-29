@@ -9,6 +9,7 @@
 // engine's own LoadLibrary finds this module with its imports already in place. It stays loaded until the program ends.
 // On RTX 40 / 50 and other cards nothing is done.
 #include "engine.h"
+#include "nr.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -203,7 +204,7 @@ std::wstring runtime_folder()
 
 void prepare()
 {
-    HMODULE cuda = LoadLibraryW(L"nvcuda.dll");
+    HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto init = cuda ? reinterpret_cast<Init>(reinterpret_cast<void *>(GetProcAddress(cuda, "cuInit"))) : nullptr;
     auto get = cuda ? reinterpret_cast<GetDevice>(reinterpret_cast<void *>(GetProcAddress(cuda, "cuDeviceGet"))) : nullptr;
     real_attribute = cuda ? reinterpret_cast<GetAttribute>(reinterpret_cast<void *>(GetProcAddress(cuda, "cuDeviceGetAttribute"))) : nullptr;
@@ -228,6 +229,14 @@ void prepare()
         return;
     }
     static const wchar_t *const order[] = {L"cudart64_12.dll", L"NVCVImage.dll", L"nvngxruntime.dll", L"NVVideoEffects.dll", L"nvVFXVideoFrameGeneration.dll"};
+    for (const wchar_t *f : order) // 12-26: looked at before they are loaded (the engine does so too, but on these cards it comes later)
+        if (!file_nvidia_signed(dir + L"\\" + f))
+        {
+            state = -1;
+            snprintf(why, sizeof why, "a VFG file is not signed by NVIDIA");
+            logf("vfg-ampere: %s is not signed by NVIDIA", utf8(f).c_str());
+            return;
+        }
     SetDllDirectoryW(dir.c_str());
     HMODULE vfg = nullptr;
     for (const wchar_t *f : order)

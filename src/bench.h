@@ -36,6 +36,9 @@ struct BenchResult
     int model_id[BENCH_MODELS]{}, models = 0, monitor_hz = 0, monitor_h = 0;
     std::wstring reason[BENCH_MODELS]; // why a model cannot be used at all
     BenchCell cell[BENCH_MODELS][BENCH_SIZES];
+    // 12-28 (user: "왜 밴치마크 매번 달라지는지"): ms, one made picture timed for the score alone, always in the same way: a 30 fps
+    // game (nothing piles up), 2x, the same RIFE motion size on every card, the time a quarter of the pictures stayed under. 0: not timed.
+    float even[BENCH_MODELS][BENCH_SIZES]{};
     int model_score[BENCH_MODELS]{}, scored = 0; // 12-23: each model against an RTX 5080 (1000), 0: cannot be used here; how many can
     int score = 0, best_model = -1, best_size = -1, best_mult = 0, fast_model = -1;
     int nr_model = -1, nr_size = 1, nr_layers = 2; // DLSS 5: the model it ran with (id), processing size 0 720 1 1080 2 as the picture, strength
@@ -47,6 +50,7 @@ struct BenchResult
 extern const int bench_w[BENCH_SIZES], bench_h[BENCH_SIZES];
 extern BenchResult bench_result;         // the last one (also after a restart)
 extern volatile LONG bench_nr; // DLSS 5 is being measured (video.cpp lets it run)
+extern volatile LONG bench_alone; // the timing for the score runs
 extern volatile LONG bench_running, bench_done, bench_steps, bench_model_now, bench_size_now; // progress
 void bench_start(bool full);             // the capture must be closed
 void bench_cancel();
