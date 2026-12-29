@@ -61,6 +61,10 @@ AMD FidelityFX SDK 2.4.0 frame generation DLLs (engines/amdfg, LICENSE.md there)
 (engines/dlssg, LICENSE-NVIDIA-RTX-SDK.txt there). The bridges pk_amdfg.dll and pk_dlssg.dll are PEUSSOK code
 (amdfg/fsr31_dx12.cpp, dlssg/dlssg_ngx.cpp).
 
+DLSS 5 runtime in the release files, MODIFIED: nvngx_dlssnr.dll (beside Peussok.exe) is NVIDIA's 310.9.16.0 changed by ShortFuse (RenoDX)
+to run on RTX 20/30/40 as well. It has no NVIDIA signature, is not covered by the PEUSSOK license and is not endorsed by NVIDIA.
+Origin, changes, SHA-256 and rights: licenses/NOTICE-NVIDIA-DLSS5.txt in the program folder.
+
 NVIDIA Video Effects API declarations in vfg_engine.cpp follow the MIT-licensed NVIDIA headers and sample;
 texts in licenses/nvidia_vfx_headers.txt and licenses/nvidia_vfx_samples.txt.
 

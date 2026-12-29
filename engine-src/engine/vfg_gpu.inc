@@ -40,6 +40,9 @@ struct VfgGpu {
  NvVFX_Handle fx2 = nullptr; CUstream s2 = nullptr; NvCVImage dst2{}, tmp2{}, lin2{};
  bool ahead = false; uint64_t aheadA = 0, aheadB = 0; float aheadT = 0; int aheadKa = -1, aheadKb = -1;
  uint64_t lastA = 0, lastB = 0; float lastT = 0;
+ // 12-25: started the moment the first picture was out, the second one kept the card busy while the application still had to finish
+ // that first one (0.35 ms of drawing waited 1.5 ms behind it: 4K 4x, 5080). With defer the application says when (pk_vfg_gpu_ctx_go).
+ bool defer = false, wait2 = false; uint64_t w2A = 0, w2B = 0; float w2T = 0; int w2Ka = -1, w2Kb = -1;
  // 12-10 (test, PK_VFG_SIDE=0/1): 3x / 4x with two models. The middle picture of a pair (t near 1/2: the farthest from both
  // originals, where the high model's gain is largest) is made by the chosen model on the second effect; the pictures beside
  // it (1/4, 3/4: nearer an original) by the faster SIDE model on the first. 4K 4x: high every picture did not keep up (auto
@@ -144,6 +147,7 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
  Vfg* v = g->v; auto now = [] { return std::chrono::steady_clock::now(); };
  auto d = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
  g->cu.push(g->ctx); int rc = 0; auto t0 = now();
+ g->wait2 = false; // never said: this call makes its picture itself
  // the picture made ahead (1.0.4): the same pair and (nearly) the same moment
  if (g->ahead && aid && aid == g->aheadA && bid == g->aheadB && std::fabs(t - g->aheadT) < 0.015f) {
   g->ahead = false;
@@ -220,7 +224,8 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
   bool same = aid == g->lastA && bid == g->lastB && t > g->lastT;
   float step = same ? t - g->lastT : t <= 0.42f ? t : 1.f;
   g->lastA = aid; g->lastB = bid; g->lastT = t;
-  g->startAhead(ka, kb, aid, bid, t + step);
+  if (g->defer && !g->mix && !same) { g->wait2 = true; g->w2A = aid; g->w2B = bid; g->w2T = t + step; g->w2Ka = ka; g->w2Kb = kb; }
+  else g->startAhead(ka, kb, aid, bid, t + step);
  }
  if (!rc && launch3) { // half: the mirror picture (1 - t) from the middle one and B, left running on this stream
   auto& a = v->api; const float tm = 1.f - t;
@@ -231,5 +236,13 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
  if (ms) { ms[0] = d(t0, t1); ms[1] = d(t1, t2); ms[2] = d(t2, t3); }
  if (rc) g_vfgGpuError = "vfg gpu generate rc=" + std::to_string(rc);
  return rc;
+}
+// The first picture of a pair is finished: now the next one (nothing when there is none to make). The thread that calls generate.
+extern "C" __declspec(dllexport) void pk_vfg_gpu_ctx_defer(void* p, int on) { if (p) static_cast<VfgGpu*>(p)->defer = on != 0; }
+extern "C" __declspec(dllexport) void pk_vfg_gpu_ctx_go(void* p) {
+ VfgGpu* g = static_cast<VfgGpu*>(p); if (!g || !g->wait2) return;
+ g->wait2 = false;
+ g->cu.push(g->ctx); g->startAhead(g->w2Ka, g->w2Kb, g->w2A, g->w2B, g->w2T);
+ CUcontext c; g->cu.pop(&c);
 }
 extern "C" __declspec(dllexport) void pk_vfg_gpu_ctx_destroy(void* p) { delete static_cast<VfgGpu*>(p); }
