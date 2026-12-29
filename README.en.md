@@ -82,7 +82,7 @@ Your changes are kept per model. "Recommended for this model" in a setting's des
 
 ## Features
 
-- **DLSS 5** (NVIDIA RTX 30 or newer): a more lifelike game picture (strength 1-5, smoother skin, less flicker). The needed file is included; nothing else to download.
+- **DLSS 5** (NVIDIA RTX 30 or newer): a more lifelike game picture (strength 1-5, softer skin, face filter, less flicker). A split view shows it with and without DLSS 5. The needed file is included; nothing else to download.
 - **Recording**: saves what you see (made pictures included), or only the original game picture, with sound to MP4 (Ctrl+Alt+R).
 - **G-SYNC / FreeSync monitors**: smooth, without flicker.
 - **Text and icon protection**: keeps health bars, subtitles, map icons, the compass and other fixed text and icons (HUD) from getting distorted.
@@ -113,8 +113,8 @@ Measured on: RTX 5080, 4K, 30 fps game, default settings (VFG quality on Medium)
 
 - **A bigger multiplier adds more delay** (2x → 4x: about +10-16 ms). If response matters, use 2x.
 - A 60 fps game has less delay than the table.
-- DLSS 5 adds about 1-4 ms (NVIDIA VFG 1-2 ms, FSR 3.1 4 ms).
-- NVIDIA VFG quality on **High** is slower than Medium: about 8 ms more at 2x, 14 ms at 3x and 17 ms at 4x. Auto picks High on a fast card. If response matters, choose Medium.
+- DLSS 5 adds about 2-4 ms.
+- NVIDIA VFG quality on **High** is slower than Medium: about 9 ms more at 2x and 11 ms at 3x. Auto starts at Medium and goes down to Low when the card cannot keep up.
 - **Latency** at the top of the program's home screen is the value used in this table (arrival → screen). **Making** beside it is the graphics card's time to make the frames (3 pictures at 4x, 1 at 2x).
 
 <details>
