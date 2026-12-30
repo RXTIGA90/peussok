@@ -79,6 +79,9 @@ std::wstring findRuntime() {
  return found;
 }
 
+} // namespace
+#include "vfg_reuse.inc"
+namespace {
 struct Vfg final : SeqEngine {
  Api api; NvVFX_Handle fx = nullptr; CUstream stream = nullptr; int w = 0, h = 0; unsigned mode = 1;  // 2.2.9: MEDIUM (was HIGH = 2, ~4x the GPU time; 4070-class 3.6% live). The benchmark used MEDIUM.
  NvCVImage src[2]{}, dst{}, tmp{}; uint64_t srcId[2]{}; int next = 0;
@@ -172,6 +175,7 @@ static SeqEngine* pk_create_vfg_impl(std::string& error) {
  HMODULE core = nullptr;
  for (auto n : order) { HMODULE m = LoadLibraryExW((dir + L"\\" + n).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH); if (!m) { SetDllDirectoryW(nullptr); error = "NVIDIA VFX runtime load failed"; return nullptr; } if (!wcscmp(n, L"NVVideoEffects.dll")) core = m; }
  SetDllDirectoryW(nullptr);
+ reuseHooks();
  std::unique_ptr<Vfg> v(new Vfg); Api& a = v->api; a.core = core;
  // NvVFX_* come from NVVideoEffects.dll, NvCVImage_* from NVCVImage.dll.
  HMODULE img = GetModuleHandleW(L"NVCVImage.dll");

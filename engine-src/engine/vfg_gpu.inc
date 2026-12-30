@@ -40,6 +40,35 @@ struct VfgGpu {
  NvVFX_Handle fx2 = nullptr; CUstream s2 = nullptr; NvCVImage dst2{}, tmp2{}, lin2{};
  bool ahead = false; uint64_t aheadA = 0, aheadB = 0; float aheadT = 0; int aheadKa = -1, aheadKb = -1;
  uint64_t lastA = 0, lastB = 0; float lastT = 0;
+ // 12-30: the pictures after the first of a pair on the same effect, from the part all of them share (vfg_reuse.inc). The second
+ // effect is not needed then (medium: 1.6 GB of the card's memory), except for two models.
+ Reuse re; bool reuse = false; CUstream aheadS = nullptr;
+ int runOne(float t, uint64_t aid, uint64_t bid) { // on v->fx, whose two inputs are set; whole, or only the rest when this pair was the last one
+  Api& a = v->api; const bool rest = reuse && aid && bid && re.ready && re.a == aid && re.b == bid;
+  if (a.setU32(v->fx, "ShotChange", 0) || a.setF32(v->fx, "Timestep", t)) return -1;
+  int rc; { ReuseRun now(reuse ? &re : nullptr, rest); rc = a.run(v->fx, 0); }
+  if (reuse && !re.passed) { re.ready = false; if (rest) rc = -1; } // never came to the first step that differs
+  if (rc) re.ready = false; else if (!rest) { re.a = aid; re.b = bid; }
+  return rc;
+ }
+ // Is a picture made from the shared part the same, byte for byte, as a whole run? Two pictures of blocks that moved.
+ bool reuse_ok() {
+  if (!reuseHooks()) return false;
+  Api& a = v->api; reuse = true; bool same = false; const size_t n = (size_t)w * h * 4;
+  std::vector<uint8_t> p(n), q(n);
+  auto up = [&](int k, int dx, int dy) {
+   for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { const unsigned c = ((unsigned)((x + dx) >> 5) * 2654435761u) ^ ((unsigned)((y + dy) >> 5) * 40503u * 65537u); uint8_t* o = &p[((size_t)y * w + x) * 4]; o[0] = (uint8_t)(c >> 8); o[1] = (uint8_t)(c >> 16); o[2] = (uint8_t)((c >> 24) + (x & 31)); o[3] = 255; }
+   NvCVImage view{}; return !a.imgInit(&view, w, h, w * 4, p.data(), NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_CPU) && !a.imgTransfer(&view, &v->src[k], 1.f, v->stream, &v->tmp) && !cu.sync(v->stream);
+  };
+  auto down = [&](std::vector<uint8_t>& o) { NvCVImage view{}; return !a.imgInit(&view, w, h, w * 4, o.data(), NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_CPU) && !a.imgTransfer(&v->dst, &view, 1.f, v->stream, &v->tmp) && !cu.sync(v->stream); };
+  if (up(0, 0, 0) && up(1, 13, 5) && !a.setImage(v->fx, "SrcImage0", &v->src[0]) && !a.setImage(v->fx, "SrcImage1", &v->src[1]) &&
+      !runOne(0.75f, 1, 2) && down(p) && !runOne(0.25f, 3, 4) && re.ready && !runOne(0.5f, 3, 4) && !runOne(0.75f, 3, 4) && down(q)) same = p == q;
+  size_t flat = 0; for (size_t i = 4; i < n; i += 4096) flat += q[i + 2] == q[i - 2]; // blue has a slope along x; a blank picture proves nothing
+  if (flat > n / 4096 * 9 / 10 && same) same = false;
+  re.ready = false; re.a = re.b = 0; reuse = same;
+  vfgLog(std::string("vfg reuse: ") + (same ? "on" : p == q ? "off (blank)" : "off (not the same)"));
+  return same;
+ }
  // 12-25: started the moment the first picture was out, the second one kept the card busy while the application still had to finish
  // that first one (0.35 ms of drawing waited 1.5 ms behind it: 4K 4x, 5080). With defer the application says when (pk_vfg_gpu_ctx_go).
  bool defer = false, wait2 = false; uint64_t w2A = 0, w2B = 0; float w2T = 0; int w2Ka = -1, w2Kb = -1;
@@ -71,18 +100,26 @@ struct VfgGpu {
   }
   return true;
  }
- void settle() { if (ahead) { cu.sync(s2); ahead = false; } } // before the inputs change
+ void settle() { if (ahead) { cu.sync(aheadS ? aheadS : s2); ahead = false; } } // before the inputs change
  void startAhead(int ka, int kb, uint64_t aid, uint64_t bid, float t) {
   Api& a = v->api;
-  if (!fx2 || t > 0.97f || t <= 0.f) return;
+  if (t > 0.97f || t <= 0.f) return;
+  if (reuse && !mix) { // the same effect and stream, only the rest of the steps
+   if (ahead || !(re.ready && re.a == aid && re.b == bid)) return;
+   if (runOne(t, aid, bid) || a.imgTransfer(&v->dst, &lin2, 1.f, v->stream, &v->tmp)) { cu.sync(v->stream); re.ready = false; return; }
+   ahead = true; aheadS = v->stream; aheadA = aid; aheadB = bid; aheadT = t; aheadKa = ka; aheadKb = kb; return;
+  }
+  if (!fx2) return;
   if (mix && !middle(t)) return; // the side pictures: on the first effect when asked
   if (ahead) return;               // already one on the way (mix: the middle one, started before the side one)
   if (a.setImage(fx2, "SrcImage0", &v->src[ka]) || a.setImage(fx2, "SrcImage1", &v->src[kb]) || a.setU32(fx2, "ShotChange", 0) ||
       a.setF32(fx2, "Timestep", t) || a.run(fx2, 0) || a.imgTransfer(&dst2, &lin2, 1.f, s2, &tmp2)) { cu.sync(s2); return; }
-  ahead = true; aheadA = aid; aheadB = bid; aheadT = t; aheadKa = ka; aheadKb = kb;
+  ahead = true; aheadS = s2; aheadA = aid; aheadB = bid; aheadT = t; aheadKa = ka; aheadKb = kb;
  }
  ~VfgGpu() {
   if (ctx) cu.push(ctx);
+  if (v && v->stream) cu.sync(v->stream);
+  if (re.kept) cuFree(re.kept);
   if (s2) cu.sync(s2);
   if (fx2) v->api.destroy(fx2);
   if (v && lin3.pixels) v->api.imgDealloc(&lin3);
@@ -115,7 +152,8 @@ extern "C" __declspec(dllexport) void* pk_vfg_gpu_ctx_create(int w, int h, uint8
    g->first = g->half && GetEnvironmentVariableW(L"PK_VFG_FIRST", e, 4) == 1 && e[0] == L'1'; }
  bool ok = g->v->setup(w, h);
  for (int i = 0; ok && i < 5; i++) ok = g->v->api.imgAlloc(&g->lin[i], w, h, NVCV_BGRA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 256) == 0;
- if (ok && !g->setup2()) { vfgLog("pk_vfg_gpu_ctx_create: no second effect (one picture at a time)"); if (g->mix) { g->mix = false; g->v->mode = g->hiMode; ok = g->v->setup(w, h); } }
+ if (ok && !g->mix && g->reuse_ok()) { ok = g->v->api.imgAlloc(&g->lin2, w, h, NVCV_BGRA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 256) == 0; }
+ else if (ok && !g->setup2()) { vfgLog("pk_vfg_gpu_ctx_create: no second effect (one picture at a time)"); if (g->mix) { g->mix = false; g->v->mode = g->hiMode; ok = g->v->setup(w, h); } }
  if (ok && g->mix && g->half && g->v->api.imgAlloc(&g->lin3, w, h, NVCV_BGRA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU, 256)) g->lin3.pixels = nullptr;
  if (g->mix) vfgLog("pk_vfg_gpu_ctx_create: two models, middle " + std::to_string(g->hiMode) + " / side " + std::to_string(g->v->mode));
  CUcontext c; g->cu.pop(&c);
@@ -151,7 +189,8 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
  // the picture made ahead (1.0.4): the same pair and (nearly) the same moment
  if (g->ahead && aid && aid == g->aheadA && bid == g->aheadB && std::fabs(t - g->aheadT) < 0.015f) {
   g->ahead = false;
-  if (!g->copyArr(g->arr[out], g->lin2, true, g->s2) || g->cu.sync(g->s2)) rc = -6;
+  CUstream as = g->aheadS ? g->aheadS : g->s2;
+  if (!g->copyArr(g->arr[out], g->lin2, true, as) || g->cu.sync(as)) rc = -6;
   auto t1 = now();
   float step = t - g->lastT;
   g->lastA = aid; g->lastB = bid; g->lastT = t;
@@ -203,7 +242,7 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
   if (!haveM && t < 0.5f) {
    if (g->cu.sync(v->stream) || a.setImage(g->fx2, "SrcImage0", &v->src[ka]) || a.setImage(g->fx2, "SrcImage1", &v->src[kb]) || a.setU32(g->fx2, "ShotChange", 0) ||
        a.setF32(g->fx2, "Timestep", 0.5f) || a.run(g->fx2, 0) || a.imgTransfer(&g->dst2, &g->lin2, 1.f, g->s2, &g->tmp2) || g->cu.sync(g->s2)) rc = -3;
-   else { g->midA = aid; g->midB = bid; g->midT = 0.5f; haveM = true; g->ahead = true; g->aheadA = aid; g->aheadB = bid; g->aheadT = 0.5f; g->aheadKa = ka; g->aheadKb = kb; }
+   else { g->midA = aid; g->midB = bid; g->midT = 0.5f; haveM = true; g->ahead = true; g->aheadS = g->s2; g->aheadA = aid; g->aheadB = bid; g->aheadT = 0.5f; g->aheadKa = ka; g->aheadKb = kb; }
   }
   if (!rc) {
    const float m = g->midT; const bool left = t < m; const float tt = haveM ? (left ? t / m : (t - m) / (1.f - m)) : t;
@@ -213,8 +252,7 @@ extern "C" __declspec(dllexport) int pk_vfg_gpu_ctx_generate(void* p, int a, uin
   }
  }
  else if (g->mix && g->fx2 && t < 0.5f && aid && bid && (g->cu.sync(v->stream), g->startAhead(ka, kb, aid, bid, 2.f * t), false)) rc = -3; // mix, 4x 1/4: the middle one starts first, beside this one
- else if (v->api.setImage(v->fx, "SrcImage0", &v->src[ka]) || v->api.setImage(v->fx, "SrcImage1", &v->src[kb]) || v->api.setU32(v->fx, "ShotChange", 0) ||
-          v->api.setF32(v->fx, "Timestep", t) || v->api.run(v->fx, 0)) rc = -3;
+ else if (v->api.setImage(v->fx, "SrcImage0", &v->src[ka]) || v->api.setImage(v->fx, "SrcImage1", &v->src[kb]) || g->runOne(t, aid, bid)) rc = -3;
  auto t2 = now();
  if (!rc && (v->api.imgTransfer(&v->dst, &g->lin[out], 1.f, v->stream, &v->tmp) || !g->copyArr(g->arr[out], g->lin[out], true))) rc = -4;
  if (g->cu.sync(v->stream) && !rc) rc = -5;
