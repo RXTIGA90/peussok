@@ -42,7 +42,7 @@ static const Ink CARD = ink(255, 255, 255, 14), CARD_HI = ink(255, 255, 255, 26)
 enum { TOP = 44, RAIL = 84, PANEL_W = 404, DATA_H = 304, CARD_H = 136, GAP = 8, EDGE_PAD = 12 };
 enum { CARD_FPS, CARD_LATENCY, CARD_PACE, CARD_GEN, CARD_QUALITY, CARD_SOURCE, CARD_GPU, CARD_CPU, CARD_RAM, CARD_SCREEN, CARD_SPEC, CARD_MAKE, CARDS }; // CARD_MAKE (1.1.1, bit 11): the making time, shown after latency
 static const int card_order[] = {CARD_FPS, CARD_LATENCY, CARD_MAKE, CARD_PACE, CARD_GEN, CARD_QUALITY, CARD_SOURCE, CARD_GPU, CARD_CPU, CARD_RAM, CARD_SCREEN, CARD_SPEC};
-enum { P_HOME, P_GENERATE, P_PICTURE, P_SCREEN, P_INPUT, P_SOUND, P_RECORD, P_DATA, P_THEME, P_BENCH, P_SETTINGS, PAGES };
+enum { P_HOME, P_GENERATE, P_PICTURE, P_COLOR, P_SCREEN, P_INPUT, P_SOUND, P_RECORD, P_DATA, P_THEME, P_BENCH, P_SETTINGS, PAGES };
 
 // ---- history: one value a second, two minutes ----
 enum { H_SHOWN, H_SOURCE, H_LATENCY, H_GPU, H_CPU, H_MAKE, HISTORY_KINDS, HISTORY = 120 };
@@ -737,8 +737,9 @@ static bool nr_row(Col &c)
     {
         fill(c.x + 14, y + 62, c.w - 28, 1, EDGE);
         text(F_BODY, TEXT, c.x + 50, y + 66, 150, 26, A_LEFT, tr(L"강도", L"Strength"));
-        text(F_BOLD, heavy ? AMBER : ACCENT_HI, c.x + c.w - 190, y + 66, 176, 26, A_RIGHT, heavy ? fmt(tr(L"%d / 5 · 끊길 수 있어요", L"%d / 5 · may stutter"), now) : fmt(L"%d / 5", now));
-        int n = slider(20, c.x + 44, y + 92, c.w - 58, 1, 5, 1, now);
+        const std::wstring deep = fmt(now & 1 ? L"%d.5" : L"%d", now / 2); // half a layer a step
+        text(F_BOLD, heavy ? AMBER : ACCENT_HI, c.x + c.w - 260, y + 66, 246, 26, A_RIGHT, fmt(heavy ? tr(L"%d / 10 · %ls겹 · 끊길 수 있어요", L"%d / 10 · %ls layers · may stutter") : tr(L"%d / 10 · %ls겹", L"%d / 10 · %ls layers"), now, deep.c_str()));
+        int n = slider(20, c.x + 44, y + 92, c.w - 58, 1, 10, 1, now);
         if (gui.changed) held = n;
         if (gui.released)
         {
@@ -1063,6 +1064,9 @@ static void page_generate(Col &c)
         const std::wstring now_name = !now ? std::wstring() : !wcscmp(now, L"low") ? qn[1] : !wcscmp(now, L"medium") ? qn[2] : qn[3];
         int q = segment_row(c, L"\xE7C2", tr(L"VFG 화질", L"VFG quality"), d, qn, shown, 1 << 30, tune.vfg_q == 3 && !now_name.empty() ? qn[0] + tr(L" · 지금 ", L" · now ") + now_name : std::wstring());
         if (q >= 0) set(tune.vfg_q, q == 0 ? 3 : q - 1);
+        // 12-29 (user): how finely medium looks for the motion
+        q = segment_row(c, L"\xE7C2", tr(L"VFG 계산 해상도", L"VFG motion size"), video_vfg_res_lowered() ? tr(L"그래픽카드가 못 따라가 지금은 540p로 만들고 있어요", L"Now at 540p: the card could not keep up") : tr(L"화질이 보통일 때 움직임을 찾는 해상도예요 · 높을수록 세밀하지만 느려져요", L"How finely Medium looks for motion · Higher is finer but slower"), {L"540p", L"720p", L"864p", L"1080p"}, (int)tune.vfg_res);
+        if (q >= 0) set(tune.vfg_res, q);
     }
     { // the preset of the home page is these values
         const int pr = preset_now();
@@ -1135,6 +1139,9 @@ static void page_picture(Col &c)
             slider_row(c, L"\xE790", 17, tr(L"원래 색 유지", L"Keep original color"), fmt(L"%ld%%", tune.nr_keep), tr(L"색이 이상하면 늘리세요", L"Raise it if colors look wrong"), tune.nr_keep, 0, 100, 0);
             k = segment_row(c, L"\xE790", tr(L"스타일", L"Style"), L"", {tr(L"기본", L"Default"), tr(L"자연", L"Natural"), tr(L"영화", L"Cinematic")}, tune.nr_style);
             if (k >= 0) set(tune.nr_style, k);
+            k = segment_row(c, L"\xE706", tr(L"주변 밝기 조절", L"Local light"), tune.nr_light ? tr(L"장소마다 빛과 그림자를 새로 맞춰요 · 적은 강도로도 효과가 크고 덜 일렁여요", L"Light and shadow set anew for each place · more effect at a low strength, less shimmer") : tr(L"원래 밝기를 거의 그대로 둬요", L"The brightness stays almost as it was"),
+                            {tr(L"끔", L"Off"), tr(L"절반", L"Half"), tr(L"켬", L"On")}, tune.nr_light >= 75 ? 2 : tune.nr_light >= 25 ? 1 : 0);
+            if (k >= 0) set(tune.nr_light, k * 50);
             heading(c, tr(L"DLSS 5 속도와 떨림", L"DLSS 5 speed and flicker"));
             k = segment_row(c, L"\xE8CB", tr(L"적용 순서", L"Order"), tune.nr_order ? tr(L"원본에 먼저 적용하고 생성해요 · 캐릭터 둘레가 가장 깨끗해요", L"Applied to the originals first · cleanest around characters")
                                                                                      : tr(L"생성한 뒤 적용해요 · 지연이 조금 짧지만 빠른 회전에서 캐릭터 둘레가 깨질 수 있어요", L"Applied after the frames are made · a little less delay, but edges may break up in fast turns"),
@@ -1176,8 +1183,15 @@ static void page_picture(Col &c)
             }
         }
     }
-    heading(c, tr(L"선명도와 색", L"Sharpness and color"));
+    heading(c, tr(L"선명도", L"Sharpness"));
     slider_row(c, L"\xE7B3", 13, tr(L"선명도", L"Sharpness"), tune.sharpen ? fmt(L"%ld%%", tune.sharpen) : tr(L"끔", L"Off"), tr(L"원본과 생성 프레임을 모두 또렷하게 해요", L"Sharpens source and generated frames alike"), tune.sharpen, 0, 100, -1);
+    // 12-30: on the original as it comes in (NV12 and P010: what capture cards give for 4K), before DLSS 5 and frame generation
+    int k = segment_row(c, L"\xE71C", tr(L"노이즈 제거", L"Noise removal"), tr(L"어두운 곳의 자글거림과 압축 얼룩을 줄여요 · 윤곽은 그대로 둬요", L"Less grain in dark areas and compression noise · edges stay"),
+                    {tr(L"끔 (기본)", L"Off (default)"), tr(L"약하게", L"Light"), tr(L"보통", L"Medium"), tr(L"강하게", L"Strong")}, tune.noise >= 80 ? 3 : tune.noise >= 45 ? 2 : tune.noise > 0 ? 1 : 0);
+    if (k >= 0) set(tune.noise, k == 0 ? 0 : k == 1 ? 30 : k == 2 ? 60 : 100);
+    k = segment_row(c, L"\xE8E3", tr(L"계단 현상 줄이기", L"Smooth edges"), tr(L"난간·전선 같은 선의 계단을 매끈하게 해요 (안티앨리어싱)", L"Evens out stair steps on railings and wires (anti-aliasing)"),
+                    {tr(L"끔 (기본)", L"Off (default)"), tr(L"보통", L"Medium"), tr(L"강하게", L"Strong")}, tune.edges >= 80 ? 2 : tune.edges > 0 ? 1 : 0);
+    if (k >= 0) set(tune.edges, k * 50);
     { // 12-26: one choice (two switches before: with "sharpen generated frames only" on, the matching did nothing)
         const int now = tune.sharpen_made ? 1 : tune.even_detail ? 2 : 0;
         const int k = segment_row(c, L"\xE9A6", tr(L"생성 프레임 선명도", L"Generated frame sharpness"),
@@ -1188,8 +1202,30 @@ static void page_picture(Col &c)
                                   {tr(L"끔", L"Off"), tr(L"샤프닝", L"Sharpen"), tr(L"원본에 맞춤", L"Match source")}, now);
         if (k >= 0) { tune.sharpen_made = k == 1; set(tune.even_detail, k == 2); }
     }
+}
+// 12-30 (user: "색감 설정을 직접 할 수 있게 ... 따로 색감 탭"): everything about colour in one place
+static void page_color(Col &c)
+{
+    auto sign = [](LONG v) { return v ? fmt(L"%+ld", v) : std::wstring(L"0"); };
+    heading(c, tr(L"직접 맞추기", L"Your own colors"), tr(L"가운데 0이 원래 색", L"0 in the middle: as it is"));
+    slider_row(c, L"\xE706", 32, tr(L"밝기", L"Brightness"), sign(tune.c_light), tr(L"검은색과 흰색은 그대로 두고 중간 밝기를 바꿔요", L"The middle tones; black and white stay"), tune.c_light, -100, 100, 0);
+    slider_row(c, L"\xE793", 33, tr(L"대비", L"Contrast"), sign(tune.c_contrast), tr(L"늘리면 또렷하고, 줄이면 부드러워요", L"More: crisp · less: soft"), tune.c_contrast, -100, 100, 0);
+    slider_row(c, L"\xE708", 34, tr(L"그늘 밝기", L"Shadows"), sign(tune.c_shade), tr(L"어두운 곳만 밝히거나 더 어둡게 해요", L"Lifts or deepens the dark places alone"), tune.c_shade, -100, 100, 0);
+    slider_row(c, L"\xE790", 35, tr(L"채도", L"Saturation"), sign(tune.c_color), tr(L"색을 전체적으로 진하게, 연하게 해요 · -100은 흑백", L"All colors, stronger or paler · -100: black and white"), tune.c_color, -100, 100, 0);
+    slider_row(c, L"\xE9CA", 36, tr(L"색온도", L"Warmth"), sign(tune.c_warm), tr(L"누렇게 보이면 줄이고, 차갑게 보이면 늘리세요", L"Too yellow: lower · too cold: raise"), tune.c_warm, -100, 100, 0);
+    slider_row(c, L"\xEF3C", 37, tr(L"색조", L"Tint"), sign(tune.c_tint), tr(L"초록빛이 돌면 늘리고, 분홍빛이 돌면 줄이세요", L"Too green: raise · too pink: lower"), tune.c_tint, -100, 100, 0);
+    switch_row(c, L"\xE89A", tr(L"반으로 나눠 비교", L"Split view"), tr(L"왼쪽은 원래 색, 오른쪽은 직접 맞춘 색이에요 · 프쏙을 끄면 꺼져요", L"Left as it was, right with your colors · off again at the next start"), tune.c_split);
+    heading(c, tr(L"자동 보정", L"Automatic"));
+    slider_row(c, L"\xE790", 31, tr(L"색 진하게", L"Richer colors"), tune.vivid ? fmt(L"%ld%%", tune.vivid) : tr(L"끔", L"Off"), tr(L"옅은 색을 더 진하게, 명암을 또렷하게 해요 · 피부색은 덜 바꿔요", L"Deepens pale colors and adds contrast · skin changes less"), tune.vivid, 0, 100, 0);
+    if (tune.nr && nr_built())
+    {
+        int k = segment_row(c, L"\xE790", tr(L"DLSS 5 색감", L"DLSS 5 colors"), tune.nr_real ? tr(L"누런 기운을 덜고 그늘을 또렷하게 해요 · 실사 느낌에 가까워요", L"Less yellow and deeper shade · closer to a photo") : tr(L"게임의 색을 그대로 살려요", L"Keeps the colors of the game"), {tr(L"게임 색", L"Game"), tr(L"실사 (기본)", L"Photo (default)")}, tune.nr_real ? 1 : 0);
+        if (k >= 0) set(tune.nr_real, k);
+    }
+    heading(c, tr(L"입력 신호", L"Input signal"));
     int f = segment_row(c, L"\xE790", tr(L"색 범위", L"Color range"), tr(L"검은색이 뜨거나 뭉개지면 바꿔 보세요", L"Change it if black looks gray or crushed"), {tr(L"자동", L"Automatic"), tr(L"제한", L"Limited"), tr(L"전체", L"Full")}, tune.range == 0 ? 0 : tune.range == 2 ? 1 : 2);
     if (f >= 0) set(tune.range, f == 0 ? 0 : f == 1 ? 2 : 1);
+    note(c, tr(L"콘솔 HDR 신호에는 직접 맞추기와 색 진하게가 적용되지 않아요 · 녹화 파일에는 원래 색으로 저장돼요", L"Your own colors and Richer colors do not work on an HDR signal from the console · recordings keep the original colors"), 3);
 }
 // A row with a field that shows the chosen value; a click opens the list (the system's own menu). The index chosen, or -1.
 // A choice like the model list: the row opens in place and lists the choices in the program's own look (not a Windows menu).
@@ -1527,8 +1563,18 @@ static void show_cards(int which)
     app_screen_changed();
     repaint_all();
 }
+static void data_shown()
+{
+    if (app.show_data && !app.cards) set(app.cards, (1 << CARDS) - 1);
+    app_screen_changed();
+}
 static void page_data(Col &c, bool popup)
 {
+    if (!popup) // 12-30 (user): the switch was a button of its own on the rail
+    {
+        heading(c, tr(L"데이터 칸", L"Data panel"));
+        flag_row(c, L"\xE8A1", tr(L"데이터 보기", L"Show data"), tr(L"끄면 화면 아래 데이터 칸을 숨기고 게임 화면을 크게 봐요", L"Off: hides the panel below the picture, so the game is larger"), app.show_data, data_shown);
+    }
     heading(c, tr(L"보이는 데이터", L"Visible data"), tr(L"눌러서 숨기기·보이기", L"Click to show or hide"));
     float w = (c.w - 6) / 2;
     for (int k = 0; k < CARDS; k++)
@@ -1550,13 +1596,6 @@ static void page_data(Col &c, bool popup)
     if (button(c.x, c.y, c.w, 36, tr(L"기록 폴더", L"Open folder"), false, true, L"\xE838")) ShellExecuteW(nullptr, L"open", data_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     c.y += 46;
     note(c, tr(L"PC 정보는 화면에 보일 때만 1초에 한 번, 가장 낮은 우선순위로 읽어요. 영상 처리와 분리되어 있어 지연과 화질에 영향이 없어요", L"System data is read once per second at the lowest priority, and only while it is shown"), 3);
-}
-static void toggle_data()
-{
-    app.show_data = !app.show_data;
-    if (app.show_data && !app.cards) set(app.cards, (1 << CARDS) - 1);
-    tuning_save();
-    app_screen_changed();
 }
 static void flag_row(Col &c, const wchar_t *icon, const std::wstring &t, const std::wstring &d, bool &v, void (*then)())
 {
@@ -1880,9 +1919,10 @@ static void reset_bar(Col &c, int p)
     asked = -1;
     switch (p)
     {
-    case P_GENERATE: tuning_reset_keys({L"model", L"multiplier", L"share", L"margin", L"rife_flow", L"vfg_quality", L"early", L"pace", L"cut", L"hud", L"text", L"repair", L"overlay"}); break;
-    case P_PICTURE: tuning_reset_keys({L"sharpen", L"sharpen_made", L"range", L"nr", L"nr_style", L"nr_power", L"nr_size", L"nr_layers", L"nr_detail", L"nr_tone", L"nr_keep", L"nr_skin", L"nr_beauty", L"nr_men", L"nr_steady", L"nr_fast", L"nr_order", L"nr_model", L"even_detail"}); tune.nr_split = 0; break;
-    case P_SCREEN: tuning_reset_keys({L"fit", L"sync", L"queue", L"hdr", L"hdr_white", L"hdr_boost", L"osd", L"corner"}); app.awake = true; tuning_save(); break;
+    case P_GENERATE: tuning_reset_keys({L"model", L"multiplier", L"share", L"margin", L"rife_flow", L"vfg_quality", L"vfg_res", L"early", L"pace", L"cut", L"hud", L"text", L"repair", L"overlay"}); break;
+    case P_PICTURE: tuning_reset_keys({L"sharpen", L"noise", L"edges", L"sharpen_made", L"nr", L"nr_style", L"nr_power", L"nr_size", L"nr_layers", L"nr_detail", L"nr_tone", L"nr_keep", L"nr_skin", L"nr_beauty", L"nr_men", L"nr_steady", L"nr_fast", L"nr_order", L"nr_model", L"nr_light", L"even_detail"}); tune.nr_split = 0; break;
+    case P_COLOR: tuning_reset_keys({L"c_light", L"c_contrast", L"c_shade", L"c_color", L"c_warm", L"c_tint", L"vivid", L"nr_real", L"range"}); tune.c_split = 0; break;
+    case P_SCREEN: tuning_reset_keys({L"fit", L"sync", L"queue", L"hdr", L"hdr_white", L"hdr_boost", L"osd", L"corner"}); app.awake = true; tuning_save(); demo_hdr(); break;
     case P_INPUT: app.want = VideoFormat(); app.want_rate = false; tuning_reset_keys({L"hdr_in"}); app_open(); break; // 12-26: the console's HDR is on this tab now
     case P_SOUND: app.sound = true; tuning_reset_keys({L"volume", L"mute", L"audio_delay"}); break;
     case P_RECORD: rec_set_folder(L""); ini_set(L"rec_folder", L""); tuning_reset_keys({L"rec_codec", L"rec_quality", L"rec_sound", L"rec_made"}); break;
@@ -1899,6 +1939,7 @@ static void draw_page(int p, Col &c, bool popup)
     {
     case P_GENERATE: page_generate(c); break;
     case P_PICTURE: page_picture(c); break;
+    case P_COLOR: page_color(c); break;
     case P_INPUT: page_input(c); break;
     case P_SCREEN: page_screen(c); break;
     case P_SOUND: page_sound(c); break;
@@ -2402,9 +2443,8 @@ static bool rail_item(float y, float h, const wchar_t *icon, const std::wstring 
 }
 static void draw_rail(float H, bool popup)
 {
-    static const wchar_t *ko[PAGES] = {L"홈", L"생성", L"화질", L"화면", L"입력", L"소리", L"녹화", L"데이터", L"테마", L"벤치마크", L"설정"}, *en[PAGES] = {L"Home", L"Generation", L"Quality", L"Display", L"Input", L"Sound", L"Record", L"Data", L"Theme", L"Benchmark", L"Settings"}, *ic[PAGES] = {L"\xE80F", L"\xE945", L"\xE7B3", L"\xE770", L"\xE7F4", L"\xE767", L"\xE714", L"\xE9D9", L"\xE790", L"\xEC4A", L"\xE713"};
-    bool data = !popup && !app.bench_page;
-    int n = (int)PAGES + data + (popup ? 0 : 1);
+    static const wchar_t *ko[PAGES] = {L"홈", L"생성", L"화질", L"색감", L"화면", L"입력", L"소리", L"녹화", L"데이터", L"테마", L"벤치마크", L"설정"}, *en[PAGES] = {L"Home", L"Generation", L"Quality", L"Color", L"Display", L"Input", L"Sound", L"Record", L"Data", L"Theme", L"Benchmark", L"Settings"}, *ic[PAGES] = {L"\xE80F", L"\xE945", L"\xE7B3", L"\xE790", L"\xE770", L"\xE7F4", L"\xE767", L"\xE714", L"\xE9D9", L"\xE771", L"\xEC4A", L"\xE713"};
+    int n = (int)PAGES + (popup ? 0 : 1);
     float step = std::min(68.f, (H - TOP - 14) / (float)n), y = TOP + 6; // everything has its place in a low window too
     int go = -1;
     for (int i = 0; i < PAGES; i++)
@@ -2422,9 +2462,7 @@ static void draw_rail(float H, bool popup)
     {
         mark(MK_RAIL_GUIDE, 8, by, RAIL - 16, step - 6);
         if (!bench_running && rail_item(by, step - 6, L"\xE897", tr(L"사용 가이드", L"Guide"), guide >= 0)) { guide_go(0); return; }
-        by -= step;
     }
-    if (data && rail_item(by, step - 6, L"\xE8A1", app.show_data ? tr(L"데이터 숨김", L"Hide data") : tr(L"데이터 보기", L"Show data"), false)) { toggle_data(); return; }
     if (go < 0) return;
     if (go == P_BENCH) { open_bench(); return; }
     bool was = app.bench_page || !app.show_panel;

@@ -33,7 +33,21 @@ static const char vs_src[] = "struct V{float4 p:SV_Position;float2 uv:TEXCOORD0;
 // Y and UV planes (or packed YUY2 / BGR) to BGRA. BT.709 for pictures of 720 lines and more, BT.601 below.
 static const char ps_convert_src[] =
     "Texture2D<float> Y:register(t0);Texture2D<float2> UV:register(t1);Texture2D<float4> P:register(t2);SamplerState s:register(s0);"
-    "cbuffer C:register(b0){uint W;uint H;uint kind;uint full;uint sd;uint flip;uint pq;uint pad;};"
+    "cbuffer C:register(b0){uint W;uint H;uint kind;uint full;uint sd;uint flip;uint pq;uint pad;float noise;float edge;float2 rest;};"
+    // 12-30 (user): noise removal and smoother edges, on the original as it comes in, before DLSS 5 and before pictures are made of it.
+    // noise: the mean of the 5x5 pixels around that are about as bright (colour: of 3x3 of its own, half as large, pixels of about the
+    // same colour), so edges stay. edge: a step of pixels along an edge is evened out along the edge (never across it), only where the
+    // 5x5 pixels around agree on one direction - texture, corners and letters have several.
+    "float yl(int2 q){return Y.Load(int3(clamp(q,int2(0,0),int2(W,H)-1),0));}"
+    "void clean(int2 q,float2 u,inout float y,inout float2 c){float n[25];[unroll]for(int i=0;i<25;i++)n[i]=yl(q+int2(i%5-2,i/5-2));"
+    " float lo=n[6],hi=lo;[unroll]for(int j=0;j<9;j++){float v=n[6+j%3+j/3*5];lo=min(lo,v);hi=max(hi,v);}"
+    " if(noise>0){float l8=1,h8=0;[unroll]for(int r=0;r<9;r++)if(r!=4){float v=n[6+r%3+r/3*5];l8=min(l8,v);h8=max(h8,v);}y=lerp(y,clamp(y,l8,h8),saturate(noise*1.5));" // a lone dot first
+    "  float g=noise*(0.016+0.014*(1-y)),b=-0.5/(g*g),s0=0,w0=0;[unroll]for(int k=0;k<25;k++){float v=k==12?y:n[k],d=v-y;int2 o=int2(k%5-2,k/5-2);float w=exp(d*d*b-0.16*dot(o,o));s0+=v*w;w0+=w;}y=s0/w0;"
+    "  float2 e=float2(2.0/W,2.0/H),s1=c;float w1=1,gc=noise*0.03;[unroll]for(int m=0;m<9;m++)if(m!=4){float2 v=UV.SampleLevel(s,u+int2(m%3-1,m/3-1)*e,0),d=v-c;float w=exp(-0.5*dot(d,d)/(gc*gc));s1+=v*w;w1+=w;}c=s1/w1;}"
+    " [branch]if(edge>0&&hi-lo>0.05){float a=0,b=0,d=0;[unroll]for(int j=0;j<9;j++){int o=6+j%3+j/3*5;float gx=n[o+1]-n[o-1],gy=n[o+5]-n[o-5];a+=gx*gx;b+=gy*gy;d+=gx*gy;}"
+    "  float z=sqrt((a-b)*(a-b)+4*d*d),co=z/(a+b+1e-5);float2 t=float2(a-b-z,2*d);if(dot(t,t)<1e-9)t=a>b?float2(0,1):float2(1,0);t=normalize(t);" // t: along the edge
+    "  float2 p=1/float2(W,H),v=(q+0.5)*p;float r=y*2;[unroll]for(int k=1;k<=3;k++)r+=Y.SampleLevel(s,v+t*k*p,0)+Y.SampleLevel(s,v-t*k*p,0);"
+    "  y=lerp(y,clamp(r/8,lo,hi),edge*smoothstep(0.55,0.9,co)*smoothstep(0.05,0.15,hi-lo));}}"
     "float3 rgb(float y,float2 c){if(!full){y=(y*255.0-16.0)/219.0;c=(c*255.0-128.0)/224.0;}else{c=c-128.0/255.0;}"
     " float kr=pq?0.2627:sd?0.299:0.2126,kb=pq?0.0593:sd?0.114:0.0722,kg=1.0-kr-kb;"
     " return saturate(float3(y+2*(1-kr)*c.y,y-2*kb*(1-kb)/kg*c.x-2*kr*(1-kr)/kg*c.y,y+2*(1-kb)*c.x));}"
@@ -46,7 +60,7 @@ static const char ps_convert_src[] =
     "  return float4(rgb((q.x&1)?v.w:v.y,c),1);}"
     " if(kind==5){return float4(P.Load(int3(q,0)).rgb,1);}"                                   /* RGB32 (BGRA bytes, read as BGRA) */
     " if(kind==3){uint b=(uint)q.x*3;float3 v=float3(Y.Load(int3(b+2,q.y,0)),Y.Load(int3(b+1,q.y,0)),Y.Load(int3(b,q.y,0)));return float4(v,1);}" /* BGR24 bytes */
-    " float y=Y.Load(int3(q,0));float2 c=UV.SampleLevel(s,float2((q.x+1.0)/W,(q.y+0.5)/H),0);"
+    " float2 u=float2((q.x+1.0)/W,(q.y+0.5)/H);float y=Y.Load(int3(q,0));float2 c=UV.SampleLevel(s,u,0);[branch]if(noise+edge>0)clean(q,u,y,c);"
     " if(kind==1){y=y*65535.0/65280.0;c=c*65535.0/65280.0;}"                               /* P010: 10 bits in the upper part */
     " float3 o=rgb(y,c);if(pq){uint h=(uint)q.x*1973u+(uint)q.y*9277u;h=(h<<13)^h;h=h*(h*h*15731u+789221u)+1376312589u;"
     "  o=saturate(o+((float)(h&1023u)/1023.0-0.5)/255.0);}"                               /* HDR10: dither to 8 bits */
@@ -54,7 +68,21 @@ static const char ps_convert_src[] =
 // What goes to the screen: as it is, or (HDR) as HDR10. Ordinary brightness stays at the chosen white; the brightest parts go on towards
 // the monitor's peak. Colours keep their tone.
 static const char out_src[] =
-    "cbuffer Out:register(b1){float hdr;float white;float peak;float pqin;};"
+    "cbuffer Out:register(b1){float hdr;float white;float peak;float pqin;float4 look;float4 gr1;float4 gr2;};"
+    // 12-29 richer colours: colours that are there grow; the pale and yellowish (road, walls, clothes) stay as the game has them (user), skin less; a very
+    // soft S curve; what would leave the range gives up saturation, not hue
+    "float3 vivid(float3 c){float v=look.x;if(v<=0)return c;c=saturate(c);float mx=max(c.r,max(c.g,c.b)),mn=min(c.r,min(c.g,c.b)),st=mx-mn,y=dot(c,float3(0.2126,0.7152,0.0722));"
+    " float u=(c.g-c.b)/(c.r-c.b+0.01),skin=saturate((c.r-c.b)*5)*saturate((c.r-c.g)*8)*saturate((u+0.02)*9)*saturate((0.78-u)*7);"
+    " float a=pow(max(y,1e-5),1/(1+0.03*v)),b=a+(a*a*(3-2*a)-a)*0.18*v;"
+    " float w=max(0,min(c.r,c.g)-c.b)/(st+0.01),q=saturate((st/(mx+0.02)-0.10-0.16*w)/0.36);q=q*q*(3-2*q);float k=1+v*2.4*(1-st)*(1-0.85*skin)*q*(1-0.75*w);"
+    " float3 o=b+(c-y)*k*(0.5+0.5*(b+0.02)/(y+0.02));float hi=max(o.r,max(o.g,o.b)),lo=min(o.r,min(o.g,o.b)),t=1;"
+    " if(hi>1)t=(1-b)/(hi-b);if(lo<0)t=min(t,b/(b-lo));return saturate(b+(o-b)*t);}"
+    // 12-30 the colour tab (gr1: light, contrast, saturation, warmth; gr2: tint, shade, 1 on, split): black stays black and white white with
+    // light, shade and contrast (curves on the brightness, the colour goes along); warmth and tint keep the brightness
+    "float3 grade(float3 c){const float3 Y=float3(0.2126,0.7152,0.0722);c=saturate(c);float y0=dot(c,Y);c*=float3(1+0.16*gr1.w+0.06*gr2.x,1-0.08*gr2.x,1-0.16*gr1.w+0.06*gr2.x);"
+    " float y=max(dot(c,Y),1e-4);c*=y0/y;y=max(y0,1e-4);float a=pow(y,exp2(-0.8*gr1.x-0.9*gr2.y*(1-y)*(1-y)));a=saturate(a+(a*a*(3-2*a)-a)*0.8*gr1.y);"
+    " c*=a/y;float sa=gr1.z<0?1+gr1.z:1+gr1.z*0.9;c=a+(c-a)*sa;float hi=max(c.r,max(c.g,c.b)),lo=min(c.r,min(c.g,c.b)),t=1;"
+    " if(hi>1)t=(1-a)/max(hi-a,1e-4);if(lo<0)t=min(t,a/max(a-lo,1e-4));return saturate(a+(c-a)*saturate(t));}"
     "float3 pq_nits(float3 e){float3 p=pow(saturate(e),1.0/78.84375);return 10000.0*pow(max(p-0.8359375,0)/(18.8515625-18.6875*p),1.0/0.1593017578125);}"
     "float3 sdr_of_pq(float3 e){float3 l=mul(float3x3(1.6605,-0.5876,-0.0728,-0.1246,1.1329,-0.0083,-0.0182,-0.1006,1.1187),pq_nits(e))/203.0;"
     " l=max(l,0);float m=max(l.r,max(l.g,l.b));float t=m<=0.8?m:0.8+0.2*(1-exp(-(m-0.8)/0.2));"
@@ -66,7 +94,7 @@ static const char out_src[] =
     "Texture2D Hud:register(t1);SamplerState s:register(s0);" // 12-15 game link: the game's HUD, its colour already multiplied by its alpha; nothing bound reads 0
     // blended in linear light, as the game does it (checked against its back buffer: 0.2 of 255 apart on average)
     "float3 to_l(float3 x){return x<=0.04045?x/12.92:pow((x+0.055)/1.055,2.4);}float3 to_s(float3 x){return x<=0.0031308?x*12.92:1.055*pow(max(x,1e-9),1/2.4)-0.055;}"
-    "float3 picture(float3 c,float2 uv){float4 hd=Hud.SampleLevel(s,uv,0);if(hd.a>0)c=to_s(to_l(c)*(1-hd.a)+hd.a*to_l(saturate(hd.rgb/hd.a)));float3 o=sent(c);if(pqin>0.5)o=hdr>0.5?c:sdr_of_pq(c);return o;}";
+    "float3 picture(float3 c,float2 uv){float4 hd=Hud.SampleLevel(s,uv,0);if(hd.a>0)c=to_s(to_l(c)*(1-hd.a)+hd.a*to_l(saturate(hd.rgb/hd.a)));float3 o=sent(pqin>0.5?c:gr2.z>0&&(gr2.w<=0||uv.x>=0.5)?grade(vivid(c)):vivid(c));if(pqin>0.5)o=hdr>0.5?c:sdr_of_pq(c);return o;}";
 static const char ps_show_src[] = "Texture2D t:register(t0);float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return float4(picture(t.Sample(s,uv).rgb,uv),1);}";
 // Bicubic scale (5 taps) and contrast adaptive sharpen; k0.x = strength.
 static const char ps_sharp_src[] =
@@ -395,6 +423,26 @@ static int engine_w, engine_h, engine_model = -1;
 static bool engine_multi, engine_fine; // fine: FSR 3 at 4K with the full flow
 static bool engine_words;             // 12-24: VFG was opened with the moving HUD apart (the text protection of VFG)
 static bool engine_two;               // 12-11: opened with two VFG models (high in the middle); part of what opens it again
+// 12-29 (user: "프쏙도 VFG 해상도 선택 할 수 있게 해줘"): NVIDIA's own VFG file reads FGX_LARGE_FLOW_RESOLUTION with the C runtime's getenv
+// when it is opened (medium only): the short side of the picture it looks for the motion in, 540 unless told.
+static int engine_vfgres;
+// 12-30: with the quality on automatic a card that cannot keep up at a chosen 720p-1080p goes to 540p first, only then to low
+static volatile bool vfg_res_low;
+static LONG vfg_res_seen = -1;
+static int vfg_res_px(int h) { if (vfg_res_seen != tune.vfg_res) { vfg_res_seen = tune.vfg_res; vfg_res_low = false; } if (vfg_res_low && tune.vfg_q == 3) return 540; static const int px[4] = {540, 720, 864, 1080}; return bench_running ? 540 : std::max(540, std::min(h, px[std::clamp((int)tune.vfg_res, 0, 3)])); }
+bool video_vfg_res_lowered() { return tune.vfg_q == 3 && tune.vfg_res > 0 && vfg_res_low; }
+static void vfg_res_say(int px)
+{
+    static bool told;
+    if (px == 540 && !told) return;
+    told = true;
+    char v[8]; sprintf(v, "%d", px);
+    SetEnvironmentVariableA("FGX_LARGE_FLOW_RESOLUTION", px == 540 ? nullptr : v);
+    typedef int(__cdecl * Put)(const char *, const char *);
+    HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
+    if (Put put = crt ? (Put)(void *)GetProcAddress(crt, "_putenv_s") : nullptr) put("FGX_LARGE_FLOW_RESOLUTION", px == 540 ? "" : v);
+    logf("engine: VFG medium looks for the motion at %dp", px);
+}
 static int engine_vfgq = -1;          // VFG quality the engine (or the VFG beside DLSS FG) was opened with
 // 1.1.7 (12-09, user): VFG quality automatic = high where the card keeps up, else low (medium blends two pictures where the motion
 // is large: 15 fps sample, scooter in three, railings twisted; high: least error 0.103 and sharp, low: lightest and clean).
@@ -541,6 +589,7 @@ static bool nr_wanted();
 // keep their rate. Judged once a second (setup thread): what one original costs the card against the time there is for it.
 static volatile int nr_every_now = 1;
 int video_nr_every() { return nr_every_now; }
+static bool vfg_size_first(double took, double src);
 static void nr_share_judge(double nr_one, double gen, double every_ms)
 {
     static const int fixed = [] { wchar_t v[4] = L""; return GetEnvironmentVariableW(L"PKAPP_NR_SHARE", v, 4) ? _wtoi(v) : -1; }(); // tests: 0 off, 1-6 fixed
@@ -567,6 +616,9 @@ static void nr_share_judge(double nr_one, double gen, double every_ms)
     up = (busy_behind || need(now) > 0.92 * every_ms) && nr_one / now > 0.12 * every_ms ? up + 1 : 0;
     down = now > 1 && !busy_after && need(now - 1) < 0.72 * every_ms ? down + 1 : 0;
     int next = now;
+    // 12-30 (the card filled to 94% by a second program, 2 layers, 4x): DLSS 5 went to every second original (it trembles more) while
+    // the finer VFG motion size was kept. The size goes first; DLSS 5 only when that was not enough (5 s later at the earliest).
+    if (up >= 2 && now == 1 && vfg_size_first(need(1), every_ms)) { up = -3; return; }
     if (up >= 2 && now < 6) next = now + 1;
     else if (down >= hold) next = now - 1;
     if (next == now) return;
@@ -1030,14 +1082,15 @@ static bool make_map(Map &x, int w, int h, DXGI_FORMAT f)
     else ctx->ClearUnorderedAccessViewUint(x.u, zero);
     return true;
 }
-static LONG range_used;
+static LONG range_used, clean_used;
 static volatile bool pq_input; // the picture is HDR10 (PQ, BT.2020) from a game console
 static LONG range_of(const VideoFormat &f) { return tune.range == 1 || (tune.range == 0 && f.full); }
 static void convert_constants(const VideoFormat &f) // inside gl
 {
     range_used = range_of(f);
     pq_input = f.pixel == Pixel::p010 && tune.hdr_in != 0;
-    struct { UINT w, h, kind, full, sd, flip, pq, pad; } c = {(UINT)f.w, (UINT)f.h, f.pixel == Pixel::nv12 ? 0u : f.pixel == Pixel::p010 ? 1u : f.pixel == Pixel::yuy2 ? 2u : f.pixel == Pixel::uyvy ? 4u : f.pixel == Pixel::bgra ? 5u : 3u, (UINT)range_used, f.h < 720 ? 1u : 0u, f.bottom_up ? 1u : 0u, (UINT)pq_input, 0};
+    struct { UINT w, h, kind, full, sd, flip, pq, pad; float noise, edge, rest[2]; } c = {(UINT)f.w, (UINT)f.h, f.pixel == Pixel::nv12 ? 0u : f.pixel == Pixel::p010 ? 1u : f.pixel == Pixel::yuy2 ? 2u : f.pixel == Pixel::uyvy ? 4u : f.pixel == Pixel::bgra ? 5u : 3u, (UINT)range_used, f.h < 720 ? 1u : 0u, f.bottom_up ? 1u : 0u, (UINT)pq_input, 0, (float)tune.noise / 100.f, (float)tune.edges / 100.f, {0, 0}};
+    clean_used = tune.noise * 1000 + tune.edges;
     ctx->UpdateSubresource(cb_convert, 0, nullptr, &c, 0, 0);
 }
 static bool make_input(const VideoFormat &f)
@@ -1760,16 +1813,25 @@ static int plain_of(int shown)
     return raw_changed[k] ? NRO0 + k : k < INPUTS ? k : SPARE0 + k - INPUTS;
 }
 static ID3D11ShaderResourceView *original_view(int slot) { return srvTex[slot]; }
-// 1 to 5: 0.75, 1, 1.25, 1.5 and 2 layers. Above 1 the second layer is mixed in.
+// 12-29 (user): 1 to 10, half a layer each: 0.5, 1, 1.5 ... 5. At a half, the last layer is half mixed in.
 struct NrStep { int layers; float power, blend; };
 static NrStep nr_step_of()
 {
-    static const NrStep all[5] = {{1, 0.75f, 1}, {1, 1, 1}, {2, 1, 0.25f}, {2, 1, 0.5f}, {2, 1, 1}};
-    return all[std::min(5L, std::max(1L, (long)tune.nr_layers)) - 1];
+    const int n = (int)std::min(10L, std::max(1L, (long)tune.nr_layers));
+    static const bool looks = GetEnvironmentVariableW(L"PKAPP_NR_LOOKS", nullptr, 0) > 0; // tests: a look of the network for every layer, as it was
+    if (!looks) return n == 1 ? NrStep{1, 0.5f, 1} : NrStep{1, 1, (float)n * 0.5f};
+    return n == 1 ? NrStep{1, 0.5f, 1} : NrStep{(n + 1) / 2, 1, n & 1 ? 0.5f : 1.f};
 }
 // Skin, 0 to 100: how young. 0: all the structure the network gives people. More: less of it, and the skin is smoothed as well.
 static float nr_skin_of() { return std::max(0.f, 1.f - (float)tune.nr_skin / 50.f * 0.7f); }
-static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0, nr_every_now}; }
+static void colour_tab(float *k) // the eight numbers of grade()
+{
+    const LONG v[6] = {tune.c_light, tune.c_contrast, tune.c_color, tune.c_warm, tune.c_tint, tune.c_shade};
+    for (int i = 0; i < 6; i++) k[i] = (float)v[i] / 100.f;
+    k[6] = v[0] || v[1] || v[2] || v[3] || v[4] || v[5] ? 1.f : 0.f;
+    k[7] = tune.c_split ? 1.f : 0.f;
+}
+static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0, nr_every_now, false, tune.nr_real ? 1.f : 0.f}; }
 // 12-25: DLSS 5 against the picture without it: the left half of `to` is the plain one again, a white line between. Inside gl.
 static void split_line(int to)
 {
@@ -1903,6 +1965,8 @@ static void hl_watch()
         const double cost = std::max(0.0, hl_ready_on - num.ready.get());
         hl_again = t + 5000;
         if (num.made.get() + cost > 0.7 * src_ms) return; // 5080 + DLSS 5: 4K 30 fps 4x 0.59, 60 fps 4x 0.89 (that went from 180 to 120 fps at each try)
+        // 12-30: at 3x / 4x the first made picture says little about the whole pair (12.8 ms, the pair 27 of 33: back on, 108 fps at once)
+        if (tune.mult > 2 && num.generate.get() + cost > 0.8 * src_ms) return;
         hl_back_at = t;
         InterlockedExchange(&hl_rest, 0);
         first = 0;
@@ -2326,7 +2390,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     if (stream.slot != slot || !streamed) stream.rows = 0;
     stream.buffer = -1;
     AcquireSRWLockExclusive(&gl.l);
-    if (range_used != range_of(fmt)) { convert_constants(fmt); stream.rows = 0; } // what came in so far was converted the old way
+    if (range_used != range_of(fmt) || clean_used != tune.noise * 1000 + tune.edges) { convert_constants(fmt); stream.rows = 0; } // what came in so far was converted the old way
     if (!gsrc)
     {
         bool mapped = true;
@@ -2762,11 +2826,21 @@ static bool game_time_on(const Job &j)
     const double scan = 1000.0 / (fmt.fps > 10 ? fmt.fps : 60.0);
     static double short_share = 0;
     static bool mixed = false;
-    short_share = 0.95 * short_share + 0.05 * (pair < 1.5 * scan ? 1.0 : 0.0);
     const bool slow = src_ms > 1.3 * scan; // the game is not at the card's own rate
+    // 12-30 (20 minute run at 30 fps, 4x with DLSS 5): three pictures that came one scan late, each followed by a pair of one scan
+    // (3 + 1 scans where 2 + 2 were due), were taken for a game between 30 and 60: game time off for 1.5 s, 96 fps shown. A short
+    // pair right after a long one is the same steady game catching up: not counted, and it stays on game time with the pictures
+    // that fit (two for 4x), so D does not start over. PKAPP_CATCHUP=0: as before.
+    static const bool catch_on = [] { wchar_t e[4]; return !(GetEnvironmentVariableW(L"PKAPP_CATCHUP", e, 4) && e[0] == L'0'); }();
+    static double owed = 0; // how much longer than usual the pair before was, not yet caught up
+    const double usual = scan * std::max(1.0, std::floor(src_ms / scan + 0.25));
+    const bool catching = catch_on && slow && usual > 1.5 * scan && pair < 1.5 * scan && owed > 0.5 * scan;
+    owed = std::min(2.0 * scan, std::max(0.0, pair > usual + 0.5 * scan ? pair - usual : catching ? owed - (usual - pair) : 0.0));
+    short_share = 0.95 * short_share + 0.05 * (pair < 1.5 * scan && !catching ? 1.0 : 0.0);
     if (!mixed && slow && short_share > 0.1) { mixed = true; logf("gametime: off (pairs of %.0f fps among slower ones)", fmt.fps); }
     else if (mixed && (!slow || short_share < 0.03)) { mixed = false; logf("gametime: on again"); }
     if (mixed) return false;
+    if (catching) return true;
     return pair >= 0.6 * src_ms && pair <= 2.6 * src_ms;
 }
 // 1.0.4: shown over its own time, a 50 ms pair of 4x had its 4 pictures 12.5 ms apart and a 33 ms pair 8.3 ms: with G-SYNC the
@@ -3044,6 +3118,16 @@ static double gap_after_original()
 // shown alone until a try is fast enough.
 // 12-12 (user: "배수를 내리는게 아니고 ... VFG 높음에서 보통 > 낮음으로"; only what is set to automatic): where the multiplier used to be
 // lowered (originals skipped, or slow pairs in a row) the automatic VFG quality goes one step down first; false: nothing left
+static bool vfg_size_first(double took, double src) // only the motion size (automatic quality, medium): true when it was lowered now
+{
+    if (!vfg_auto_floor() || tune.vfg_q != 3 || bench_running || engine_family() != FAMILY_VFG || engine_vfgq != 1 || engine_vfgres <= 540 || vfg_res_low) return false;
+    vfg_res_low = true; vfg_lowered();
+    logf("engine: VFG motion size automatic: %d -> 540 (before DLSS 5 looks less often, %.1f ms for %.1f)", engine_vfgres, took, src);
+    vfg_grace = GetTickCount64() + 4000;
+    vfg_floor_at = GetTickCount64();
+    gpu_wake("VFG motion size lower");
+    return true;
+}
 static bool vfg_step_down(const char *why, double took, double src)
 {
     if (!vfg_auto_floor() || tune.vfg_q != 3 || bench_running || (engine_family() != FAMILY_VFG && engine_family() != FAMILY_DLSSG)) return false;
@@ -3052,6 +3136,11 @@ static bool vfg_step_down(const char *why, double took, double src)
         vfg_low_h = H; vfg_lowered();
         if (vfg_remember()) ini_set(vfg_low_key().c_str(), 1);
         logf("engine: VFG quality automatic: high -> %s (%s, %.1f ms for %.1f; the multiplier is kept)", vfg_mix() ? "medium" : "low", why, took, src);
+    }
+    else if (engine_vfgq == 1 && engine_vfgres > 540 && !vfg_res_low)
+    {
+        vfg_res_low = true; vfg_lowered();
+        logf("engine: VFG motion size automatic: %d -> 540 (%s, %.1f ms for %.1f)", engine_vfgres, why, took, src);
     }
     else if (engine_vfgq == 1 && vfg_mix() && !vfg_mix_low)
     {
@@ -3165,8 +3254,10 @@ static void speed_check(double took)
         if ((engine_family() == FAMILY_VFG || engine_family() == FAMILY_DLSSG) && tune.vfg_q == 3 && vfg_mix() && !vfg_mix_low && engine_vfgq == 1 && tnow > vfg_grace && vfg_auto_floor() && (num.too_slow || slow_count >= 30) && took > 0.95 * src_ms)
         {
             if (num.too_slow) { InterlockedExchange(&num.too_slow, 0); logf("engine: made pictures again (VFG low)"); }
-            vfg_mix_low = true; vfg_lowered(); slow_count = 0; vfg_grace = GetTickCount64() + 4000;
-            logf("engine: VFG quality automatic: medium -> low (%.1f ms for %.1f)", took, src_ms);
+            const bool size = engine_vfgres > 540 && !vfg_res_low;
+            if (size) vfg_res_low = true; else vfg_mix_low = true;
+            vfg_lowered(); slow_count = 0; vfg_grace = GetTickCount64() + 4000;
+            logf("engine: VFG quality automatic: %s (%.1f ms for %.1f)", size ? "motion size -> 540" : "medium -> low", took, src_ms);
             gpu_wake("VFG quality low");
             vfg_floor_at = GetTickCount64();
             return;
@@ -3200,11 +3291,13 @@ static void speed_check(double took)
                         guard_say(tr(L"그래픽카드가 VFG 높음 화질을 따라가지 못해 보통으로 바꿨어요", L"The graphics card could not keep up with VFG high quality: medium is used"));
                         return;
                     }
-                    vfg_mix_low = true; vfg_lowered();
-                    logf("engine: VFG quality automatic: medium -> low (%lld of %lld originals came while the engine was busy)", (long long)k2, (long long)s2);
+                    const bool size = engine_vfgres > 540 && !vfg_res_low; // 12-30: the finer motion goes first here too
+                    if (size) vfg_res_low = true; else vfg_mix_low = true;
+                    vfg_lowered();
+                    logf("engine: VFG quality automatic: %s (%lld of %lld originals came while the engine was busy)", size ? "motion size -> 540" : "medium -> low", (long long)k2, (long long)s2);
                     gpu_wake("VFG quality low");
                     if (!vfg_auto_lower()) vfg_floor_at = GetTickCount64(); // 12-11/12: told on the home screen only
-                    else guard_say(tr(L"그래픽카드가 VFG 보통 화질도 따라가지 못해 낮음으로 바꿨어요", L"The graphics card could not keep up with VFG medium quality: low is used"));
+                    else if (!size) guard_say(tr(L"그래픽카드가 VFG 보통 화질도 따라가지 못해 낮음으로 바꿨어요", L"The graphics card could not keep up with VFG medium quality: low is used"));
                     return;
                 }
             }
@@ -4080,11 +4173,11 @@ static DWORD WINAPI setup_main(void *)
         int want = tune.model, w = W, h = H;
         if (w <= 0 || !tex[0]) continue;
         { // the trial of DLSS 5
-            static int nw, nh, ns = -1, nl = -1, nk = -1, nc = -1, nm = -1, again;
+            static int nw, nh, ns = -1, nl = -1, nk = -1, nc = -1, nm = -1, nli = -1, again;
             static bool was, trying;
             bool asked = tune.nr && (!bench_running || bench_nr);
             int lines = tune.nr_size == 0 ? 720 : tune.nr_size == 1 ? 1080 : 4320;
-            bool other = nw != w || nh != h || ns != tune.nr_style || nl != lines || nk != nr_step_of().layers || nc != nr_choice() || nm != tune.nr_model;
+            bool other = nw != w || nh != h || ns != tune.nr_style || nl != lines || nk != nr_step_of().layers || nc != nr_choice() || nm != tune.nr_model || nli != tune.nr_light;
             if (!asked || other) { InterlockedExchange(&nr_bad, 0); again = 0; }
             if (trying && (!asked || nr_good > 60)) { trying = false; ini_set(L"nr_trying", 0); } // it works
             bool on = nr_wanted();
@@ -4116,10 +4209,11 @@ static DWORD WINAPI setup_main(void *)
                 nk = nr_step_of().layers;
                 nc = nr_choice();
                 nm = tune.nr_model;
+                nli = tune.nr_light;
                 InterlockedExchange(&nr_good, 0);
                 trying = true;
                 ini_set(L"nr_trying", 1); // if the program does not survive this, it is off at the next start
-                std::string why = fence ? nr_open(dev, adapter, w, h, lines, ns, nk, nm) : "Direct3D 11.4";
+                std::string why = fence ? nr_open(dev, adapter, w, h, lines, ns, nk, nm, nli / 100.f) : "Direct3D 11.4";
                 if (why.empty() && again > 2) { why = "it stops again and again"; nr_close(); }
                 if (!why.empty())
                 {
@@ -4212,13 +4306,14 @@ static DWORD WINAPI setup_main(void *)
         // 12-11 (user: 120 fps at 4x, after the benchmark only 3x until restarted): the benchmark ended on 2x with high, and back on
         // 4x nothing opened VFG again, so high stayed alone (no medium beside) and was too slow for 4x
         const bool two_now = vfg_mix() && vfgq == 2 && tune.vfg_q == 3 && tune.mult >= 3 && info->family == FAMILY_VFG;
+        const int vfgres = info->family == FAMILY_VFG || info->family == FAMILY_DLSSG ? vfg_res_px(h) : 0; // 12-29 (user): a change opens VFG again
         const bool words = info->family == FAMILY_VFG && tune.text; // 12-24 (user): off: nothing of it runs, no memory and no time of it either
-        if (engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_vfgq == vfgq && engine_two == two_now && engine_words == words && num.engine_state == 2) continue;
+        if (engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_vfgq == vfgq && engine_two == two_now && engine_words == words && engine_vfgres == vfgres && num.engine_state == 2) continue;
         // 12-12 (user: "줄여줘", the 5080 slowed to a 3070): beside DLSS FG a VFG quality change (automatic high -> medium) opened
         // both again: DLSS FG 0.2 s + VFG 0.55 s with nothing made, then a cold DLSS FG: 1080p 36 / 4K 30 fps shown for 2 s. Now only
         // the VFG is opened again, aside, while DLSS FG goes on making every pair alone; then it is swapped in. PKAPP_ALT_REOPEN=0: as before.
         static const bool alt_reopen = [] { wchar_t v[4] = {}; return !(GetEnvironmentVariableW(L"PKAPP_ALT_REOPEN", v, 4) && v[0] == L'0'); }();
-        if (alt_reopen && info->family == FAMILY_DLSSG && engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_two == two_now && num.engine_state == 2 && engine_vfgq != vfgq && vfg_installed() && !GetEnvironmentVariableW(L"PKAPP_NO_ALT", nullptr, 0))
+        if (alt_reopen && info->family == FAMILY_DLSSG && engine_model == want && engine_w == w && engine_h == h && (!multi || engine_multi) && engine_fine == fine && engine_two == two_now && num.engine_state == 2 && engine_vfgres == vfgres && engine_vfgq != vfgq && vfg_installed() && !GetEnvironmentVariableW(L"PKAPP_NO_ALT", nullptr, 0))
         {
             if (!GetEnvironmentVariableW(L"PKAPP_VFG_MODE", nullptr, 0))
             {
@@ -4275,10 +4370,12 @@ static DWORD WINAPI setup_main(void *)
                 SetEnvironmentVariableW(L"PK_VFG_SIDE", two ? L"1" : nullptr); SetEnvironmentVariableW(L"PK_VFG_HALF", two && vfg_mix_kind() == 2 ? L"1" : nullptr);
                 if (two) logf("engine: VFG two models (high in the middle, medium beside)"); }
             logf("engine: VFG quality %s", vfgq == 0 ? "low" : vfgq == 2 ? "high" : "medium");
+            vfg_res_say(vfgres);
         }
         std::string why = engine.open(*info, w, h, info->family == FAMILY_FSR3 ? fine : flow_level);
         engine_fine = fine;
         engine_vfgq = vfgq;
+        engine_vfgres = vfgres;
         engine_two = two_now;
         if (words && !engine_words) InterlockedExchange(&hl_rest, 0); // switched on by hand: a new chance
         engine_words = words;
@@ -4349,11 +4446,12 @@ static DWORD WINAPI setup_main(void *)
             logf("engine: VFG quality %s tried: a pair %.1f ms for %.1f (%d times, %.0f ms)", vfgq == 2 ? "high" : "medium", best, room, runs, ms_of(qpc() - q0));
             if (!bad && best > room && (vfgq == 2 || (vfg_mix() && !vfg_mix_low)))
             {
-                if (vfgq == 2) vfg_low_h = H; else vfg_mix_low = true;
+                const bool size = vfgq == 1 && vfgres > 540;
+                if (vfgq == 2) vfg_low_h = H; else if (size) vfg_res_low = true; else vfg_mix_low = true;
                 vfg_lowered();
-                if (vfg_remember()) ini_set(vfg_low_key().c_str(), 1);
+                if (vfg_remember() && !size) ini_set(vfg_low_key().c_str(), 1);
                 vfg_floor_at = GetTickCount64();
-                logf("engine: VFG quality automatic: %s before it is shown", vfgq == 2 ? vfg_mix() ? "high -> medium" : "high -> low" : "medium -> low");
+                logf("engine: VFG quality automatic: %s before it is shown", vfgq == 2 ? vfg_mix() ? "high -> medium" : "high -> low" : size ? "motion size -> 540" : "medium -> low");
                 hl_used = false;
                 engine.close();
                 engine_model = -1;
@@ -4673,13 +4771,13 @@ static DWORD WINAPI present_main(void *)
     ID3D11PixelShader *show = make_ps(d, (std::string(out_src) + ps_show_src).c_str()), *sharp = make_ps(d, (std::string(out_src) + ps_sharp_src).c_str()), *label = make_ps(d, (std::string(out_src) + ps_label_src).c_str());
     ID3D11Buffer *cb_out = nullptr;
     bool hdr_now = false;
-    float out_now[4] = {-1};
+    float out_now[16] = {-1};
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     d->CreateSamplerState(&sd, &smp);
-    D3D11_BUFFER_DESC ob{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC ob{64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     d->CreateBuffer(&ob, nullptr, &cb_out);
     D3D11_BLEND_DESC bd{};
     bd.RenderTarget[0].BlendEnable = TRUE;
@@ -4721,7 +4819,8 @@ static DWORD WINAPI present_main(void *)
         c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         c->VSSetShader(vs, nullptr, 0);
         c->PSSetSamplers(0, 1, &smp);
-        float peak = num.hdr_peak > 0 ? (float)num.hdr_peak : 600.f, white = (float)tune.hdr_white, want_out[4] = {hdr_now ? 1.f : 0.f, white, white + std::max(0.f, peak - white) * (float)tune.hdr_boost / 100.f, pq_input ? 1.f : 0.f};
+        float peak = num.hdr_peak > 0 ? (float)num.hdr_peak : 600.f, white = (float)tune.hdr_white, want_out[16] = {hdr_now ? 1.f : 0.f, white, white + std::max(0.f, peak - white) * (float)tune.hdr_boost / 100.f, pq_input ? 1.f : 0.f, (float)tune.vivid / 100.f};
+        colour_tab(want_out + 8);
         if (memcmp(want_out, out_now, sizeof out_now)) { memcpy(out_now, want_out, sizeof out_now); c->UpdateSubresource(cb_out, 0, nullptr, out_now, 0, 0); }
         c->PSSetConstantBuffers(1, 1, &cb_out);
         if (t >= 0 && srv[t] && W > 0 && H > 0)
@@ -4878,7 +4977,7 @@ static DWORD WINAPI present_main(void *)
         else WaitForSingleObject(item_wake, (DWORD)std::max(1.0, left - 1.0));
         return true;
     };
-    LONG look[4] = {}; // what changes the look of a picture that stands still
+    LONG look[6] = {}; // what changes the look of a picture that stands still
     while (!stop_all)
     {
         bool hdr_want = (tune.hdr || pq_input) && num.hdr == 2;
@@ -4958,7 +5057,8 @@ static DWORD WINAPI present_main(void *)
         if (!have)
         {
             // A change of the label or the window is drawn with the next picture; without pictures, now.
-            const LONG now_look[4] = {tune.fit, tune.sharpen + 1000 * tune.hdr_white, tune.sharpen_made + 10 * tune.hdr_boost, tune.corner};
+            const LONG now_look[6] = {tune.fit + 10 * tune.vivid, tune.sharpen + 1000 * tune.hdr_white, tune.sharpen_made + 10 * tune.hdr_boost, tune.corner,
+                                      tune.c_light + 1000 * tune.c_contrast + 1000000 * tune.c_color, tune.c_warm + 1000 * tune.c_tint + 1000000 * tune.c_shade + 500000000 * tune.c_split};
             if (memcmp(look, now_look, sizeof look)) { memcpy(look, now_look, sizeof look); InterlockedExchange(&redraw, 1); }
             if (redraw && ms_of(qpc() - last_present) > 100)
             {
@@ -5074,7 +5174,8 @@ static DWORD WINAPI present_main(void *)
             // 12-22 (user): "originals only" is the game's own picture, without DLSS 5 (it was what is shown, less the made pictures)
             const int rec_tex = !rec_made && !it.made && plain_of(it.tex) >= 0 ? plain_of(it.tex) : it.tex;
             ID3D11ShaderResourceView *rec_pic = srv[rec_tex];
-            if (rec_on() && hud_of(it.arrival)) // the file gets the HUD too: both into one picture first
+            static const bool rec_look = getenv("PKAPP_REC_LOOK") != nullptr; // tests: the file gets the sharpening and the colours of the screen
+            if (rec_on() && (rec_look || hud_of(it.arrival))) // the file gets the HUD too: both into one picture first
             {
                 static ID3D11Texture2D *rt; static ID3D11RenderTargetView *rr; static ID3D11ShaderResourceView *rs; static int rw, rh;
                 if (rw != W || rh != H || !rs)
@@ -5087,7 +5188,8 @@ static DWORD WINAPI present_main(void *)
                 }
                 if (rs)
                 {
-                    float sdr[4] = {0, 200, 200, 0};
+                    float sdr[16] = {0, 200, 200, 0, rec_look ? (float)tune.vivid / 100.f : 0.f};
+                    if (rec_look) colour_tab(sdr + 8);
                     c->UpdateSubresource(cb_out, 0, nullptr, sdr, 0, 0);
                     out_now[0] = -1;
                     ID3D11ShaderResourceView *two[2] = {srv[rec_tex], hud_of(it.arrival)}, *off[2] = {};
@@ -5096,7 +5198,8 @@ static DWORD WINAPI present_main(void *)
                     c->RSSetViewports(1, &v);
                     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     c->VSSetShader(vs, nullptr, 0);
-                    c->PSSetShader(show, nullptr, 0);
+                    if (rec_look && tune.sharpen && sharp) c->PSSetConstantBuffers(0, 1, &cb);
+                    c->PSSetShader(rec_look && tune.sharpen && sharp ? sharp : show, nullptr, 0);
                     c->PSSetSamplers(0, 1, &smp);
                     c->PSSetConstantBuffers(1, 1, &cb_out);
                     c->PSSetShaderResources(0, 2, two);
@@ -5384,8 +5487,9 @@ bool video_start(HWND w)
     cs_block = make_cs(dev, hud_src, "cs_block");
     cs_detail = make_cs(dev, hud_src, "cs_detail");
     cs_gain = make_cs(dev, hud_src, "cs_gain");
-    D3D11_BUFFER_DESC b{32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC b{48, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     dev->CreateBuffer(&b, nullptr, &cb_convert);
+    b.ByteWidth = 32;
     dev->CreateBuffer(&b, nullptr, &cb_text);
     b.ByteWidth = 16;
     dev->CreateBuffer(&b, nullptr, &cb_hud);

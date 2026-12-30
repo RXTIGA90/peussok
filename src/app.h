@@ -46,6 +46,7 @@ void tuning_save();                  // everything that is set in the window
 void tuning_reset_keys(std::initializer_list<const wchar_t *> keys); // the settings of one tab, as on the first start
 void tuning_reset();                 // as on the first start
 void app_topmost();
+void demo_hdr(); // the shop edition only
 bool app_autostart();                // Windows starts the program
 void app_autostart(bool on);
 

@@ -151,4 +151,8 @@ bool korean()
     }();
     return app_language == 1 || (app_language != 2 && ko);
 }
+#ifdef PK_DEMO
+const wchar_t *app_name() { return tr(L"프쏙 데모판", L"PEUSSOK Demo"); }
+#else
 const wchar_t *app_name() { return tr(L"프쏙", L"PEUSSOK"); }
+#endif

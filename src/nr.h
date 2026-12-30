@@ -14,7 +14,7 @@ std::wstring nr_file();                          // the runtime that comes with 
 int nr_there();                                  // the same without waiting: 1 found, 0 none, -1 being looked for
 int nr_choice();                                 // changes when the file is looked at again
 // Setup thread; takes a second the first time. Empty: ready.
-std::string nr_open(ID3D11Device *dev, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers, int model); // layers 1-5: the network looks at its own picture again
+std::string nr_open(ID3D11Device *dev, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers, int model, float light); // layers 1-5: the network looks at its own picture again
 void nr_prepare();                               // its shaders, ahead of time (does not wait)
 void nr_close();
 void nr_before_dlssg();                          // before the DLSS FG engine starts NGX: the driver learns where the DLSS 5 file is
@@ -24,7 +24,7 @@ bool nr_ready(int w, int h);
 // How much of the change is used: everything, its fine part, its broad part (light), and how much of the original colour stays. 1: as it comes.
 // blend: how much of the last layer over the one before (1: all of it). skin: how much structure the network gives people (0-1, below 0 its own
 // choice). smooth: skin keeps its own texture and loses a little of it, so that faces do not look older.
-struct NrLook { float power, detail, tone, keep, blend, skin, smooth, steady; bool fast; int every = 1; bool light = false; }; // light: no time to spare between the pictures (the change is carried the simple way)
+struct NrLook { float power, detail, tone, keep, blend, skin, smooth, steady; bool fast; int every = 1; bool light = false; float real = 0; }; // light: no time to spare between the pictures (the change is carried the simple way)
 // steady: how much of the pictures before (0-1)
 // key: 0-4, where this picture's change is kept for nr_between.
 bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &look, int key, bool later = false);

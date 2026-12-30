@@ -2,6 +2,7 @@
 // Peussok: shows a capture card's picture with frame generation, without any other program.
 #include "vrr.h"
 #include "app.h"
+#include "hdr.h"
 #include "theme.h"
 #include "bench.h"
 #include "guard.h"
@@ -88,8 +89,8 @@ void replay_stop();
 // ---- settings ----
 struct Entry { const wchar_t *key; volatile LONG *v; int min, max; };
 static const Entry entries[] = {
-    {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3}, {L"vfg_quality", &tune.vfg_q, 0, 3},
-    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"even_detail", &tune.even_detail, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"overlay", &tune.overlay, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 5}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_beauty", &tune.nr_beauty, 0, 100}, {L"nr_men", &tune.nr_men, 0, 1}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1}, {L"nr_model", &tune.nr_model, 0, 1},
+    {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3}, {L"vfg_quality", &tune.vfg_q, 0, 3}, {L"vfg_res", &tune.vfg_res, 0, 3},
+    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"vivid", &tune.vivid, 0, 100}, {L"c_light", &tune.c_light, -100, 100}, {L"c_contrast", &tune.c_contrast, -100, 100}, {L"c_color", &tune.c_color, -100, 100}, {L"c_warm", &tune.c_warm, -100, 100}, {L"c_tint", &tune.c_tint, -100, 100}, {L"c_shade", &tune.c_shade, -100, 100}, {L"even_detail", &tune.even_detail, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"overlay", &tune.overlay, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 10}, {L"nr_light", &tune.nr_light, 0, 100}, {L"nr_real", &tune.nr_real, 0, 1}, {L"noise", &tune.noise, 0, 100}, {L"edges", &tune.edges, 0, 100}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_beauty", &tune.nr_beauty, 0, 100}, {L"nr_men", &tune.nr_men, 0, 1}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1}, {L"nr_model", &tune.nr_model, 0, 1},
     {L"range", &tune.range, 0, 2}, {L"fit", &tune.fit, 0, 1}, {L"osd", &tune.osd, 0, 3}, {L"corner", &tune.corner, 0, 3}, {L"volume", &audio_volume, 0, 100}, {L"mute", &audio_mute, 0, 1}, {L"audio_delay", &audio_delay, 0, 300}, {L"rec_codec", &rec_codec_pref, 0, 2}, {L"rec_quality", &rec_quality, 0, 2}, {L"rec_sound", &rec_sound, 0, 1}, {L"rec_made", &rec_made, 0, 1}, {L"on", &tune.on, 0, 1}, {L"cards", &app.cards, 0, 0xfff},
     {L"mine_hue", &mine_hue, 0, 359}, {L"mine_sat", &mine_sat, 0, 100}, {L"mine_base", &mine_base, 0, 359}, {L"mine_dark", &mine_dark, 0, 40}, {L"mine_glow", &mine_glow, 0, 120}};
 static LONG first[sizeof entries / sizeof entries[0]];
@@ -151,8 +152,48 @@ static void protect_reset() // back to the recommendation of the model in use
     tune.share = share; tune.margin_x10 = margin;
     protect_model = tune.model;
 }
+#ifdef PK_DEMO
+// 12-29 (user): the edition for a shop: sharper, DLSS 5 stronger, HDR, richer colours. These are its defaults, so every "reset" button
+// comes back to them too. Its settings stay in its own folder (portable.txt); the first start takes the capture card from the
+// installed PEUSSOK.
+static void demo_defaults()
+{
+    tune.sharpen = 35; tune.vivid = 15; tune.mult = 4; tune.on = 1;
+    tune.nr = 1; tune.nr_size = 1; tune.nr_layers = 4; tune.nr_power = 100; tune.nr_light = 100; tune.vfg_res = 0; tune.nr_detail = 100; tune.nr_tone = 100;
+    tune.hdr = 1; tune.hdr_white = 220; tune.hdr_boost = 80; tune.osd = 0;
+}
+static void demo_first_start()
+{
+    // 12-30 (user: the best of 1 to 3 layers): two layers with the local light, which moves less than 2.5 layers without it
+    if (!ini_int(L"demo_v3", 0)) { ini_set(L"demo_v3", 1); ini_set(L"nr_layers", 4); ini_set(L"nr_power", 100); ini_set(L"nr_light", 100); }
+    // 12-30 (the shop's RTX 5060 Ti: 109 a second and 79 at worst with 720p, 115 and 107 with 540p): the lighter motion size, and automatic quality
+    if (!ini_int(L"demo_v4", 0)) { ini_set(L"demo_v4", 1); ini_set(L"vfg_res", 0); ini_set(L"vfg_quality", 3); }
+    if (ini_int(L"demo_v2", 0)) return;
+    for (auto k : {L"demo_v2", L"nr_looks_v2", L"guide_seen", L"nr_v2", L"nr_order_v2", L"vfgq_v2", L"start_window_v101"}) ini_set(k, 1);
+    ini_set(L"nr_steps", 3);
+    ini_set(L"vivid", 15); // 12-29 (user): an edition that already ran saved 65 and 120
+    wchar_t u[MAX_PATH] = L"", v[600];
+    GetEnvironmentVariableW(L"USERPROFILE", u, MAX_PATH);
+    const std::wstring p = std::wstring(u) + L"\\AppData\\Local\\Peussok\\settings.ini";
+    for (auto k : {L"device", L"sound_in", L"width", L"height", L"fps_x1000", L"pixel", L"fps_chosen", L"hdr_in", L"gpu_name", L"volume", L"audio_delay"})
+        if (GetPrivateProfileStringW(L"app", k, L"", v, 600, p.c_str()) > 0 && !ini_int(k, 0) && ini_text(k, L"").empty()) ini_set(k, std::wstring(v));
+    logf("demo edition: first start");
+}
+#endif
+void demo_hdr() // the shop edition: HDR on in Windows as well, where the monitor has it
+{
+#ifdef PK_DEMO
+    if (app.testing || !tune.hdr || hdr_state(app.window) != 1) return;
+    ini_set(L"hdr_ours", 1);
+    hdr_set(app.window, true);
+#endif
+}
 void tuning_load()
 {
+#ifdef PK_DEMO
+    demo_defaults();
+    demo_first_start();
+#endif
     for (size_t i = 0; i < sizeof first / sizeof first[0]; i++) first[i] = *entries[i].v;
     tune.model = default_model();
     for (auto &e : entries)
@@ -225,9 +266,16 @@ void tuning_load()
     }
     protect_load(tune.model);
     themes_load();
-    if (ini_int(L"nr_steps", 0) != 2) // before 0.7.4 the strength meant whole layers
+    if (ini_int(L"nr_steps", 0) == 2) // 12-29: ten steps of half a layer; before: 0.75, 1, 1.25, 1.5, 2 layers
     {
-        ini_set(L"nr_steps", 2);
+        static const int now[5] = {1, 2, 3, 3, 4};
+        tune.nr_layers = now[std::min(5L, std::max(1L, (long)tune.nr_layers)) - 1];
+        tuning_save();
+        ini_set(L"nr_steps", 3);
+    }
+    if (ini_int(L"nr_steps", 0) != 3) // before 0.7.4 the strength meant whole layers
+    {
+        ini_set(L"nr_steps", 3);
         tune.nr_layers = 2;
         tune.nr_power = tune.nr_detail = tune.nr_tone = 100;
         tune.nr_keep = 0;
@@ -259,8 +307,12 @@ void tuning_load()
     app.show_panel = ini_int(L"panel", 1) != 0;
     app.show_data = ini_int(L"data", 1) != 0;
     app.start_on = ini_int(L"start_on", 0);
+#ifdef PK_DEMO
+    app.start_full = ini_int(L"start_full", 1);
+#else
     app.start_full = ini_int(L"start_full", 2); // 0 as last time, 1 full screen, 2 window (the default since 1.0.1: no full screen by itself)
     if (ini_int(L"start_window_v101", 0) == 0) { ini_set(L"start_window_v101", 1); if (app.start_full == 0) app.start_full = 2; } // once, for settings from before
+#endif
     app.awake = ini_int(L"awake", 1) != 0;
     app.topmost = ini_int(L"topmost", 0) != 0;
     app.see_through = ini_int(L"see_through", 1) != 0;
@@ -289,7 +341,11 @@ void tuning_reset()
     app.hot_mods = MOD_CONTROL | MOD_ALT;
     app.hot_vk = 'G';
     app.start_on = 0;
+#ifdef PK_DEMO
+    app.start_full = 1;
+#else
     app.start_full = 2; // a window
+#endif
     app_language = 0;
     theme_image(L"");
     theme_use(0);
@@ -297,6 +353,7 @@ void tuning_reset()
     app_hotkey();
     app_topmost();
     tuning_save();
+    demo_hdr();
     app_open();
 }
 static const wchar_t *run_key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -1019,6 +1076,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
         else app_open();
     }
     app.testing = testing;
+    demo_hdr();
     SetTimer(app.window, 1, 250, nullptr);
     SetTimer(app.window, 2, 66, nullptr);
     if ((guard_recovered() || guard_unclean()) && !testing && bench_part_there()) { capture.close(); screen.close(); if (bench_resume()) { app.bench_page = true; app_screen_changed(); } }

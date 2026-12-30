@@ -125,7 +125,7 @@ static void writer_loop()
         UINT32 rate = (UINT32)std::max(1.0, vfps * 1000 + 0.5);
         UINT32 mbps = vw * vh >= 3840 * 2000 ? (hevc ? 80 : 120) : vw * vh >= 2560 * 1400 ? (hevc ? 45 : 70) : (hevc ? 25 : 40);
         if (vfps > 75) mbps = mbps * 3 / 2;
-        mbps = rec_quality == 0 ? mbps * 6 / 10 : rec_quality == 2 ? mbps * 16 / 10 : mbps;
+        mbps = rec_quality == 0 ? mbps * 6 / 10 : rec_quality == 2 ? mbps * 16 / 10 : mbps; if (const char *t = getenv("PKAPP_REC_MBPS")) mbps = (decltype(mbps))atoi(t); // tests
         if (SUCCEEDED(hr)) hr = mf.media_type(&out);
         if (SUCCEEDED(hr))
         {
