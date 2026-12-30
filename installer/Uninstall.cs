@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// PEUSSOK uninstaller (1.2.2): removes the files the installer put into this folder (installed-files.txt), the shortcuts and the installed-apps entry.
+// PEUSSOK uninstaller (1.2.3): removes the files the installer put into this folder (installed-files.txt), the shortcuts and the installed-apps entry.
 // Anything else in the folder stays.
 // The settings and the NVIDIA VFG runtime (%LOCALAPPDATA%\Peussok) stay unless the person chooses to remove them.
 // In a folder that needs administrator rights (C:\Program Files) the files are removed by a second run of this program with them (/files).
@@ -12,8 +12,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PEUSSOK Uninstall")]
 [assembly: AssemblyProduct("PEUSSOK")]
-[assembly: AssemblyVersion("1.2.2.0")]
-[assembly: AssemblyFileVersion("1.2.2.0")]
+[assembly: AssemblyVersion("1.2.3.0")]
+[assembly: AssemblyFileVersion("1.2.3.0")]
 
 static class Uninstall
 {

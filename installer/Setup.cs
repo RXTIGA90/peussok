@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// PEUSSOK installer (1.2.2). One file: the program is a zip inside this exe (resource "payload.zip").
+// PEUSSOK installer (1.2.3). One file: the program is a zip inside this exe (resource "payload.zip").
 // C:\Program Files\Peussok unless another folder is chosen; Windows asks for administrator rights only when that folder needs them.
 // The asking run keeps what belongs to the person (shortcuts, the installed-apps entry, the VFG runtime); a second run of this same
 // program (/files) with the rights puts only the program's files, and reports through a pipe.
@@ -24,12 +24,12 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PEUSSOK Setup")]
 [assembly: AssemblyProduct("PEUSSOK")]
-[assembly: AssemblyVersion("1.2.2.0")]
-[assembly: AssemblyFileVersion("1.2.2.0")]
+[assembly: AssemblyVersion("1.2.3.0")]
+[assembly: AssemblyFileVersion("1.2.3.0")]
 
 static class Setup
 {
-    public const string Version = "1.2.2";
+    public const string Version = "1.2.3";
     // the place it is already at (another disk, for example); the old place of versions up to 1.2.2 becomes Program Files
     static string DefaultDir
     {
