@@ -82,7 +82,9 @@ Your changes are kept per model. "Recommended for this model" in a setting's des
 
 ## Features
 
-- **DLSS 5** (NVIDIA RTX 30 or newer): a more lifelike game picture (strength 1-5, softer skin, face filter, less flicker). A split view shows it with and without DLSS 5. The needed file is included; nothing else to download.
+- **DLSS 5** (NVIDIA RTX 30 or newer): a more lifelike game picture (strength 1-10, local light, softer skin, face filter, less flicker). A split view shows it with and without DLSS 5. The needed file is included; nothing else to download.
+- **Color tab**: set brightness, contrast, shadows, saturation, warmth and tint yourself, side by side with the original colors. It does not apply to a console HDR signal.
+- **Picture cleanup**: sharpness, noise reduction and edge smoothing, each one optional.
 - **Recording**: saves what you see (made pictures included), or only the original game picture, with sound to MP4 (Ctrl+Alt+R).
 - **G-SYNC / FreeSync monitors**: smooth, without flicker.
 - **Text and icon protection**: keeps health bars, subtitles, map icons, the compass and other fixed text and icons (HUD) from getting distorted.
