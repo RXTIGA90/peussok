@@ -110,10 +110,10 @@ static const char ps_label_src[] = "Texture2D t:register(t0);float4 main(float4 
 // HUD protection: per pixel, how many originals in a row kept their colour; pixels that stayed long enough (and their
 // neighbours) come from the original. Same rule as the plugin.
 static const char hud_src[] =
-    "Texture2D<float4> Src:register(t0);RWTexture2D<uint> Ref:register(u0);RWTexture2D<uint> Cnt:register(u1);cbuffer P:register(b0){uint W;uint H;uint TOL;uint RUN;};"
-    "[numthreads(16,16,1)]void cs_count(uint3 id:SV_DispatchThreadID){if(id.x>=W||id.y>=H)return;uint3 v=(uint3)(Src[id.xy].rgb*255.0+0.5);uint r=Ref[id.xy];int3 d=abs((int3)v-int3(r&255,(r>>8)&255,(r>>16)&255));"
-    " uint e=0;if(RUN>>8){float lo=1,hi=0;[unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++){float3 c=Src[clamp(int2(id.xy)+int2(x,y),int2(0,0),int2(W-1,H-1))].rgb;float l=max(c.r,max(c.g,c.b));lo=min(lo,l);hi=max(hi,l);}e=(hi-lo)*255.0>=(float)(RUN>>8)?256u:0u;}"
-    " if(max(d.x,max(d.y,d.z))>(int)TOL){Ref[id.xy]=v.x|(v.y<<8)|(v.z<<16);Cnt[id.xy]=e;}else Cnt[id.xy]=min((Cnt[id.xy]&255u)+1,255u)|e;}\n"
+    "Texture2D<float4> Src:register(t0);RWTexture2D<uint> Ref:register(u0);RWTexture2D<uint> Cnt:register(u1);cbuffer P:register(b0){uint W;uint H;uint TOL;uint RUN;};\n#define ST max(TOL>>8,1u)\n" // ST: every ST-th pixel (2: a map half the size, DLSS 5 alone)
+    "[numthreads(16,16,1)]void cs_count(uint3 id:SV_DispatchThreadID){if(id.x>=W||id.y>=H)return;uint3 v=(uint3)(Src[id.xy*ST].rgb*255.0+0.5);uint r=Ref[id.xy];int3 d=abs((int3)v-int3(r&255,(r>>8)&255,(r>>16)&255));"
+    " uint e=0;if(RUN>>8){float lo=1,hi=0;[unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++){float3 c=Src[clamp(int2(id.xy*ST)+int2(x,y),int2(0,0),int2(W*ST-1,H*ST-1))].rgb;float l=max(c.r,max(c.g,c.b));lo=min(lo,l);hi=max(hi,l);}e=(hi-lo)*255.0>=(float)(RUN>>8)?256u:0u;}"
+    " if(max(d.x,max(d.y,d.z))>(int)(TOL&255u)){Ref[id.xy]=v.x|(v.y<<8)|(v.z<<16);Cnt[id.xy]=e;}else Cnt[id.xy]=min((Cnt[id.xy]&255u)+1,255u)|e;}\n"
     "Texture2D<uint> CntR:register(t1);RWTexture2D<uint> Map:register(u2);"
     "[numthreads(16,16,1)]void cs_map(uint3 id:SV_DispatchThreadID){if(id.x>=W||id.y>=H)return;uint m=0;"
     " [unroll]for(int dy=-2;dy<=2;dy++)[unroll]for(int dx=-2;dx<=2;dx++){int2 p=clamp(int2(id.xy)+int2(dx,dy),int2(0,0),int2(W-1,H-1));uint c=CntR[p];m|=(c&255u)>=(RUN&255u)&&((RUN>>8)==0u||(c&256u))?1u:0u;}Map[id.xy]=m;}\n"
@@ -587,13 +587,26 @@ static bool text_still() { return tune.text && engine_family() != FAMILY_VFG; } 
 static bool nr_wanted();
 // 12-16 (user): DLSS 5 looks at every original while it can; behind, at every second to sixth one (nr.cpp share), so that the originals
 // keep their rate. Judged once a second (setup thread): what one original costs the card against the time there is for it.
+static volatile LONG light; // 12-31, see light_wanted()
 static volatile int nr_every_now = 1;
+static const double LOOKS_MS = 33.3; // DLSS 5 alone: the time between two looks of the network
 int video_nr_every() { return nr_every_now; }
 static bool vfg_size_first(double took, double src);
 static void nr_share_judge(double nr_one, double gen, double every_ms)
 {
     static const int fixed = [] { wchar_t v[4] = L""; return GetEnvironmentVariableW(L"PKAPP_NR_SHARE", v, 4) ? _wtoi(v) : -1; }(); // tests: 0 off, 1-6 fixed
     if (fixed >= 0) { nr_every_now = std::max(1, std::min(6, fixed)); return; }
+    // 12-31 (user: DLSS 5 alone over a game on this card, as light as it can be): what the network costs hardly depends on its picture's size
+    // (5080 over Forza: 1.8 ms at 300 lines, 2.6 at 800), so it looks less often: about 30 times a second, its change follows the motion in between
+    // (the change trembles as much as with a look at every one: 0.546 against 0.537)
+    if (light && tune.nr)
+    {
+        static double calm;
+        calm = calm > 0 ? calm + 0.1 * (every_ms - calm) : every_ms;
+        const double want = LOOKS_MS / std::max(3.0, calm);
+        if (want > nr_every_now + 0.75 || want < nr_every_now - 0.75) nr_every_now = std::max(1, std::min(5, (int)(want + 0.5)));
+        return;
+    }
     static ULONGLONG at;
     static int up, down, hold = 5;
     static ULONGLONG lowered_at;
@@ -645,6 +658,7 @@ int video_mult_now() { return mult_now; } // the multiplier really used (lowered
 // PKAPP_MULT_LOWER=1: fewer pictures made as before (tests). 12-12 (user, 3070 19th): where making would stop altogether ("too slow,
 // originals only") one picture fewer is made after all (see speed_check).
 static bool mult_lower() { static const bool r = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_MULT_LOWER", v, 4) && v[0] == L'1'; }(); return r || bench_running; } // the benchmark as before
+static volatile LONG nr_short_mem; // 12-31: over a game on this card: so slow that its memory must be full
 volatile ULONGLONG nr_short_at; // 12-12: DLSS 5 could not keep up (home screen)
 static bool nr_size_lower() { static const bool r = [] { wchar_t v[4] = {}; return GetEnvironmentVariableW(L"PKAPP_NR_SIZE_LOWER", v, 4) && v[0] == L'1'; }(); return r; }
 std::wstring video_nr_note()
@@ -654,6 +668,7 @@ std::wstring video_nr_note()
     if (ago > 120) return {};
     wchar_t t[160];
     (void)ago; // 12-12 (user: "안내가 너무 길고"): one short line, no time
+    if (nr_short_mem) return tr(L"그래픽 메모리가 모자라요 · 게임의 텍스처 품질을 한 단계 낮춰 보세요", L"Graphics memory is full · try a lower texture quality in the game");
     swprintf(t, 160, L"%ls", tr(L"DLSS 5가 못 따라가요 · 처리 해상도를 낮춰 보세요", L"DLSS 5 can't keep up · try a smaller size"));
     return t;
 }
@@ -912,6 +927,7 @@ static bool wait_converted(int slot, UINT64 value)
     }
 }
 
+static volatile LONG from_card; // the last picture was one already on this card (a window, a monitor)
 // ---- textures ----
 static void free_textures(int from, int to)
 {
@@ -946,7 +962,7 @@ static bool make_textures(int from, int to)
              SUCCEEDED(dev->CreateRenderTargetView(tex[i], nullptr, &rtv[i])) && SUCCEEDED(dev->CreateShaderResourceView(tex[i], nullptr, &srvTex[i]));
         release(r);
     }
-    if (from == 0)
+    if (from <= OUT0 && to > OUT0) // the guess of the next picture: with the pictures for generation
     {
         release(pred_rtv);
         release(pred);
@@ -1013,6 +1029,13 @@ void video_link_hud(ID3D11Texture2D *ui, const D3D11_BOX &box, LONGLONG arrival,
     ReleaseSRWLockExclusive(&gl.l);
     link_hud_at[i] = arrival;
 }
+void vram_note(const char *what) // how much of the card's memory this program has, and how much it may have
+{
+    IDXGIAdapter3 *a = nullptr;
+    DXGI_QUERY_VIDEO_MEMORY_INFO i{};
+    if (adapter && SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&a))) && SUCCEEDED(a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &i))) { DXGI_QUERY_VIDEO_MEMORY_INFO o{}; a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &o); logf("vram: %s: %.0f MB (may have %.0f), in the PC's memory %.0f MB", what, i.CurrentUsage / 1048576.0, i.Budget / 1048576.0, o.CurrentUsage / 1048576.0); }
+    release(a);
+}
 static void free_input()
 {
     for (int i = 0; i < band_count; i++)
@@ -1049,8 +1072,10 @@ static bool make_plane(int w, int h, DXGI_FORMAT f, size_t offset, size_t pitch,
     d.MipLevels = d.ArraySize = 1;
     d.Format = f;
     d.SampleDesc.Count = 1;
-    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | (f == DXGI_FORMAT_B8G8R8A8_UNORM ? D3D11_BIND_RENDER_TARGET : 0);
     if (FAILED(dev->CreateTexture2D(&d, nullptr, t)) || FAILED(dev->CreateShaderResourceView(*t, nullptr, v))) return false;
+    if (from_card && light) { ID3D11Texture2D *&x = *t; release(*v); release(x); return true; } // written straight into the original (on_picture)
+    if (from_card) return true; // it comes over the card, not through memory: no upload buffers
     d.BindFlags = 0;
     d.Usage = D3D11_USAGE_STAGING;
     d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -1093,6 +1118,8 @@ static void convert_constants(const VideoFormat &f) // inside gl
     clean_used = tune.noise * 1000 + tune.edges;
     ctx->UpdateSubresource(cb_convert, 0, nullptr, &c, 0, 0);
 }
+static bool make_maps(const VideoFormat &f, bool hud);
+static UINT hud_step = 1;
 static bool make_input(const VideoFormat &f)
 {
     free_input();
@@ -1110,9 +1137,22 @@ static bool make_input(const VideoFormat &f)
     case Pixel::bgr24: ok = make_plane(f.w * 3, f.h, DXGI_FORMAT_R8_UNORM, 0, row3, (size_t)f.w * 3, n, &planeY, &srvY); break;
     default: break;
     }
+    convert_constants(f);
+    ok = ok && (light ? !nr_wanted() || make_maps(f, true) : make_maps(f, true) && make_maps(f, false));
+    if (!ok) logf("video: input textures failed %s %dx%d", pixel_name(f.pixel), f.w, f.h);
+    return ok;
+}
+// 12-31: what the protections remember, 110 MB at 4K. hud: where the HUD is (generation and DLSS 5); the rest is for made pictures only.
+static bool make_maps(const VideoFormat &f, bool hud)
+{
+    bool ok = true;
+    if (hud)
+    {
+    if (u_ref) return true;
+    hud_step = light && f.h >= 2000 ? 2 : 1; // only DLSS 5 reads it then, and that looks at every 7th pixel: a quarter of the memory and the work
     D3D11_TEXTURE2D_DESC d{};
-    d.Width = (UINT)f.w;
-    d.Height = (UINT)f.h;
+    d.Width = (UINT)f.w / hud_step;
+    d.Height = (UINT)f.h / hud_step;
     d.MipLevels = d.ArraySize = 1;
     d.Format = DXGI_FORMAT_R32_UINT;
     d.SampleDesc.Count = 1;
@@ -1123,6 +1163,13 @@ static bool make_input(const VideoFormat &f)
     ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(hud_ref, nullptr, &u_ref)) && SUCCEEDED(dev->CreateUnorderedAccessView(hud_count, nullptr, &u_count)) &&
          SUCCEEDED(dev->CreateUnorderedAccessView(hud_map, nullptr, &u_map)) && SUCCEEDED(dev->CreateShaderResourceView(hud_count, nullptr, &s_count)) &&
          SUCCEEDED(dev->CreateShaderResourceView(hud_map, nullptr, &s_map));
+    static const UINT edge = [] { wchar_t e[8]; if (!GetEnvironmentVariableW(L"PKAPP_HUD_EDGE", e, 8)) return 24u; const int v = _wtoi(e); return v == 0 ? 0u : (UINT)(v > 1 && v < 256 ? v : 24); }(); // see below
+    UINT h[4] = {(UINT)f.w / hud_step, (UINT)f.h / hud_step, 8 | hud_step << 8, 30u | edge << 8};
+    ctx->UpdateSubresource(cb_hud, 0, nullptr, h, 0, 0);
+    hud_sources = 0;
+    return ok;
+    }
+    if (t_luma[0].u) return true;
     UINT step = f.h >= 2000 ? 2 : 1, dw = (UINT)f.w / step, dh = (UINT)f.h / step, cw = dw / 4, ch = dh / 4;
     for (auto &x : t_luma) ok = ok && make_map(x, (int)dw, (int)dh, DXGI_FORMAT_R8_UNORM);
     { // 12-11: always made (about 16 MB at 4K) so the switch works at once; not needed for the rest
@@ -1144,15 +1191,10 @@ static bool make_input(const VideoFormat &f)
     ctx->UpdateSubresource(cb_text, 0, nullptr, tx, 0, 0);
     text_dw = (int)dw;
     text_dh = (int)dh;
-    convert_constants(f);
     // 12-11 (user: "HUD 보호 키면 전봇대 같은 긴 막대기는 중간 부분이 깨져"; test PKAPP_HUD_EDGE=1, or =N for the contrast): a flat
     // area that keeps its colour (sky) counted as HUD, so where a pole crossed it between two originals the made picture got the
     // sky of the original over the pole. Only pixels on an edge (3x3 brightness range >= 24 of 255) start HUD. 12-11 (user, after
     // recordings: broken poles 19% -> none): the default; PKAPP_HUD_EDGE=0 gives the old rule, =N another contrast.
-    static const UINT edge = [] { wchar_t e[8]; if (!GetEnvironmentVariableW(L"PKAPP_HUD_EDGE", e, 8)) return 24u; const int v = _wtoi(e); return v == 0 ? 0u : (UINT)(v > 1 && v < 256 ? v : 24); }();
-    UINT h[4] = {(UINT)f.w, (UINT)f.h, 8, 30u | edge << 8};
-    ctx->UpdateSubresource(cb_hud, 0, nullptr, h, 0, 0);
-    if (!ok) logf("video: input textures failed %s %dx%d", pixel_name(f.pixel), f.w, f.h);
     return ok;
 }
 
@@ -1411,6 +1453,40 @@ static double local_difference(const std::vector<uint8_t> &a, const std::vector<
 }
 static void wait_worker(unsigned ms = 3000) { ULONGLONG t = GetTickCount64(); while (busy && GetTickCount64() - t < ms) SwitchToThread(); }
 
+// 12-31 (user: a PC game over the overlay went from 124 to 34-90 fps with everything off): the card's memory was the reason. The game and
+// the desktop fill a 16 GB card; the engine and the pictures for generation took 3.9 GB more, and parts of the game were moved over PCIe at
+// every frame. While nothing is generated and the picture comes from a game on this card, they are not there (light): they are made when
+// generation is switched on. PKAPP_LIGHT=0 (tests): always there, as before.
+static bool light_wanted()
+{
+    static const bool off = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_LIGHT", e, 4) && e[0] == L'0'; }();
+    static const bool force = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_LIGHT", e, 4) && e[0] == L'1'; }(); // tests: any input
+    return !off && (from_card || force) && !tune.on && !bench_running;
+}
+static void free_maps(bool hud) // inside gl
+{
+    for (Map *x : {&t_luma[0], &t_luma[1], &t_bits[0], &t_bits[1], &t_cell, &t_mem, &t_act, &t_block, &o_luma[0], &o_luma[1], &o_ema, &o_ev, &o_h, &o_w, &det[0], &det[1], &det[2], &det_made, &det_gain}) { release(x->s); release(x->u); release(x->t); }
+    ov_pairs = ov_count = 0;
+    text_pairs = 0;
+    if (!hud) return;
+    release(u_ref); release(u_count); release(u_map); release(s_count); release(s_map); release(hud_ref); release(hud_count); release(hud_map);
+    hud_sources = 0;
+}
+static bool nro_full; // every original has a DLSS 5 picture of its own; else one for all (light, DLSS 5 before generation: it is copied back at once)
+static bool nro_want() { return !light || tune.nr_order != 1 || rec_on(); }
+static bool make_nro()
+{
+    nro_full = nro_want();
+    if (!nro_full && !make_maps(fmt, true)) return false;
+    if (nro_full) return make_textures(NRO0, light ? NRM0 : TEXTURES);
+    if (!make_textures(NRO0, NRO0 + 1)) return false;
+    AcquireSRWLockExclusive(&tex_lock.l);
+    for (int i = NRO0 + 1; i < NRM0; i++) { tex[i] = tex[NRO0]; rtv[i] = rtv[NRO0]; srvTex[i] = srvTex[NRO0]; tex[i]->AddRef(); rtv[i]->AddRef(); srvTex[i]->AddRef(); }
+    ReleaseSRWLockExclusive(&tex_lock.l);
+    return true;
+}
+static bool make_base() { return light ? make_textures(0, OUT0) : make_textures(0, MULTI0); }
+static bool remake_input; // the input picture is not the one this way of working needs
 static bool change_format(const VideoFormat &f)
 {
     logf("video: picture %s %dx%d %.2f", pixel_name(f.pixel), f.w, f.h, f.fps);
@@ -1430,7 +1506,8 @@ static bool change_format(const VideoFormat &f)
     have_multi = have_nr = false;
     W = f.w;
     H = f.h;
-    bool ok = make_input(f) && make_textures(0, MULTI0);
+    light = light_wanted();
+    bool ok = make_input(f) && make_base();
     if (!ok) { logf("video: no memory for this picture"); free_textures(0, TEXTURES); }
     ReleaseSRWLockExclusive(&gl.l);
     fmt = f;
@@ -1831,7 +1908,7 @@ static void colour_tab(float *k) // the eight numbers of grade()
     k[6] = v[0] || v[1] || v[2] || v[3] || v[4] || v[5] ? 1.f : 0.f;
     k[7] = tune.c_split ? 1.f : 0.f;
 }
-static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0, nr_every_now, false, tune.nr_real ? 1.f : 0.f}; }
+static NrLook nr_look() { return NrLook{(float)tune.nr_power / 100.f * nr_step_of().power, (float)tune.nr_detail / 100.f, (float)tune.nr_tone / 100.f, (float)tune.nr_keep / 100.f, nr_step_of().blend, nr_skin_of(), (float)tune.nr_skin / 100.f, (float)tune.nr_steady / 100.f, tune.nr_fast != 0, nr_every_now, false, (float)tune.nr_real, light != 0}; }
 // 12-25: DLSS 5 against the picture without it: the left half of `to` is the plain one again, a white line between. Inside gl.
 static void split_line(int to)
 {
@@ -2019,6 +2096,8 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
     {
         if (reset && !fed) extra_forget();
         nr_fed = true;
+        static const int near_test = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_MV_NEAR", e, 4) ? _wtoi(e) : -1; }(); // tests: 0 never, 1 always
+        extra_near = near_test >= 0 ? near_test : light && src_ms < 14;
         if (!fed) extra_feed(ctx, srvTex[slot], !alone && !predicting && engine_family() != FAMILY_EXTRA, alone);
         nr_fed_slot = slot;
         if (extra_ready()) motion = extra_motion(&mw, &mh);
@@ -2035,7 +2114,7 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
         // recording the originals only: the two change places, the game's own picture waits where the result was
         static ID3D11Texture2D *keep;
         bool kept = false;
-        if (rec_on() && !rec_made)
+        if (rec_on() && !rec_made && nro_full)
         {
             D3D11_TEXTURE2D_DESC a{}, b{};
             tex[slot]->GetDesc(&a);
@@ -2053,7 +2132,8 @@ static void nr_apply(int slot, bool reset, bool before) // on the frame device, 
 static void measure(int older, int slot, bool fresh)
 {
     ID3D11ShaderResourceView *none[5] = {};
-    if (tune.hud)
+    if (light && !have_nr) { hud_sources = 0; text_pairs = 0; if (nr_fed) nr_fed = false; return; } // nothing uses it
+    if (tune.hud && u_ref && u_map)
     {
         ID3D11UnorderedAccessView *u[3] = {u_ref, u_count, nullptr}, *nou[3] = {};
         ctx->CSSetConstantBuffers(0, 1, &cb_hud);
@@ -2061,20 +2141,22 @@ static void measure(int older, int slot, bool fresh)
         ID3D11ShaderResourceView *seen = original_view(slot);
         ctx->CSSetShaderResources(0, 1, &seen);
         ctx->CSSetUnorderedAccessViews(0, 2, u, nullptr);
-        ctx->Dispatch((W + 15) / 16, (H + 15) / 16, 1);
+        const UINT gx = ((UINT)W / hud_step + 15) / 16, gy = ((UINT)H / hud_step + 15) / 16;
+        ctx->Dispatch(gx, gy, 1);
         ctx->CSSetUnorderedAccessViews(0, 3, nou, nullptr);
         ctx->CSSetShader(cs_map, nullptr, 0);
         ctx->CSSetShaderResources(1, 1, &s_count);
         u[0] = u[1] = nullptr;
         u[2] = u_map;
         ctx->CSSetUnorderedAccessViews(0, 3, u, nullptr);
-        ctx->Dispatch((W + 15) / 16, (H + 15) / 16, 1);
+        ctx->Dispatch(gx, gy, 1);
         ctx->CSSetUnorderedAccessViews(0, 3, nou, nullptr);
         ctx->CSSetShaderResources(0, 2, none);
         ctx->Flush();
         hud_sources++;
     }
     else hud_sources = 0;
+    if (light) { text_pairs = 0; ov_pairs = 0; if (nr_fed) nr_fed = false; return; }
     if (text_still()) { text_pass(older, slot); ctx->Flush(); }
     else text_pairs = 0;
     { // 12-11: switched on again: start the evidence afresh
@@ -2112,6 +2194,7 @@ static double gap_before;
 // ---- a picture already on the graphics card (screen capture) ----
 // Its samples (for repeats and cuts) come from a small copy: every 8th pixel of every 8th line, read back to the CPU.
 static ID3D11Texture2D *gsrc, *small_rt, *small_read;
+static ID3D11ShaderResourceView *seen_view; // the picture the samples are taken from
 static const D3D11_BOX *gbox;
 static ID3D11RenderTargetView *small_rtv;
 static ID3D11PixelShader *ps_small;
@@ -2122,7 +2205,7 @@ static const char ps_sig_src[] = "Texture2D t:register(t0);float4 main(float4 p:
 static ID3D11PixelShader *ps_sig;
 static ID3D11Texture2D *sig_rt, *sig_read;
 static ID3D11RenderTargetView *sig_rtv;
-static void gpu_signature() // inside gl, right after gpu_samples (same state)
+static void gpu_signature() // inside gl, right after gpu_samples (same state). Drawn only: read_signature() takes it
 {
     const int w = (W + 15) / 16, h = (H + 15) / 16;
     D3D11_TEXTURE2D_DESC d{};
@@ -2147,7 +2230,7 @@ static void gpu_signature() // inside gl, right after gpu_samples (same state)
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs_full, nullptr, 0);
     ctx->PSSetShader(ps_sig, nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, &srvPacked);
+    ctx->PSSetShaderResources(0, 1, &seen_view);
     ctx->RSSetState(nullptr);
     ctx->RSSetViewports(1, &vp);
     ctx->OMSetRenderTargets(1, &sig_rtv, nullptr);
@@ -2155,13 +2238,21 @@ static void gpu_signature() // inside gl, right after gpu_samples (same state)
     ctx->OMSetRenderTargets(1, &nort, nullptr);
     ctx->PSSetShaderResources(0, 1, &none);
     ctx->CopyResource(sig_read, sig_rt);
+}
+// 12-31: both small pictures are drawn first and waited for together: one wait for the card instead of two (Forza at 4K on the same
+// card: +0.3 fps, measured in A-B-B-A order; more submissions cost it about 0.015 ms each).
+static void read_signature()
+{
+    const int w = (W + 15) / 16, h = (H + 15) / 16;
+    if (!sig_rtv || !sig_read || !ps_sig) return;
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(ctx->Map(sig_read, 0, D3D11_MAP_READ, 0, &m))) return;
     sig_now.resize((size_t)w * h);
     for (int y = 0; y < h; y++) memcpy(&sig_now[(size_t)y * w], (const uint8_t *)m.pData + (size_t)m.RowPitch * y, (size_t)w * 4);
     ctx->Unmap(sig_read, 0);
 }
-static void gpu_samples() // inside gl
+static void read_samples();
+static void gpu_samples(bool read = true) // inside gl; read false: only drawn, read_samples() takes them when the card is done
 {
     int w = W / 8, h = H / 8;
     D3D11_TEXTURE2D_DESC d{};
@@ -2185,7 +2276,7 @@ static void gpu_samples() // inside gl
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs_full, nullptr, 0);
     ctx->PSSetShader(ps_small, nullptr, 0);
-    ctx->PSSetShaderResources(0, 1, &srvPacked);
+    ctx->PSSetShaderResources(0, 1, &seen_view);
     ctx->RSSetState(nullptr);
     ctx->RSSetViewports(1, &vp);
     ctx->OMSetRenderTargets(1, &small_rtv, nullptr);
@@ -2193,11 +2284,19 @@ static void gpu_samples() // inside gl
     ctx->OMSetRenderTargets(1, &nort, nullptr);
     ctx->PSSetShaderResources(0, 1, &none);
     ctx->CopyResource(small_read, small_rt);
+    if (read) { gpu_signature(); read_samples(); }
+    else sig_now.clear();
+}
+static void read_samples()
+{
+    const int w = W / 8, h = H / 8;
+    if (!small_rtv || !small_read || !ps_small) return;
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(ctx->Map(small_read, 0, D3D11_MAP_READ, 0, &m))) { sample_now.assign(16, 0); return; }
     sample_now.resize((size_t)w * h * 4);
     for (int y = 0; y < h; y++) memcpy(&sample_now[(size_t)y * w * 4], (const uint8_t *)m.pData + (size_t)m.RowPitch * y, (size_t)w * 4);
     ctx->Unmap(small_read, 0);
+    read_signature();
 }
 // ---- 1.0.5: are the made pictures pictures? ----
 // An engine that gives black or broken pictures (a driver problem, kernels made for another card) makes every
@@ -2283,6 +2382,10 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
 void video_on_texture(ID3D11Texture2D *src, const D3D11_BOX &box, const VideoFormat &f, LONGLONG arrival)
 {
     if (f.pixel != Pixel::bgra) return;
+    static int noted; if (++noted % 3000 == 60) vram_note("now");
+    static const int drop = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_DROP", e, 4) ? _wtoi(e) : 0; }(); // tests: 1 taken and thrown away, what the taking alone costs
+    if (drop == 1) { num.captured = num.captured + 1; num.last_arrival = arrival; return; }
+    from_card = 1;
     gsrc = src;
     gbox = &box;
     on_picture(nullptr, 0, f, arrival);
@@ -2294,8 +2397,34 @@ void video_alive(LONGLONG arrival)
     num.last_arrival = arrival;
 }
 ID3D11Device *video_device() { return dev; }
+// 12-31 (user, Forza over the overlay: "the game loses frames with generation and DLSS 5 both off"): the whole program ran before every
+// other one on the card, also with nothing to make. A game on the same card then waits for us at each of its frames. With nothing to
+// make and a window or monitor of this card as the input, the game goes first. PKAPP_REST_PRIO=0 (tests): as before.
+
+static ID3D11Device *present_dev;
+static volatile LONG card_low; // nothing to make: the game first
+static bool nr_wanted();
+static LONG set_card_class(int c)
+{
+    typedef LONG(APIENTRY * SetClass)(HANDLE, int);
+    static const auto f = reinterpret_cast<SetClass>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass")));
+    return f ? f(GetCurrentProcess(), c) : -1;
+}
+static void card_priority() // setup thread
+{
+    static const bool off = [] { wchar_t e[4]; return (GetEnvironmentVariableW(L"PKAPP_REST_PRIO", e, 4) && e[0] == L'0') || GetEnvironmentVariableW(L"PKAPP_PLAIN_PRIO", nullptr, 0); }();
+    static const bool always = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_REST_PRIO", e, 4) && e[0] == L'2'; }(); // tests
+    const bool rest = from_card && ((!tune.on && !nr_wanted()) || always) && !bench_running;
+    if (off || rest == (card_low != 0)) return;
+    card_low = rest;
+    const LONG r = set_card_class(rest ? 2 /* NORMAL */ : 4 /* HIGH */);
+    auto thread = [](ID3D11Device *d, int p) { IDXGIDevice *x = nullptr; if (d && SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&x)))) { x->SetGPUThreadPriority(p); x->Release(); } };
+    thread(dev, rest ? 0 : 5);
+    thread(present_dev, rest ? 0 : 7);
+    logf("video: %s (%08lx)", rest ? "nothing to make: the game goes first on the card" : "graphics card priority HIGH again", (unsigned long)r);
+}
 static bool cpu_exact; // 12-05: the picture in memory comes from a monitor (turned, or on another card)
-void video_on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival, bool exact) { cpu_exact = exact; on_picture(data, size, f, arrival); cpu_exact = false; }
+void video_on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival, bool exact) { from_card = 0; cpu_exact = exact; on_picture(data, size, f, arrival); cpu_exact = false; }
 static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, LONGLONG arrival)
 {
     if (stop_all || f.pixel == Pixel::none || (!gsrc && size < frame_bytes(f))) return;
@@ -2303,31 +2432,60 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     for (int i = 0; i < known_count; i++) if (known[i].p == data) stream_disarm(i);
     num.captured = num.captured + 1;
     num.last_arrival = arrival;
-    if (f.pixel != fmt.pixel || f.w != W || f.h != H || f.bottom_up != fmt.bottom_up)
+    static bool card_was; // the input picture is made for what comes over the card, or for what comes from memory
+    const bool card_now = gsrc != nullptr;
+    if (gsrc && !light && !packed) remake_input = true;
+    if (remake_input || f.pixel != fmt.pixel || f.w != W || f.h != H || f.bottom_up != fmt.bottom_up || (f.pixel == Pixel::bgra && card_now != card_was && fmt.pixel != Pixel::none))
     {
         early_end(EARLY_NOTHING);
+        remake_input = false;
         if (!change_format(f)) return;
+        card_was = card_now;
     }
     if (!tex[0]) return;
     fmt.fps = f.fps;
     fmt.full = f.full;
     if (InterlockedExchange(&forget_last, 0)) { sample_last.clear(); sig_last.clear(); }
+    // 01-01 (Forza on the same card): these small pictures had the card stop for us once more at every picture, before the real work: the game drew
+    // 4-6 fps less for it and the picture was shown 2 ms later. Over a game they now go with the real work and are looked at after it.
+    // At a cut this one picture is taken and worked on again. While the game stands still (three times the same) they come first as before,
+    // with the signature, so that nothing is worked on for nothing. PKAPP_SAMPLES_FIRST=1 (tests): always first.
+    static const bool first_test = GetEnvironmentVariableW(L"PKAPP_SAMPLES_FIRST", nullptr, 0) != 0;
+    static bool stands;
+    static HdrToSdr hdr_light;
+    auto take = [&](int into) { // the game's picture into an original's own texture (light); inside gl
+        if (f.white != 0) return rtv[into] && hdr_light.convert_into(ctx, gsrc, *gbox, f.white, rtv[into]);
+        ctx->CopySubresourceRegion(tex[into], 0, 0, 0, 0, gsrc, 0, gbox);
+        return true;
+    };
+    const bool later = gsrc && light && !packed && fence && ctx4 && !stands && !first_test;
     if (gsrc)
     {
         // into the input texture first (the samples are read from it); the conversion below takes it as if it had been uploaded
         AcquireSRWLockExclusive(&gl.l);
         LONGLONG c0 = qpc();
-        if (f.white != 0) // 1.0.4: an HDR desktop, taken as scRGB: brought back to SDR first (hdrcap.cpp); 12-15: < 0, a 10-bit SDR picture of the game link
+        // 12-31 (light): straight into the original's own texture, nothing in between
+        int into_slot = 0;
+        while (into_slot == cur || into_slot == prev) ++into_slot;
+        const bool own_place = !packed;
+        if (own_place && busy && (job.a == into_slot || job.b == into_slot)) { ReleaseSRWLockExclusive(&gl.l); num.skipped = num.skipped + 1; return; }
+        ID3D11Texture2D *const packed = own_place ? tex[into_slot] : ::packed;
+        seen_view = own_place ? srvTex[into_slot] : srvPacked;
+        if (own_place && take(into_slot)) {} // light: take() did it
+        else if (f.white != 0) // 1.0.4: an HDR desktop, taken as scRGB: brought back to SDR first (hdrcap.cpp); 12-15: < 0, a 10-bit SDR picture of the game link
         {
             static HdrToSdr hdr;
-            ID3D11Texture2D *sdr = hdr.convert(ctx, gsrc, *gbox, f.white);
+            static ID3D11Texture2D *into_of; static ID3D11RenderTargetView *into_packed; // 12-31: straight into the input picture (two copies and 100 MB less at 4K)
+            if (!own_place && (into_of != packed || !into_packed)) { release(into_packed); into_of = packed; dev->CreateRenderTargetView(packed, nullptr, &into_packed); }
+            ID3D11RenderTargetView *into = own_place ? rtv[into_slot] : into_packed;
+            const bool straight = into && hdr.convert_into(ctx, gsrc, *gbox, f.white, into);
+            ID3D11Texture2D *sdr = straight ? packed : hdr.convert(ctx, gsrc, *gbox, f.white);
             if (!sdr) { ReleaseSRWLockExclusive(&gl.l); return; } // not converted: this picture is left out rather than an old one counted as new
             D3D11_BOX all = {0, 0, 0, gbox->right - gbox->left, gbox->bottom - gbox->top, 1};
-            ctx->CopySubresourceRegion(packed, 0, 0, 0, 0, sdr, 0, &all);
+            if (!straight) ctx->CopySubresourceRegion(packed, 0, 0, 0, 0, sdr, 0, &all);
         }
         else ctx->CopySubresourceRegion(packed, 0, 0, 0, 0, gsrc, 0, gbox);
-        gpu_samples();
-        gpu_signature(); // 12-05
+        gpu_samples(!later); // and the signature (12-05)
         static int hdr_log = GetEnvironmentVariableW(L"PKAPP_HDRLOG", nullptr, 0) ? 1 : 0; // tests: the brightness that comes in
         static int hdr_n;
         if (hdr_log && (++hdr_n % 60 == 0 || hdr_n <= 3) && sample_now.size() >= 16)
@@ -2342,9 +2500,16 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     }
     else { take_samples(data, f); if (cpu_exact) cpu_signature(data, f); else sig_now.clear(); }
     static const bool keep_repeats = GetEnvironmentVariableW(L"PKAPP_KEEP_REPEATS", nullptr, 0) != 0; // tests: every picture the card sends counts (a 30 fps game on 60 Hz as 60)
-    if (!keep_repeats && !(gsrc && link_hud_now) /* the HUD alone may have changed */ && same_picture()) { early_end(EARLY_NOTHING); stream.buffer = -1; return; } // the game has not drawn a new picture
-    std::swap(sample_now, sample_last);
-    std::swap(sig_now, sig_last);
+    const bool may_repeat = !keep_repeats && !(gsrc && link_hud_now) /* the HUD alone may have changed */;
+    if (!later)
+    {
+        const bool blind = light && gsrc && stands && sig_last.empty(); // the first look with the signature: nothing to hold it against, so it counts as new
+        const bool same = may_repeat && same_picture() && !blind;
+        stands = same || blind;
+        if (same) { early_end(EARLY_NOTHING); stream.buffer = -1; return; } // the game has not drawn a new picture
+        std::swap(sample_now, sample_last);
+        std::swap(sig_now, sig_last);
+    }
     num.sources = num.sources + 1;
     double gap = 0; // since the picture before
     if (last_source)
@@ -2369,6 +2534,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     bool mine = ahead.state == EARLY_WAITING && ahead.slot == slot && stream.buffer >= 0 && known[stream.buffer].p == data; // the engine is at work on this picture
     if (!mine) early_end(EARLY_NOTHING);
     bool aside = !mine && busy && (job.a == slot || job.b == slot);
+    if (aside && !rtv[SPARE0]) { num.skipped = num.skipped + 1; return; } // light: hardly ever, and the next picture is there at once
     if (aside) { spare ^= 1; slot = SPARE0 + spare; }
     LONGLONG t0 = qpc();
     bool streamed = stream.buffer >= 0 && known[stream.buffer].p == data;
@@ -2416,7 +2582,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     if (!gsrc) num.copy.add(ms_of(qpc() - t0));
     for (int i = 0; i < band_count; i++) stream.last[i] = gsrc ? 0 : stream.seen & (1u << i) ? stream.hash[i] : piece_hash(data, i);
     num.early.add(100.0 * stream.rows / H);
-    convert_rows(slot, stream.rows, H);
+    if (!gsrc || packed) convert_rows(slot, stream.rows, H);
     static int check = GetEnvironmentVariableW(L"PKAPP_CHECK", nullptr, 0) ? 1 : 0; // tests: is the streamed picture the same as the ordinary one?
     if (check && streamed && num.sources % 7 == 0)
     {
@@ -2450,7 +2616,7 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
     // 1.0.5: with DLSS 5 in the default order the engines read the original as converted, so it counts as converted before DLSS 5
     // works on it (its network of the picture before included); what is shown waits for fence_shown (post()).
     const bool before = tune.nr_order == 1;
-    const bool nr_reset = cur < 0 || (cut_next && !aside_cut) || (tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut);
+    bool nr_reset = cur < 0 || (cut_next && !aside_cut) || (!later && tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut);
     hl_fed = false;
     // 12-24: "before generation" changes the original itself: what is taken out of it for the engine comes after that (before, the engine
     // got the picture without DLSS 5 while the originals were shown with it: every made picture lost the look)
@@ -2476,6 +2642,28 @@ static void on_picture(const uint8_t *data, size_t size, const VideoFormat &f, L
         if (wait_query(spare_query)) post(slot, 0, std::max(due, qpc()), arrival, ++next_id * 2);
         cut_next = aside_cut = true; // the pair is broken: the next one starts fresh
         return;
+    }
+    if (later)
+    {
+        if (!gpu_wait(fence_shown[slot])) { ReleaseSRWLockExclusive(&gl.l); return; }
+        read_samples();
+        static int equal;
+        equal = may_repeat && same_picture() ? equal + 1 : 0;
+        stands = equal >= 3;
+        if (stands) equal = 0;
+        std::swap(sample_now, sample_last);
+        std::swap(sig_now, sig_last);
+        if (!nr_reset && nr_wanted() && have_nr && tune.cut && sample_difference(sample_last, sample_of[cur]) > tune.cut)
+        {
+            nr_reset = true;
+            if (take(slot))
+            {
+                nr_apply(slot, true, before);
+                ctx->End(query[slot]);
+                ctx4->Signal(fence, fence_of[slot] = fence_shown[slot] = ++fence_next);
+                ctx->Flush();
+            }
+        }
     }
     // The engine starts now; HUD counting and the like are only needed when the made picture is finished (gl is held until they are sent).
     int older = cur;
@@ -4171,13 +4359,19 @@ static DWORD WINAPI setup_main(void *)
         static ULONGLONG vrr_checked;
         if (GetTickCount64() - vrr_checked > 3000) { vrr_checked = GetTickCount64(); { int v = vrr_state(window); if (v >= 0 || !num.vrr_known) num.vrr = v; if (v >= 0) num.vrr_known = 1; } /* 1.0.4: a passing failure (-1) keeps the last answer */ if (num.hz_mhz) num.hz_mhz = monitor_mhz(); LONG was = num.hdr; static int pretend = GetEnvironmentVariableW(L"PKAPP_HDR", nullptr, 0) ? 2 : 0; /* tests: only this window's own output */ num.hdr = pretend ? pretend : hdr_state(window); if (num.hdr == 2 && (was != 2 || !num.hdr_peak)) num.hdr_peak = (LONG)std::min(4000.f, std::max(0.f, hdr_peak(window))); }
         int want = tune.model, w = W, h = H;
+        card_priority();
         if (w <= 0 || !tex[0]) continue;
         { // the trial of DLSS 5
             static int nw, nh, ns = -1, nl = -1, nk = -1, nc = -1, nm = -1, nli = -1, again;
-            static bool was, trying;
+            static bool was, trying, nlone;
             bool asked = tune.nr && (!bench_running || bench_nr);
             int lines = tune.nr_size == 0 ? 720 : tune.nr_size == 1 ? 1080 : 4320;
-            bool other = nw != w || nh != h || ns != tune.nr_style || nl != lines || nk != nr_step_of().layers || nc != nr_choice() || nm != tune.nr_model || nli != tune.nr_light;
+            static const int lines_test = [] { wchar_t e[8]; return GetEnvironmentVariableW(L"PKAPP_NR_LINES", e, 8) ? _wtoi(e) : 0; }(); // tests
+            // 12-31: over a game on this card, 1080 lines of DLSS 5 were what no longer fitted in its memory (5080, Forza at 4K: 200 MB more, and
+            // the game went from 76 to 44 fps with 12 GB a second over PCIe). At 720 the picture is the same to the eye (01-01: 1080, 800 and 720 side by side; about 1 fps less taken from the game than at 800).
+            if (light && lines == 1080) lines = 720;
+            if (lines_test) lines = lines_test;
+            bool other = nw != w || nh != h || ns != tune.nr_style || nl != lines || nk != nr_step_of().layers || nc != nr_choice() || nm != tune.nr_model || nli != tune.nr_light || nlone != (light != 0);
             if (!asked || other) { InterlockedExchange(&nr_bad, 0); again = 0; }
             if (trying && (!asked || nr_good > 60)) { trying = false; ini_set(L"nr_trying", 0); } // it works
             bool on = nr_wanted();
@@ -4191,10 +4385,17 @@ static DWORD WINAPI setup_main(void *)
                 free_textures(NRO0, TEXTURES);
                 ReleaseSRWLockExclusive(&gl.l);
             }
+            if (on && have_nr && nro_full != nro_want())
+            {
+                AcquireSRWLockExclusive(&gl.l);
+                have_nr = false;
+                free_textures(NRO0, TEXTURES);
+                ReleaseSRWLockExclusive(&gl.l);
+            }
             if (on && !have_nr)
             {
                 AcquireSRWLockExclusive(&gl.l);
-                if (w == W && h == H && tex[0]) { have_nr = make_textures(NRO0, TEXTURES); if (!have_nr) free_textures(NRO0, TEXTURES); }
+                if (w == W && h == H && tex[0]) { have_nr = make_nro(); if (!have_nr) free_textures(NRO0, TEXTURES); }
                 ReleaseSRWLockExclusive(&gl.l);
             }
             if (on && have_nr && (!was || other || !nr_ready(w, h)))
@@ -4210,10 +4411,11 @@ static DWORD WINAPI setup_main(void *)
                 nc = nr_choice();
                 nm = tune.nr_model;
                 nli = tune.nr_light;
+                nlone = light != 0;
                 InterlockedExchange(&nr_good, 0);
                 trying = true;
                 ini_set(L"nr_trying", 1); // if the program does not survive this, it is off at the next start
-                std::string why = fence ? nr_open(dev, adapter, w, h, lines, ns, nk, nm, nli / 100.f) : "Direct3D 11.4";
+                std::string why = fence ? nr_open(dev, adapter, w, h, lines, ns, nk, nm, nli / 100.f, nlone) : "Direct3D 11.4";
                 if (why.empty() && again > 2) { why = "it stops again and again"; nr_close(); }
                 if (!why.empty())
                 {
@@ -4248,7 +4450,7 @@ static DWORD WINAPI setup_main(void *)
             if (tune.nr && tune.nr_size > 0 && one > 0 && ((src_ms > 20 && one > 0.6 * src_ms) || lost) && !bench_running)
             {
                 if (!slow_since) slow_since = GetTickCount64();
-                else if (GetTickCount64() - slow_since > 4000 && !nr_size_lower()) { nr_short_at = GetTickCount64(); slow_since = 0; logf("nr: %.1f ms for %.1f (card %.1f of %.0f): does not keep up, processing size kept (told on the home screen)", one, src_ms, card_rate, signal); }
+                else if (GetTickCount64() - slow_since > 4000 && !nr_size_lower()) { nr_short_mem = light && one * nr_every_now > 10; nr_short_at = GetTickCount64(); slow_since = 0; logf("nr: %.1f ms for %.1f (card %.1f of %.0f): does not keep up, processing size kept (told on the home screen)", one, src_ms, card_rate, signal); }
                 else if (GetTickCount64() - slow_since > 4000)
                 {
                     logf("nr: %.1f ms for %.1f (card %.1f of %.0f), processing size %ld -> %ld", one, src_ms, card_rate, signal, tune.nr_size, tune.nr_size - 1);
@@ -4265,6 +4467,48 @@ static DWORD WINAPI setup_main(void *)
             if (num.too_slow && ((nr_was && !tune.nr) || tune.mult < mult_was)) { InterlockedExchange(&num.too_slow, 0); slow_count = 0; logf("engine: %s, made pictures again", tune.mult < mult_was ? "fewer per original" : "DLSS 5 off"); }
             nr_was = tune.nr;
             mult_was = tune.mult;
+        }
+        {
+            static ULONGLONG off_since;
+            const bool idle = light_wanted();
+            if (!idle) off_since = 0;
+            else if (!off_since) off_since = GetTickCount64();
+            if (idle && (light || num.engine_state != 2 || GetTickCount64() - off_since > 3000)) // switched off just now: it may come back at once
+            {
+                if (!light || num.engine_state)
+                {
+                    AcquireSRWLockExclusive(&engine_lock.l);
+                    engine.close();
+                    alt.close(); alt_ok = false;
+                    engine_model = -1;
+                    engine_multi = false;
+                    num.engine_model = -1;
+                    InterlockedExchange(&num.engine_state, 0);
+                    mv_free();
+                    rf_free();
+                    AcquireSRWLockExclusive(&gl.l);
+                    hudlayer_free();
+                    hl_used = false;
+                    if (w == W && h == H)
+                    {
+                        free_textures(OUT0, NRO0);
+                        free_textures(NRO0, TEXTURES);
+                        have_nr = false; // made anew, only what is needed
+                        free_maps(!nr_wanted());
+                        release(pred_rtv);
+                        release(pred);
+                        pred_of = 0;
+                    }
+                    have_multi = false;
+                    light = 1;
+                    remake_input = true;
+                    ReleaseSRWLockExclusive(&gl.l);
+                    ReleaseSRWLockExclusive(&engine_lock.l);
+                    logf("video: light: the engine and its pictures are put away (generation off, the game is on this card)");
+                }
+                continue;
+            }
+            if (light) { remake_input = true; continue; } // the next picture makes everything generation needs (change_format)
         }
         const ModelInfo *info = model_by_id(want);
         int m = 2;
@@ -4533,7 +4777,7 @@ static DWORD WINAPI setup_main(void *)
 
 // ---- on-screen label (built by the window thread, drawn by the presenter) ----
 static Lock label_lock;
-static ID3D11Device *present_dev;      // the presenter's device; textures may be made on any thread
+// present_dev: the presenter's device; textures may be made on any thread
 static ID3D11ShaderResourceView *label_srv; // made by the window thread, so the presenter never waits for it
 static int label_w, label_h;
 void video_set_label(const std::wstring &text, int px)
@@ -4763,7 +5007,7 @@ static DWORD WINAPI present_main(void *)
     present_dev = d;
     IDXGIDevice1 *dd = nullptr;
     LONG queue_now = 0;
-    if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&dd)))) dd->SetGPUThreadPriority(7);
+    if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&dd)))) dd->SetGPUThreadPriority(card_low ? 0 : 7);
     CreateDXGIFactory1(IID_PPV_ARGS(&factory));
     IDXGIFactory5 *f5 = nullptr;
     if (factory && SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&f5)))) { if (FAILED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof tearing))) tearing = FALSE; release(f5); }
@@ -4981,11 +5225,15 @@ static DWORD WINAPI present_main(void *)
     while (!stop_all)
     {
         bool hdr_want = (tune.hdr || pq_input) && num.hdr == 2;
-        if (InterlockedExchange(&resized, 0) || (chain && hdr_want != hdr_now))
+        // 12-31: nothing generated over a game on this card: two pictures are enough (33 MB less)
+        static const UINT swap_test = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_SWAP_N", e, 4) ? (UINT)_wtoi(e) : 0u; }();
+        static UINT buffers_now;
+        const UINT buffers = swap_test ? swap_test : light ? 2 : 3;
+        if (InterlockedExchange(&resized, 0) || (chain && (hdr_want != hdr_now || buffers != buffers_now)))
         {
             RECT r;
             GetClientRect(window, &r);
-            if (r.right > 0 && r.bottom > 0 && (!chain || r.right != bw || r.bottom != bh || hdr_want != hdr_now))
+            if (r.right > 0 && r.bottom > 0 && (!chain || r.right != bw || r.bottom != bh || hdr_want != hdr_now || buffers != buffers_now))
             {
                 drawn = 0;
                 release(back);
@@ -5003,7 +5251,7 @@ static DWORD WINAPI present_main(void *)
                     s.Format = hdr_want ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
                     s.SampleDesc.Count = 1;
                     s.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-                    s.BufferCount = 3;
+                    s.BufferCount = buffers;
                     s.Scaling = DXGI_SCALING_NONE;
                     s.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
                     s.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -5013,8 +5261,9 @@ static DWORD WINAPI present_main(void *)
                     chain->QueryInterface(IID_PPV_ARGS(&media));
                     factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
                 }
-                else chain->ResizeBuffers(0, (UINT)bw, (UINT)bh, hdr_want ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM, tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+                else chain->ResizeBuffers(buffers, (UINT)bw, (UINT)bh, hdr_want ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM, tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
                 hdr_now = hdr_want;
+                buffers_now = buffers;
                 IDXGISwapChain3 *c3 = nullptr;
                 if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&c3))))
                 {
@@ -5449,7 +5698,7 @@ bool video_start(HWND w)
     ID3D11Multithread *mt = nullptr;
     if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&mt)))) { mt->SetMultithreadProtected(TRUE); release(mt); }
     IDXGIDevice *xd = nullptr;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&xd)))) { if (!GetEnvironmentVariableW(L"PKAPP_PLAIN_PRIO", nullptr, 0)) xd->SetGPUThreadPriority(5); release(xd); }
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&xd)))) { if (!GetEnvironmentVariableW(L"PKAPP_PLAIN_PRIO", nullptr, 0)) xd->SetGPUThreadPriority(card_low ? 0 : 5); release(xd); }
     { // 1.0.5: the whole process (CUDA of VFG, Direct3D 12 of DLSS FG and DLSS 5 too) before other programs on the card: scheduling class HIGH
       // (REALTIME would need administrator rights). A game on the same card (screen input) gets the card after this program.
         static bool done;

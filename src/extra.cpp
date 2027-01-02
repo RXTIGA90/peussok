@@ -411,8 +411,10 @@ static void mv_prof_end(ID3D11DeviceContext *c)
     mvp.used[i] = mvp_k;
     mvp.n++;
 }
+volatile LONG extra_near = 0; // 12-31: DLSS 5 alone over a game with many pictures a second: things move little between two, the search far around (0.3 ms) is left out
 void extra_feed(ID3D11DeviceContext *c, ID3D11ShaderResourceView *newest, bool both, bool quick)
 {
+    const bool near_only = quick && !both && extra_near;
     if (!dense.t) return;
     int now = turn ^= 1, old = now ^ 1;
     ID3D11ShaderResourceView *none[4] = {};
@@ -462,8 +464,8 @@ void extra_feed(ID3D11DeviceContext *c, ID3D11ShaderResourceView *newest, bool b
         {
             const float lambda = 0.0012f;
             if (l == LEVELS - 1) { if (ID3D11ComputeShader *cp = quick ? cs_coarse_par_q : cs_coarse_par) run(cp, l, gw[l], gh[l], 1, pyr[now][l].s, pyr[old][l].s, nullptr, nullptr, tmp[l].u, lambda); else run(quick ? cs_coarse_q : cs_coarse, l, gw[l], gh[l], 4, pyr[now][l].s, pyr[old][l].s, nullptr, nullptr, tmp[l].u, lambda); }
-            else if (l == reach_level && cs_reach_par && reach_best.u) wide(l, pyr[now][l].s, pyr[old][l].s, vec[l + 1].s, past[l].s, lambda);
-            else run(l == reach_level && cs_reach ? cs_reach : quick ? cs_match_q : cs_match, l, gw[l], gh[l], 4, pyr[now][l].s, pyr[old][l].s, vec[l + 1].s, past[l].s, tmp[l].u, lambda);
+            else if (l == reach_level && cs_reach_par && reach_best.u && !near_only) wide(l, pyr[now][l].s, pyr[old][l].s, vec[l + 1].s, past[l].s, lambda);
+            else run(l == reach_level && cs_reach && !near_only ? cs_reach : quick ? cs_match_q : cs_match, l, gw[l], gh[l], 4, pyr[now][l].s, pyr[old][l].s, vec[l + 1].s, past[l].s, tmp[l].u, lambda);
             run(cs_median, l, gw[l], gh[l], 8, nullptr, nullptr, tmp[l].s, nullptr, vec[l].u, 0);
             if (l == LEVELS - 1) camera(vec[l], glob);
         }

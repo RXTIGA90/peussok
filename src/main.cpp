@@ -90,7 +90,7 @@ void replay_stop();
 struct Entry { const wchar_t *key; volatile LONG *v; int min, max; };
 static const Entry entries[] = {
     {L"model", &tune.model, 0, 127}, {L"multiplier", &tune.mult, 2, 4}, {L"share", &tune.share, 20, 50}, {L"margin", &tune.margin_x10, 0, 30}, {L"rife_flow", &tune.flow, 0, 3}, {L"vfg_quality", &tune.vfg_q, 0, 3}, {L"vfg_res", &tune.vfg_res, 0, 3},
-    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"vivid", &tune.vivid, 0, 100}, {L"c_light", &tune.c_light, -100, 100}, {L"c_contrast", &tune.c_contrast, -100, 100}, {L"c_color", &tune.c_color, -100, 100}, {L"c_warm", &tune.c_warm, -100, 100}, {L"c_tint", &tune.c_tint, -100, 100}, {L"c_shade", &tune.c_shade, -100, 100}, {L"even_detail", &tune.even_detail, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"overlay", &tune.overlay, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 10}, {L"nr_light", &tune.nr_light, 0, 100}, {L"nr_real", &tune.nr_real, 0, 1}, {L"noise", &tune.noise, 0, 100}, {L"edges", &tune.edges, 0, 100}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_beauty", &tune.nr_beauty, 0, 100}, {L"nr_men", &tune.nr_men, 0, 1}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1}, {L"nr_model", &tune.nr_model, 0, 1},
+    {L"sharpen", &tune.sharpen, 0, 100}, {L"sharpen_made", &tune.sharpen_made, 0, 1}, {L"vivid", &tune.vivid, 0, 100}, {L"c_light", &tune.c_light, -100, 100}, {L"c_contrast", &tune.c_contrast, -100, 100}, {L"c_color", &tune.c_color, -100, 100}, {L"c_warm", &tune.c_warm, -100, 100}, {L"c_tint", &tune.c_tint, -100, 100}, {L"c_shade", &tune.c_shade, -100, 100}, {L"even_detail", &tune.even_detail, 0, 1}, {L"cut", &tune.cut, 0, 96}, {L"hud", &tune.hud, 0, 1}, {L"text", &tune.text, 0, 1}, {L"repair", &tune.repair, 0, 1}, {L"overlay", &tune.overlay, 0, 1}, {L"early", &tune.early, 0, 2}, {L"sync", &tune.sync, 0, 3}, {L"pace", &tune.pace, 0, 3}, {L"queue", &tune.queue, 1, 3}, {L"hdr", &tune.hdr, 0, 1}, {L"hdr_in", &tune.hdr_in, 0, 1}, {L"hdr_white", &tune.hdr_white, 80, 400}, {L"hdr_boost", &tune.hdr_boost, 0, 100}, {L"nr", &tune.nr, 0, 1}, {L"nr_style", &tune.nr_style, 0, 2}, {L"nr_power", &tune.nr_power, 0, 200}, {L"nr_size", &tune.nr_size, 0, 2}, {L"nr_layers", &tune.nr_layers, 1, 10}, {L"nr_light", &tune.nr_light, 0, 100}, {L"nr_real", &tune.nr_real, 0, 2}, {L"noise", &tune.noise, 0, 100}, {L"edges", &tune.edges, 0, 100}, {L"nr_detail", &tune.nr_detail, 0, 200}, {L"nr_tone", &tune.nr_tone, 0, 200}, {L"nr_keep", &tune.nr_keep, 0, 100}, {L"nr_skin", &tune.nr_skin, 0, 100}, {L"nr_beauty", &tune.nr_beauty, 0, 100}, {L"nr_men", &tune.nr_men, 0, 1}, {L"nr_steady", &tune.nr_steady, 0, 95}, {L"nr_fast", &tune.nr_fast, 0, 1}, {L"nr_order", &tune.nr_order, 0, 1}, {L"nr_model", &tune.nr_model, 0, 1},
     {L"range", &tune.range, 0, 2}, {L"fit", &tune.fit, 0, 1}, {L"osd", &tune.osd, 0, 3}, {L"corner", &tune.corner, 0, 3}, {L"volume", &audio_volume, 0, 100}, {L"mute", &audio_mute, 0, 1}, {L"audio_delay", &audio_delay, 0, 300}, {L"rec_codec", &rec_codec_pref, 0, 2}, {L"rec_quality", &rec_quality, 0, 2}, {L"rec_sound", &rec_sound, 0, 1}, {L"rec_made", &rec_made, 0, 1}, {L"on", &tune.on, 0, 1}, {L"cards", &app.cards, 0, 0xfff},
     {L"mine_hue", &mine_hue, 0, 359}, {L"mine_sat", &mine_sat, 0, 100}, {L"mine_base", &mine_base, 0, 359}, {L"mine_dark", &mine_dark, 0, 40}, {L"mine_glow", &mine_glow, 0, 120}};
 static LONG first[sizeof entries / sizeof entries[0]];
@@ -159,7 +159,7 @@ static void protect_reset() // back to the recommendation of the model in use
 static void demo_defaults()
 {
     tune.sharpen = 35; tune.vivid = 15; tune.mult = 4; tune.on = 1;
-    tune.nr = 1; tune.nr_size = 1; tune.nr_layers = 4; tune.nr_power = 100; tune.nr_light = 100; tune.vfg_res = 0; tune.nr_detail = 100; tune.nr_tone = 100;
+    tune.nr = 1; tune.nr_size = 0; tune.nr_layers = 4; tune.nr_power = 100; tune.nr_light = 100; tune.vfg_res = 0; tune.nr_detail = 100; tune.nr_tone = 100;
     tune.hdr = 1; tune.hdr_white = 220; tune.hdr_boost = 80; tune.osd = 0;
 }
 static void demo_first_start()
@@ -168,6 +168,8 @@ static void demo_first_start()
     if (!ini_int(L"demo_v3", 0)) { ini_set(L"demo_v3", 1); ini_set(L"nr_layers", 4); ini_set(L"nr_power", 100); ini_set(L"nr_light", 100); }
     // 12-30 (the shop's RTX 5060 Ti: 109 a second and 79 at worst with 720p, 115 and 107 with 540p): the lighter motion size, and automatic quality
     if (!ini_int(L"demo_v4", 0)) { ini_set(L"demo_v4", 1); ini_set(L"vfg_res", 0); ini_set(L"vfg_quality", 3); }
+    // 12-30 (user, after the shop's card: 115 and 103 at worst with DLSS 5 at 1080p, 119 and 116 at 720p): the faster DLSS 5 size
+    if (!ini_int(L"demo_v5", 0)) { ini_set(L"demo_v5", 1); ini_set(L"nr_size", 0); }
     if (ini_int(L"demo_v2", 0)) return;
     for (auto k : {L"demo_v2", L"nr_looks_v2", L"guide_seen", L"nr_v2", L"nr_order_v2", L"vfgq_v2", L"start_window_v101"}) ini_set(k, 1);
     ini_set(L"nr_steps", 3);
@@ -537,6 +539,8 @@ void app_hotkey()
     RegisterHotKey(app.window, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P'); // recording: pause / go on
     UnregisterHotKey(app.window, 4);
     RegisterHotKey(app.window, 4, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'O'); // 1.1.2: overlay mode on / off
+    UnregisterHotKey(app.window, 5);
+    RegisterHotKey(app.window, 5, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'D'); // 12-31: DLSS 5 on / off, from inside a PC game
 }
 // Recording the picture on or off; why it could not start is shown on the recording card.
 void app_video_record(bool on)
@@ -912,6 +916,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b)
     case WM_HOTKEY:
         if (a == 2) app_video_record(!rec_on());
         else if (a == 3) { rec_pause(!rec_paused()); InvalidateRect(app.window, nullptr, FALSE); }
+        else if (a == 5) { InterlockedExchange(&tune.nr, !tune.nr); tuning_save(); InvalidateRect(app.window, nullptr, FALSE); }
         else if (a == 4) { app.overlay = !app.overlay; tuning_save(); InvalidateRect(app.window, nullptr, FALSE); }
         else app_generation(!tune.on);
         return 0;

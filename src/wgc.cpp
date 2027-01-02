@@ -2,6 +2,7 @@
 // One window, by itself: Windows Graphics Capture hands over what the window draws, also when other windows (or this program,
 // full screen) cover it. The toolchain has no headers for it, so the few interfaces used are declared here (Windows SDK layout).
 #include "screen.h"
+#include "overlay.h"
 #include "video.h"
 #include "hdrcap.h"
 #include <d3d11.h>
@@ -148,6 +149,7 @@ template <class T> static void close_(T *&p)
     out_(p);
 }
 
+static int32_t pool_n() { static const int32_t n = [] { wchar_t e[4]; return GetEnvironmentVariableW(L"PKAPP_WGC_N", e, 4) ? (int32_t)_wtoi(e) : 0; }(); if (!n && !tune.on) return 2; return n ? n : 3; } // tests: how many pictures Windows keeps for us
 // Runs until stop: finds the window (again and again while it is not there), takes its inside, hands it to the sink.
 void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &key, volatile LONG *stop, CaptureSink *sink, void (*set_format)(void *, const VideoFormat &), void *self)
 {
@@ -163,6 +165,7 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
     {
         HWND hw = find(key);
         if (!hw || IsIconic(hw)) { Sleep(300); continue; }
+        if (overlay_resting()) { Sleep(20); static LONGLONG told; if (ms_of(qpc() - told) > 250) { told = qpc(); sink->on_alive(told); } continue; }
         ID3D11Device *dev = nullptr;
         ID3D11DeviceContext *ctx = nullptr;
         IDXGIDevice *dx = nullptr;
@@ -189,7 +192,7 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
         // 1.0.4: a window on an HDR desktop as scRGB (R16G16B16A16Float = 10), brought back to SDR on the frame device (hdrcap.h)
         HMONITOR on = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
         const int32_t format = monitor_hdr(on) ? 10 : 87 /* B8G8R8A8 */;
-        if (SUCCEEDED(hr)) hr = statics->CreateFreeThreaded(rdev, format, 3, size, &pool);
+        if (SUCCEEDED(hr)) hr = statics->CreateFreeThreaded(rdev, format, pool_n(), size, &pool);
         if (SUCCEEDED(hr)) hr = pool->CreateCaptureSession(item, &session);
         if (SUCCEEDED(hr))
         {
@@ -226,7 +229,7 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
             LONGLONG sent = 0;
             while (!*stop)
             {
-                if (!IsWindow(hw)) break;
+                if (!IsWindow(hw) || overlay_resting()) break;
                 WaitForSingleObject(ev, added ? 100 : 4);
                 wgc::Frame *f = nullptr;
                 static int n_got, n_skip; static double age_sum; static LONGLONG said_at;
@@ -256,7 +259,7 @@ void screen_window_loop(HWND (*find)(const std::wstring &), const std::wstring &
                 if (cs.Width != size.Width || cs.Height != size.Height) // the window changed its size: the pool follows
                 {
                     size = cs;
-                    pool->Recreate(rdev, format, 3, size);
+                    pool->Recreate(rdev, format, pool_n(), size);
                 }
                 // the inside of the window: the picture starts at the window's frame as DWM draws it
                 RECT frame{}, client{};

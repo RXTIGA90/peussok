@@ -77,7 +77,47 @@ std::wstring rec_folder()
     CreateDirectoryW(f.c_str(), nullptr);
     return f;
 }
-bool rec_on() { return want || running; }
+volatile LONG rec_pipe = 0, rec_pipe_go = 0;
+HANDLE rec_pipe_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+HANDLE rec_pipe_out;
+static std::deque<std::vector<uint8_t>> pipe_q;
+static std::mutex pipe_m;
+static std::condition_variable pipe_cv;
+static bool pipe_writing;
+static void pipe_put(std::vector<uint8_t> &&d)
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            for (HANDLE o = rec_pipe_out;;)
+            {
+                std::vector<uint8_t> v;
+                {
+                    std::unique_lock<std::mutex> l(pipe_m);
+                    pipe_writing = false;
+                    pipe_cv.notify_all();
+                    pipe_cv.wait(l, [] { return !pipe_q.empty(); });
+                    v = std::move(pipe_q.front());
+                    pipe_q.pop_front();
+                    pipe_writing = true;
+                }
+                pipe_cv.notify_all();
+                for (size_t at = 0; at < v.size();)
+                {
+                    DWORD n = 0;
+                    if (!WriteFile(o, v.data() + at, (DWORD)std::min<size_t>(v.size() - at, 1 << 22), &n, nullptr) || !n) { logf("pipe: writing failed %lu", GetLastError()); TerminateProcess(GetCurrentProcess(), 3); }
+                    at += n;
+                }
+            }
+        }).detach();
+    });
+    std::unique_lock<std::mutex> l(pipe_m);
+    pipe_cv.wait(l, [] { return pipe_q.size() < 6; });
+    pipe_q.push_back(std::move(d));
+    pipe_cv.notify_all();
+}
+void rec_pipe_flush() { std::unique_lock<std::mutex> l(pipe_m); pipe_cv.wait(l, [] { return pipe_q.empty() && !pipe_writing; }); }
+bool rec_on() { return want || running || rec_pipe; }
 std::wstring rec_file() { std::lock_guard<std::mutex> g(m); return file; }
 std::wstring rec_error() { std::lock_guard<std::mutex> g(m); return error; }
 const wchar_t *rec_codec() { return codec; }
@@ -387,6 +427,7 @@ static void collect(ID3D11DeviceContext *c, bool wait)
         c->Unmap(g.suv[i], 0);
         g.busy[i] = false;
         g.oldest = (i + 1) % RING;
+        if (rec_pipe) { pipe_put(std::move(p.data)); SetEvent(rec_pipe_done); continue; }
         {
             std::lock_guard<std::mutex> l(m);
             if (queue.size() > 12) dropped++; // the encoder is behind: leave the picture out
@@ -397,7 +438,8 @@ static void collect(ID3D11DeviceContext *c, bool wait)
 }
 void rec_frame(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11ShaderResourceView *picture, int w, int h, double fps, LONGLONG when, bool made)
 {
-    if (!want)
+    if (rec_pipe) { if (!rec_pipe_go || !picture) return; vw = w; vh = h; }
+    else if (!want)
     {
         if (g.dev) rec_release();
         return;
@@ -446,6 +488,7 @@ void rec_frame(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11ShaderResourceView
     g.when[i] = when - paused_total;
     g.busy[i] = true;
     g.next = (i + 1) % RING;
+    if (rec_pipe) collect(c, true);
 }
 void rec_audio(const uint8_t *data, size_t size, const AudioFormat &f, LONGLONG when)
 {

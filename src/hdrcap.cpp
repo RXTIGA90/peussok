@@ -88,16 +88,16 @@ float monitor_sdr_white(HMONITOR m) { return m ? known_of(m).white : 1.f; }
 
 // ---- the conversion ----
 static const char src_hlsl[] =
-    "Texture2D<float4> t:register(t0);cbuffer C:register(b0){float white;float keep;float2 pad;};"
+    "Texture2D<float4> t:register(t0);cbuffer C:register(b0){float white;float keep;int2 at;};"
     "float4 vs(uint i:SV_VertexID):SV_Position{float2 u=float2((i<<1)&2,i&2);return float4(u*float2(2,-2)+float2(-1,1),0,1);}"
     // scRGB is linear sRGB/BT.709 with 1 = 80 nits. Windows' SDR white -> 1; above 0.9 a soft shoulder up to 1 instead of a clip (SDR
     // white itself lands at 0.96 linear, 251 of 255), the colour kept (scaled as a whole); outside the sRGB gamut (negative parts) clipped;
     // then the sRGB curve.
     "float3 enc(float3 c){return c<=0.0031308?12.92*c:1.055*pow(c,1.0/2.4)-0.055;}"
-    "float4 ps(float4 p:SV_Position):SV_Target{if(keep>0.5)return float4(saturate(t.Load(int3(p.xy,0)).rgb),1);float3 c=max(t.Load(int3(p.xy,0)).rgb/white,0);"
+    "float4 ps(float4 p:SV_Position):SV_Target{if(keep>0.5)return float4(saturate(t.Load(int3(int2(p.xy)+at,0)).rgb),1);float3 c=max(t.Load(int3(int2(p.xy)+at,0)).rgb/white,0);"
     " float m=max(c.r,max(c.g,c.b));if(m>0.9){float s=0.9+0.1*(1-exp(-(m-0.9)/0.1));c*=s/m;}"
     " return float4(enc(saturate(c)),1);}";
-bool HdrToSdr::make(ID3D11Device *d, int nw, int nh, DXGI_FORMAT nf)
+bool HdrToSdr::shaders(ID3D11Device *d)
 {
     if (d != dev)
     {
@@ -116,7 +116,11 @@ bool HdrToSdr::make(ID3D11Device *d, int nw, int nh, DXGI_FORMAT nf)
         D3D11_BUFFER_DESC bd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         dev->CreateBuffer(&bd, nullptr, &cb);
     }
-    if (!vs || !ps || !cb) return false;
+    return vs && ps && cb;
+}
+bool HdrToSdr::make(ID3D11Device *d, int nw, int nh, DXGI_FORMAT nf)
+{
+    if (!shaders(d)) return false;
     if (nw == w && nh == h && nf == fmt && out) return true;
     out_(rtv);
     out_(srv);
@@ -151,6 +155,31 @@ ID3D11Texture2D *HdrToSdr::convert(ID3D11DeviceContext *c, ID3D11Texture2D *src,
     c->CopySubresourceRegion(in, 0, 0, 0, 0, src, 0, &box);
     float k[4] = {white > 0.1f ? white : 1.f, white < 0 ? 1.f : 0.f, 0, 0}; // white < 0: an SDR picture in another format (12-15 game link: 10-bit), only made BGRA8
     c->UpdateSubresource(cb, 0, nullptr, k, 0, 0);
+    draw(c, srv, rtv, w, h);
+    return out;
+}
+bool HdrToSdr::convert_into(ID3D11DeviceContext *c, ID3D11Texture2D *src, const D3D11_BOX &box, float white, ID3D11RenderTargetView *into)
+{
+    static const bool off = GetEnvironmentVariableW(L"PKAPP_HDR_COPY", nullptr, 0) > 0; // tests: over a copy, as before
+    D3D11_TEXTURE2D_DESC sd{};
+    src->GetDesc(&sd);
+    if (off || !(sd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) return false;
+    ID3D11Device *d = nullptr;
+    c->GetDevice(&d);
+    ID3D11ShaderResourceView *v = nullptr;
+    const bool ok = d && shaders(d) && SUCCEEDED(d->CreateShaderResourceView(src, nullptr, &v));
+    out_(d);
+    if (!ok) return false;
+    const int at[2] = {(int)box.left, (int)box.top};
+    float k[4] = {white > 0.1f ? white : 1.f, white < 0 ? 1.f : 0.f, 0, 0};
+    memcpy(k + 2, at, sizeof at);
+    c->UpdateSubresource(cb, 0, nullptr, k, 0, 0);
+    draw(c, v, into, (int)(box.right - box.left), (int)(box.bottom - box.top));
+    out_(v);
+    return true;
+}
+void HdrToSdr::draw(ID3D11DeviceContext *c, ID3D11ShaderResourceView *from, ID3D11RenderTargetView *to, int w, int h)
+{
     // what the frame device's other passes may have left bound and expect to find again
     ID3D11InputLayout *il = nullptr;
     D3D11_PRIMITIVE_TOPOLOGY topo{};
@@ -186,10 +215,10 @@ ID3D11Texture2D *HdrToSdr::convert(ID3D11DeviceContext *c, ID3D11Texture2D *src,
     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     c->VSSetShader(vs, nullptr, 0);
     c->PSSetShader(ps, nullptr, 0);
-    c->PSSetShaderResources(0, 1, &srv);
+    c->PSSetShaderResources(0, 1, &from);
     c->PSSetConstantBuffers(0, 1, &cb);
     c->RSSetViewports(1, &vp);
-    c->OMSetRenderTargets(1, &rtv, nullptr);
+    c->OMSetRenderTargets(1, &to, nullptr);
     c->Draw(3, 0);
     c->OMSetRenderTargets(1, &ortv, odsv);
     c->PSSetShaderResources(0, 1, &osrv);
@@ -212,7 +241,6 @@ ID3D11Texture2D *HdrToSdr::convert(ID3D11DeviceContext *c, ID3D11Texture2D *src,
     out_(ocb);
     out_(ortv);
     out_(odsv);
-    return out;
 }
 void HdrToSdr::release()
 {

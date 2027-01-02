@@ -8,9 +8,19 @@
 #include "overlay.h"
 #include "app.h"
 #include "base.h"
+#include "video.h"
+#include "rec.h"
 
 static HWND ovl;
 static bool active, shown;
+static volatile LONG resting;
+bool overlay_resting() { return resting != 0; }
+static bool nothing_on()
+{
+    static const bool off = GetEnvironmentVariableW(L"PKAPP_NO_REST", nullptr, 0) > 0; // tests
+    return !off && app.device.rfind(L"window:", 0) == 0 && !tune.on && !tune.nr && !tune.sharpen && !tune.vivid && !tune.noise && !tune.edges && !tune.c_light && !tune.c_contrast &&
+           !tune.c_color && !tune.c_warm && !tune.c_tint && !tune.c_shade && !rec_on();
+}
 static RECT at;
 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -53,6 +63,13 @@ static bool game_in_front()
 }
 void overlay_tick(bool want, const RECT &area)
 {
+    static ULONGLONG idle_since, woke;
+    const ULONGLONG now = GetTickCount64();
+    // the overlay off and the program's window minimized: nobody sees the picture (5080, Forza: 92 fps instead of 121 for nothing)
+    const bool unseen = !want && !active && app.device.rfind(L"window:", 0) == 0 && IsIconic(app.window) && !rec_on();
+    if (!unseen && (!want || !nothing_on())) { idle_since = 0; if (InterlockedExchange(&resting, 0)) { woke = now; logf("overlay: works again"); } }
+    else if (!idle_since) idle_since = now;
+    else if (now - idle_since > 1000 && !InterlockedExchange(&resting, 1)) logf("overlay: %s, rests", want ? "nothing is on" : "nobody sees the picture");
     const bool can = want && area.right > area.left && area.bottom > area.top && app.view;
     if (can && !active)
     {
@@ -82,7 +99,7 @@ void overlay_tick(bool want, const RECT &area)
         ShowWindow(app.view, SW_SHOWNA);
         logf("overlay: over %ld,%ld %dx%d", area.left, area.top, w, h);
     }
-    const bool show = game_in_front();
+    const bool show = game_in_front() && !resting && (!woke || now - woke > 300); // after a rest: with the first new picture
     if (show != shown)
     {
         shown = show;

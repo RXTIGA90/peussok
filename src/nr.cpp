@@ -134,7 +134,7 @@ static struct
     Result (*eval)(ID3D12GraphicsCommandList *, const void *, const void *, void *);
     Result (*drop)(void *);
 } ngx;
-enum { SET_D3D12 = 1, SET_I = 3, SET_UI = 4, SET_F = 6, GET_I = 11 }; // places in the parameter object's table
+enum { SET_VOID = 0, SET_D3D12 = 1, SET_I = 3, SET_UI = 4, SET_F = 6, GET_I = 11 }; // places in the parameter object's table
 template <class T> static void put(void *p, int slot, const char *n, T v) { (*(void (***)(void *, const char *, T))p)[slot](p, n, v); }
 static std::wstring core()
 {
@@ -165,7 +165,8 @@ static Shared in, mv, outs[LAYERS], cmask; // cmask: 12-20 tests, DLSS 5's own p
 static float cm_v = -1, cm_mode = 0;
 // 12-29 (user: up to 5 layers, lighter): the first look has the full size; the ones after it look at a smaller picture (sw x sh) and only
 // what they change there is added. The fine detail is the first one's. (tests: PKAPP_NR_S2=1 every look at the full size)
-static Shared small_in, small_mv;
+static Shared small_in, small_mv, still_mv; // still_mv: nothing moves (12-31)
+static bool still_clear;
 static int sw, sh;
 static bool small_on;
 static const float later_colour = [] { char e[16]; return GetEnvironmentVariableA("PKAPP_NR_LC", e, sizeof e) ? (float)atof(e) : 0.2f; }(), later_plain = [] { char e[16]; return GetEnvironmentVariableA("PKAPP_NR_LP", e, sizeof e) ? (float)atof(e) : 1.5f; }(); // LP: tests, how alike in brightness the neighbourhood of the texture rule is
@@ -188,7 +189,8 @@ static bool prev_ok;
 static int cum_c, cum_l, cum_x; // motion to the picture of the change in use, to the one the network has now, spare
 static bool share_on, cum_new;  // cum_new: the network was given the picture before this one
 static int since;
-static volatile LONG st_share, st_age;
+static volatile LONG st_share, st_age, st_pace;
+void vram_note(const char *what); // video.cpp
 enum { KEYS = 5 };
 static ID3D11Texture2D *acc_t[KEYS + 1]; // what the network changed, steadied over time
 static ID3D11ShaderResourceView *acc_s[KEYS + 1];
@@ -201,6 +203,7 @@ static ID3D11RenderTargetView *net_r[2];
 static int net_turn;
 static bool net_ok, think_due, pending; // think_due: the network has not seen the newest picture yet; pending: it is at work on it
 static UINT64 pending_value;
+static bool think_rest; // DLSS 5 alone over a game (NrLook::rest)
 static bool think_reset;
 static float think_skin, think_steady, think_blend;
 static bool acc_ok[KEYS];
@@ -210,6 +213,7 @@ static ID3D11RenderTargetView *low_r;
 static Own low_b, pair_o; // for mix(): the soft change evened out; the change with the brightness beside it
 static Own ui_o, ui_k[KEYS + 1]; // where the game's HUD is, a quarter the size of the picture
 static int layers_now;
+static bool alone_on; // DLSS 5 alone, nothing made (12-31): one picture of each kind
 static ID3D12Device *dev12;
 static ID3D12CommandQueue *queue;
 static ID3D12CommandAllocator *alloc[3];
@@ -228,7 +232,7 @@ static ID3D11Texture2D *hold_t[2];
 static ID3D11ShaderResourceView *hold_s[2];
 static ID3D11RenderTargetView *hold_r[2];
 static int hold_turn;
-static ID3D11PixelShader *ps_msel, *ps_guard, *ps_glow, *ps_glow1, *ps_glow1f, *ps_slow, *ps_stack, *ps_cum, *ps_down, *ps_motion, *ps_mix, *ps_pair, *ps_lowb, *ps_hold, *ps_low, *ps_ui, *ps_uinear, *ps_uisum, *ps_acc, *ps_btw, *ps_btw2, *ps_bsel, *ps_bfill, *ps_lone, *ps_move, *ps_mvs, *ps_later;
+static ID3D11PixelShader *ps_msel, *ps_guard, *ps_glow, *ps_glow1, *ps_glow1f, *ps_slow, *ps_stack, *ps_pace, *ps_cum, *ps_down, *ps_motion, *ps_mix, *ps_pair, *ps_lowb, *ps_hold, *ps_low, *ps_ui, *ps_uinear, *ps_uisum, *ps_acc, *ps_btw, *ps_btw2, *ps_bsel, *ps_bfill, *ps_lone, *ps_move, *ps_mvs, *ps_later;
 static ID3D11SamplerState *smp;
 static ID3D11Buffer *cb;
 static ID3D11Device *made_on;
@@ -267,16 +271,19 @@ static const char src[] =
     " [unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++){float4 n=t2.SampleLevel(s,v.uv+float2(i,j)*k*2,0);lo=min(lo,n.rgb);hi=max(hi,n.rgb);yl=min(yl,n.a);yh=max(yh,n.a);}"
     " float2 m=flow.SampleLevel(s,v.uv,0),p=v.uv+m*k;float4 h=t0.SampleLevel(s,p,0);float ok=pad.x*(1-smoothstep(0.02,0.08,max(yl-h.a,h.a-yh)))*(all(p>0)&&all(p<1)?1:0)*(1-0.35*smoothstep(1.5,8,length(m)));" // turning fast, the pictures before drew streaks sideways
     " return float4(lerp(d.rgb,clamp(h.rgb,lo-pad.y,hi+pad.y),ok),d.a);}"
-    "float4 stack(V v):SV_Target{float4 d=t2.SampleLevel(s,v.uv,0);float3 o=t1.SampleLevel(s,v.uv,0).rgb,e=t0.SampleLevel(s,v.uv,0).rgb,l=d.rgb;float w=1;float4 q=float4(d.a,yc(d.rgb),d.a*d.a,d.a*yc(d.rgb));"
+    "float4 stack(V v):SV_Target{float4 d=t2.SampleLevel(s,v.uv,0);float3 o=t1.SampleLevel(s,v.uv,0).rgb,e=t0.SampleLevel(s,v.uv,0).rgb,l=d.rgb;float w=1;float4 q=float4(d.a,yc(d.rgb),d.a*d.a,d.a*yc(d.rgb));float2 q2=float2(yc(e),d.a*yc(e));"
     // evened out within the same surface (its brightness): the fine grain is the first look's, and is not laid on five times
-    " [unroll]for(int i=0;i<20;i++){float a=i*2.39996;float2 p=v.uv+float2(cos(a),sin(a))*(1.3+i*0.42)/size.zw;float4 n=t0.SampleLevel(s,p,0);float x=exp(-(n.a-d.a)*(n.a-d.a)*SG);e+=n.rgb*x;float4 u=t2.SampleLevel(s,p,0);l+=u.rgb*x;w+=x;float z=yc(u.rgb);q+=float4(u.a,z,u.a*u.a,u.a*z);}e/=w;l/=w;q/=21;"
+    " [unroll]for(int i=0;i<20;i++){float a=i*2.39996;float2 p=v.uv+float2(cos(a),sin(a))*(1.3+i*0.42)/size.zw;float4 n=t0.SampleLevel(s,p,0);float x=exp(-(n.a-d.a)*(n.a-d.a)*SG);e+=n.rgb*x;float4 u=t2.SampleLevel(s,p,0);l+=u.rgb*x;w+=x;float z=yc(u.rgb);q+=float4(u.a,z,u.a*u.a,u.a*z);z=yc(n.rgb);q2+=float2(z,u.a*z);}e/=w;l/=w;q/=21;q2/=21;"
     // 12-29 late (user: "아직 일렁임이 있어서 불편해"): the first look's own broad unrest too: its broad part is the evened out one, its grain stays
     " d.rgb+=(e-l)*smooth;float3 b=saturate(o+d.rgb);"
     " float y=max(yc(b),0.004),ye=yc(e),g=ye*pad.x*pad.y,r=1-y;g=g/(1+abs(g)/SK);float n=g<0?y*exp(g/(y+0.12)):y+r*(1-exp(-g/max(r,0.004)));"
     " float3 c=(e-ye)*pad.x*pad.z;c/=1+length(c)/SC;c*=smoothstep(0,0.35,n);"
     // 12-29 late: how many times the picture's own light and dark (folds of a shirt) are made stronger around here: what is over the limit is
     // taken back. Measured on a standing player: folds were 34-40% stronger and swayed with every breath, new detail (hair, skin) has none of it.
-    " float gain=(q.w-q.x*q.y)/(q.z-q.x*q.x+0.00002)*(1+pad.x*pad.y),over=max(gain-look.x,0);n=clamp(n-over*(d.a-q.x),0.5*n,1);return float4(saturate(b*(n/y)+c)-o,d.a);}"
+    // 2027-01-01 (user: "퀄리티는 살리고"; with three layers a tower far away lost its windows and a map its print): what is taken back was
+    // reckoned from the first look laid on as it is, though the evening out (SG) had flattened most of it already: lines nobody had made stronger were
+    // taken away. Now what the layers really add (s2), and where they would soften the lines (s2 below 0) that is put back. look.y 0: as before.
+    " float va=q.z-q.x*q.x,s1=(q.w-q.x*q.y)/(va+0.00002),s2=(q2.y-q.x*q2.x)/(va+0.00002)*pad.x*pad.y,old=s1*(1+pad.x*pad.y);s2*=va/(va+0.00071)/(1+abs(g)/SK);float gain=look.y>0?s1+s2:old,under=look.y*max(-s2,0),over=max(gain-look.x,0);n=clamp(n+(under-over)*(d.a-q.x),0.5*n,1);return float4(saturate(b*(n/y)+c)-o,d.a);}"
     // the motion for the smaller looks: in their pixels
     "float4 mvs(V v):SV_Target{return float4(flow.SampleLevel(s,v.uv,0)*float2(sx,sy),0,0);}"
     // skin: 1 where the (slightly blurred) original has its colour
@@ -285,7 +292,7 @@ static const char src[] =
     // What the network changed, steadied: its fine texture is a little different in every picture, which looks like noise. The pictures before
     // are followed along the motion; where the picture itself is another one there, or the change would leave what is around it now, they do not count.
     "float4 acc(V v):SV_Target{float2 k=1/size.zw;float3 o=t1.SampleLevel(s,v.uv,0).rgb,d=net(v.uv)-o,lo=d,hi=d;[unroll]for(int i=0;i<8;i++){float2 u=v.uv+float2(i<3?i-1:i<5?(i==3?-1:1):i-6,i<3?-1:i<5?0:1)*k;float3 n=net(u)-t1.SampleLevel(s,u,0).rgb;lo=min(lo,n);hi=max(hi,n);}"
-    " float y=dot(o,float3(0.299,0.587,0.114));float2 p=v.uv+flow.SampleLevel(s,v.uv,0)*k;float4 h=t0.SampleLevel(s,p,0);float ok=pad.x*(1-smoothstep(0.02,0.07,abs(h.a-y)))*(all(p>0)&&all(p<1)?1:0);"
+    " float y=dot(o,float3(0.299,0.587,0.114));float2 m=flow.SampleLevel(s,v.uv,0),p=v.uv+m*k;float4 h=t0.SampleLevel(s,p,0);float ok=pad.x*(1-smoothstep(0.02,0.07,abs(h.a-y)))*(all(p>0)&&all(p<1)?1:0)*(1-pad.y*smoothstep(2,10,length(m)));" // pad.y 1: less where it moves fast (its unrest does not show there, what stays of before does)
     " return float4(lerp(d,clamp(h.rgb,lo-0.006,hi+0.006),ok),y);}"
     // the change of the picture before, where it is now; where the picture is another one there, less of it.
     // 12-12 (user, the camera turning around the player with DLSS 5 "fast"): at the player's edge the motion is the background's on
@@ -294,6 +301,15 @@ static const char src[] =
     // (an edge between things moving differently), and only within the brightness of what is around it now.
     // pad.x 0 (the default; PKAPP_NR_MOVE_EDGE=1 turns the test on): as before.
     "float4 move(V v):SV_Target{float2 k=1/size.zw,f0=flow.SampleLevel(s,v.uv,0)*(pad.y==0?1:pad.y);float4 h=t0.SampleLevel(s,v.uv+f0*k,0);const float3 W3=float3(0.299,0.587,0.114);float y=dot(t1.SampleLevel(s,v.uv,0).rgb,W3);"
+    // 01-01 (Forza, out of a tunnel, the network looking at every second picture): where the brightness had changed by some 0.07 nothing around
+    // counted and the change stopped dead: patches with hard edges on the walls and the road. Now what is nearest in brightness around the place
+    // counts (a ring further out too, so beside something that moves it is the wall's own change), and it ends slowly. (tests: PKAPP_NR_MVN="0 1" as before)
+    // (every second of 5x5 places and a ring of 8: 37 places cost the game 0.7 fps, these look the same)
+    " if(MVB>0&&MVN1>0){float4 q[21];float g[21],m=1e9;[unroll]for(int n=0;n<21;n++){float2 z;float a=0;if(n<13){z=float2(n*2%5-2,n*2/5-2);a=dot(z,z)*0.15;z*=MVS;}else{sincos((n-13)*0.7854,z.y,z.x);z*=(n&1)?MVN2:MVN2*0.5;a=2.2;}"
+    "  q[n]=t0.SampleLevel(s,v.uv+f0*k+z*k,0);float e=q[n].a-y;g[n]=e*e/(MVB*MVB)+a;m=min(m,g[n]);}"
+    "  float3 r=0;float w=0,d=0,u=0;[unroll]for(int p=0;p<21;p++){float x=exp(m-g[p]);r+=q[p].rgb*x;w+=x;d+=abs(q[p].a-y)*x;if(p>12)u+=x;}r/=w;d/=w;"
+    // what comes from further out or from another brightness gives how much lighter or darker, not its colour (a blue thread of the car on the road beside it)
+    "  r=lerp(r,dot(r,W3),MVNC*max(u/w,smoothstep(0.03,0.09,d)));return float4(r*(1-smoothstep(MVN0,MVN1,d)),y);}"
     " if(MVB>0){float3 r=0;float w=0;[unroll]for(int j=-2;j<=2;j++)[unroll]for(int i=-2;i<=2;i++){float4 q=t0.SampleLevel(s,v.uv+f0*k+float2(i,j)*k*MVS,0);float x=exp(-(q.a-y)*(q.a-y)/(MVB*MVB))*exp(-(i*i+j*j)*0.15);r+=q.rgb*x;w+=x;}"
     "  return float4(r/max(w,1e-4)*smoothstep(0.02,0.2,w),y);}"
     " if(pad.x<=0)return float4(h.rgb*(1-smoothstep(MV0,MV1,abs(h.a-y))),y);"
@@ -330,6 +346,8 @@ static const char src[] =
     " float4 A=t0.SampleLevel(s,v.uv+f*m,0),B=t2.SampleLevel(s,v.uv-(1-f)*m,0);float y=mly(v.uv);"
     " float ma=1-smoothstep(0.04,0.12,abs(A.a-y)),mb=pad.x>1.5?0:1-smoothstep(0.04,0.12,abs(B.a-y)),wa=(1-pad.z)*ma+1e-4,wb=pad.x>1.5?0:pad.z*mb+1e-4;"
     " return float4((A.rgb*wa+B.rgb*wb)/(wa+wb),max(ma,mb));}"
+    // how far this part of the picture moved (its pixels), on a few places; see quick()
+    "float4 pace(V v):SV_Target{float a=0;[unroll]for(int j=0;j<3;j++)[unroll]for(int i=0;i<3;i++)a+=min(length(flow.SampleLevel(s,v.uv+float2((i-1)/48.0,(j-1)/27.0),0))*sx,100);return a/9;}"
     "float4 lone(V v):SV_Target{return float4(0,0,0,dot(t1.SampleLevel(s,v.uv,0).rgb,float3(0.299,0.587,0.114)));}" // no change known yet, only its brightness
     "float4 bfill(V v):SV_Target{float4 c=t0.SampleLevel(s,v.uv,0);[branch]if(c.a>0.95||pad.y>0)return float4(c.rgb*c.a,0);"
     " float2 k=2/size.zw;float y=mly(v.uv),w=0;float3 r=0;[unroll]for(int j=-2;j<=2;j++)[unroll]for(int i=-2;i<=2;i++){float2 u=v.uv+float2(i,j)*k;float4 n=t0.SampleLevel(s,u,0);float d=mly(u)-y,q=n.a*n.a*exp(-d*d/0.002);r+=n.rgb*q;w+=q;}"
@@ -467,6 +485,23 @@ static const char src[] =
     " x*=clamp(1-c*(1-RU)*(1-smoothstep(0.35,0.6,yo))*max(l,0)/y,0.5,1);y=dot(x,Y);x*=1-c*RT*smoothstep(0.04,0.14,y)*(1-smoothstep(0.42,0.68,y));"
     " y=dot(x,Y);float mx=max(x.r,max(x.g,x.b)),w=max(min(x.r,x.g)-x.b,0)*c*RY*(1-smoothstep(0.62,0.85,(mx-min(x.r,min(x.g,x.b)))/(mx+0.02)));"
     " x+=w*float3(-0.12,-0.32,1);return saturate(x*y/max(dot(x,Y),1e-3));}"
+    // 01-01 (user: "진짜 같은 느낌으로", beside a clip that looks filmed by a phone): what makes a game look filmed is less the detail than the colour:
+    // (on the whole picture, text too: left out where k is down, edges of roofs taken for text by ui() trailed a white band in the grey sky)
+    // pale greens and blues, a grey sky that is not white, blacks a little up, a little warm, the corners a little darker. (pad.z 2: the "camera" look)
+    // later the same day (user: "진짜 페라리 차량 하고 비슷하게"), measured beside nine photographs of real red FXX-Ks outdoors: paint is deep and clean in the
+    // shade (53/7/10, 112/10/12) and bright in the sun (the middle of it 200 of 255), where this look had it grey and dull (93-140). So strong red (k)
+    // and strong yellow (q) keep their colour, the grey mixed into the red goes (more in its shade, white reflections stay), and the sunlit side
+    // stands out more from the shaded one. Photographs are also brighter in the middle (about 120, here 82): CM. (tests: PKAPP_NR_CAM="corners middle colour deep lift contrast shade")
+    "float3 cam(float3 c,float2 u,float ev){const float3 Y=float3(0.2126,0.7152,0.0722);float y=dot(c,Y),mx=max(c.r,max(c.g,c.b))+1e-4,mn=min(c.r,min(c.g,c.b));"
+    " float g=saturate((c.g-c.b)/mx*3)*saturate((c.g/(c.r+1e-4)-0.9)/0.12),b=saturate((c.b-c.r)/mx*3);"
+    " float k=smoothstep(0.5,0.75,(c.r-max(c.g,c.b))/mx)*smoothstep(0.08,0.2,c.r),q=smoothstep(0.55,0.8,(min(c.r,c.g)-c.b)/mx)*(1-smoothstep(0.1,0.35,abs(c.r-c.g)/mx))*smoothstep(0.2,0.4,mx);"
+    " float a=CS*(1-VD*g)*(1-0.3*b);a*=1-CG*(1-smoothstep(0.15,0.35,(mx-mn)/mx))*step(c.b,c.r);a+=(1-a)*max(k,0.7*q);float3 o=y+(c-y)*a+g*(mx-mn)*VS*float3(0.05,-0.011,-0.021);"
+    " float n=0.012+0.6667*min(y,0.06)+0.9143*clamp(y-0.06,0,0.14)+clamp(y-0.2,0,0.25)+lerp(0.95,1,CW)*clamp(y-0.45,0,0.25)+lerp(0.85,1.08,CW)*clamp(y-0.7,0,0.18)+lerp(0.8,0.95,CW)*max(y-0.88,0);"
+    // (how much the middle goes up is told by the brightness around, not by the pixel: the grain of a road got sharper and softer from picture to
+    // picture, and with a curve that bends, all of the road got darker and lighter with it. ev: what is around less the pixel)
+    " float ya=y+ev;n+=CM*smoothstep(0.17,0.42,ya)*(1-smoothstep(0.55,0.85,ya));o+=n-dot(o,Y);"
+    " [branch]if(k>0){float R=o.r,t=k*(1-smoothstep(0.85,1,R));o.gb-=k*CD*(1-0.5*smoothstep(0.75,0.98,R))*min(o.g,o.b)*float2(1,0.85);o.r+=t*(CL*smoothstep(0.25,0.6,R)+CT*(R-0.66)*smoothstep(0.2,0.45,R));}"
+    " u-=0.5;return saturate(o*lerp(float3(1.015,1,0.968),float3(0.99,1,1.02),CC)*(1-CV*dot(u,u)));}"
 "float4 mix(V v):SV_Target{float3 o=t0.SampleLevel(s,v.uv,0).rgb,d=JB>0?grow2(v.uv,o):t2.SampleLevel(s,v.uv,0).rgb;float k=power;"
     " float4 l4=t6.SampleLevel(s,v.uv,0);float3 l=l4.rgb;" // evened out by lowb()
     " if(LIN){float3 so=saturate(o),ol=pow(so,2.4),p=ol<=0.0031308?12.92*ol:1.055*so-0.055;d=back2(o,ol,p,d);l=back2(o,ol,p,l);}else if(BLACK>0){float top=max(o.r,max(o.g,o.b));d=min(d,top);l=min(l,top);}"
@@ -476,6 +511,9 @@ static const char src[] =
     " if(GLOW>0){const float3 Yl=float3(0.2126,0.7152,0.0722);float y=dot(o,Yl),c=1-dot(o+d,Yl)/(y+1e-4);[branch]if(c>0.12&&y>0.06){uint tw,th;t1.GetDimensions(tw,th);bool big=tw>size.z*1.5;float a=0;"
     "  [unroll]for(int i=0;i<8;i++){float2 z;sincos(i*0.785398,z.y,z.x);float3 n=t1.SampleLevel(s,v.uv+z*12/size.zw,0).rgb;a+=dot(big?n:tin(n),Yl);}"
     "  d*=1-smoothstep(0.12,0.3,c)*smoothstep(1.8,3,y/(a/8+0.02));}}"
+    // 01-01 (a white cloudy sky came out grey, but white in a band around masts and wires): what is nearly white is not pressed darker
+    // (SK0..SK1 of brightness; on with the camera look, otherwise off until decided, tests: PKAPP_NR_SKY="0.7 0.88")
+    " if(SK1>0||pad.z>1.5){const float3 Yk=float3(0.2126,0.7152,0.0722);float h=1-smoothstep(SK1>0?SK0:0.6,SK1>0?SK1:0.85,dot(o,Yk));if(pad.z>1.5||dot(d,Yk)<0)d*=h;if(pad.z>1.5||dot(l,Yk)<0)l*=h;}" // (nor brighter with the camera look: a rim of white around roofs)
     " if(PURE>0)return float4(saturate(o+d*k),1);"
     " float m0=0;[branch]if(smooth>0)m0=max(skin(v.uv),smoothstep(0.35,0.65,l4.a))*smooth;" // what lies within skin (a bright spot, a shadow) belongs to it
     " float3 f=(d-l)*look.x*(1-0.9*m0);float fy=dot(f,float3(0.2126,0.7152,0.0722));d=l*look.y;float3 Y=float3(0.2126,0.7152,0.0722);float dl=dot(d,Y);d*=dl<0?1-0.55*m0:1;d+=f;"
@@ -485,19 +523,36 @@ static const char src[] =
     " [branch]if(hud>0){float m=0;[unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++)m+=t5.SampleLevel(s,v.uv+float2(x,y)*8/size.xy,0).r;float b=0;[unroll]for(int q=-2;q<=2;q++)[unroll]for(int p=-2;p<=2;p++)b+=t5.SampleLevel(s,v.uv+float2(p,q)*36/size.xy,0).r;"
     " float2 z=abs(v.uv-float2(0.5,0.54))/float2(0.22,0.42);float mid=1-smoothstep(0.85,1.1,max(z.x,z.y));" // the player in the middle is no HUD, however still it stands
     " k*=1-max(smoothstep(0.5,0.75,m/9),smoothstep(0.26,0.38,b/25))*(1-mid);}"
-    " [branch]if(UI>0&&band(v.uv.y)>0){float u=ui(v.uv)*band(v.uv.y);if(UI>1)return float4(lerp(o,float3(1,0,0),u),1);k*=1-u;}"
+    " [branch]if(UI>0&&band(v.uv.y)>0){float u=ui(v.uv)*band(v.uv.y);if(UI>1)return float4(lerp(o,float3(1,0,0),u),1);"
+    // 01-01 (user: "자동차 정면에서 돌 때 깜빡임"): stickers on a car were taken for the game's text in one picture and not in the next, and a patch of
+    // brighter red came and went around them. With the camera look what is strong red or yellow paint is no place for text.
+    " if(pad.z>1.5){float om=max(o.r,max(o.g,o.b))+0.01;u*=1-max(smoothstep(0.45,0.65,(o.r-max(o.g,o.b))/om)*smoothstep(0.06,0.15,o.r),smoothstep(0.5,0.75,(min(o.r,o.g)-o.b)/om)*smoothstep(0.15,0.3,om));}k*=1-u;}"
     " float ey=PX>0?dot(d,float3(0.2126,0.7152,0.0722)):fy;float3 ex=0;[branch]if(k>1){ex=ey*(o+0.02)/(dot(o,float3(0.2126,0.7152,0.0722))+0.02)*(1-smoothstep(PA,PB,abs(ey)));"
     " if(PX>1){float2 q=6/size.zw;float my=0;[unroll]for(int i=0;i<8;i++){float2 z;sincos(i*0.785398,z.y,z.x);my+=dot(t1.SampleLevel(s,v.uv+z*q,0).rgb,float3(0.2126,0.7152,0.0722));}my/=8;float cy=dot(o,float3(0.2126,0.7152,0.0722))-my;if(ey*cy<0)ex*=1-smoothstep(PF0,PF1,abs(cy));}"
     " else if(PF1>0){float2 q=4/size.zw;float mf=0;[unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++)mf=max(mf,length(flow.SampleLevel(s,v.uv+float2(i,j)*q,0)));ex*=1-smoothstep(PF0,PF1,mf);}}"
     // 12-21: above 100 only the fine detail goes further, as lighter or darker in the pixel's own colour, and not where it is large
     // (a moving shadow the network is late with); before, all of it doubled: shadows faded and turned greenish at 200
-    " float3 x=saturate(o+d*min(k,1)+ex*max(k-1,0));return float4(pad.z>0?real(x,o,dot(l,Y)*look.y*min(k,1),pad.z*saturate(k)):x,1);}";
+    // The network lights up shade so broadly that the shadow under a car went to the colour of the road, with only its outline left: the car floated.
+    // With the camera look a large lift of what is dark is held back (small ones, its texture, pass): CH of brightness at most.
+    // (CN: broad darkening held back on grey, and on tarmac painted red: that went from 102 to 76 where the grey beside it stayed, so the road in front
+    // jumped with every patch driven over)
+    " float hs=1;if(pad.z>1.5){float q=dot(d,Y),yo=dot(o,Y),om=max(o.r,max(o.g,o.b))+0.01,gv=smoothstep(0.08,0.3,(o.g-o.b)/om)*smoothstep(0.92,1.05,(o.g+0.005)/(o.r+0.005));"
+    "  hs=lerp(1,1/(1+max(q,0)/lerp(CH,0.15,gv)),1-smoothstep(CH0,CH0+0.2,yo));if(CN>0)hs/=1+max(-q,0)/CN*max(1-smoothstep(0.15,0.3,(om-min(o.r,min(o.g,o.b)))/om),(1-smoothstep(0.5,0.65,(om-min(o.r,min(o.g,o.b)))/om))*step(max(o.g,o.b),o.r)*(1-smoothstep(0.16,0.28,(o.g-o.b)/om)))*smoothstep(0.15,0.3,yo);d*=hs;q*=hs;d=lerp(d,(o+0.01)*(1+q/(yo+0.01))-0.01-o,VK*gv);}" // (what is green: lit up more freely, and in its own green, the network has it brown)
+    " float3 x=saturate(o+d*min(k,1)+ex*max(k-1,0));float yd=dot(x,Y);if(pad.z>0)x=real(x,o,dot(l,Y)*hs*look.y*min(k,1),min(pad.z,1)*saturate(k));if(pad.z>1.5){uint tw,th;t1.GetDimensions(tw,th);bool big=tw>size.z*1.5;float yo=dot(o,Y),ma=0,mw=0;"
+    " [unroll]for(int j=0;j<16;j++){float2 z;sincos(j*2.39996,z.y,z.x);float3 n=t1.SampleLevel(s,v.uv+z*sqrt((j+0.5)/16)*CE/size.zw,0).rgb;float e=dot(big?n:tin(n),Y)-yo,g=exp(-e*e*CF);ma+=e*g;mw+=g;}x=cam(x,v.uv,ma/(mw+0.25));"
+    // 01-01 afternoon (user: "도로까지 색감이 바꿨는데 다시 해줘"): roads, walls and stone - pale, from grey to a warm brown - keep the colour the game gave
+    // them, and the brightness DLSS 5 left them with. Only paint, green and the sky take the look. (tests: PKAPP_NR_ROAD="how-much pale not-pale")
+    " if(KR>0){float om=max(o.r,max(o.g,o.b))+0.01,w=KR*(1-smoothstep(KR0,KR1,(om-min(o.r,min(o.g,o.b)))/om))*smoothstep(-0.12,-0.04,(o.r-o.b)/om)*(1-smoothstep(1.02,1.1,(o.g+0.01)/(o.r+0.01)));x=lerp(x,saturate(o*(yd+0.01)/(yo+0.01)),w);}"
+    // what a lens does to very bright spots (the sun on paint, white panels): a little of their light falls around them
+    " [branch]if(CB>0){float3 a=0;[unroll]for(int i=0;i<16;i++){float2 z;sincos(i*2.39996,z.y,z.x);float3 n=t1.SampleLevel(s,v.uv+z*sqrt((i+0.5)/16)*CR*float2(size.w/size.z,1),0).rgb;a+=max((big?n:tin(n))-0.8,0);}a*=CB/16;x=1-(1-x)*(1-saturate(a));}}return float4(x,1);}";
 static ID3DBlob *compile(const char *entry, const char *target)
 {
     ID3DBlob *b = nullptr, *e = nullptr;
     static char gk[7][16] = {"0", "0.05", "9", "10", "3", "8", "10"}; // 12-20 night: off (the 8-bit pictures need it no more; it took much of the look away from them). 12-20 evening: way 10 with the motion picked per pixel (compared with Veyra 2.2.6: less of the picture before than it keeps, no grey block)
     static char mvb[16] = "0.03", mvs[16] = "1.5"; // 12-20 night tests: PKAPP_NR_MVB="b s": the change before taken from what was as bright as this pixel is now
     if (char e[40]; GetEnvironmentVariableA("PKAPP_NR_MVB", e, sizeof e)) sscanf(e, "%15s %15s", mvb, mvs);
+    static char mvn[4][16] = {"0.08", "0.25", "24", "1"}; // where the nearest brightness begins and ends to be too far, how far out the ring is
+    if (char e[60]; GetEnvironmentVariableA("PKAPP_NR_MVN", e, sizeof e)) sscanf(e, "%15s %15s %15s %15s", mvn[0], mvn[1], mvn[2], mvn[3]);
     static char mv0[16] = "0.06", mv1[16] = "0.2"; // "fast": how far the brightness may have moved for the change before to be kept (tests: PKAPP_NR_MV="a b")
     if (char e[40]; GetEnvironmentVariableA("PKAPP_NR_MV", e, sizeof e)) sscanf(e, "%15s %15s", mv0, mv1);
     static char lz[4] = "0"; // tests: PKAPP_NR_LZ=1 the Lanczos 2 reduction
@@ -508,6 +563,13 @@ static ID3DBlob *compile(const char *entry, const char *target)
     if (char e[32]; GetEnvironmentVariableA("PKAPP_NR_DARK", e, sizeof e)) sscanf(e, "%11s %11s %11s %11s", dk0, dk1, dy0, dy1);
     static char glow[4] = "1", pg0[12] = "0.25";
     if (char e[24]; GetEnvironmentVariableA("PKAPP_NR_GLOW", e, sizeof e)) sscanf(e, "%3s %11s", glow, pg0);
+    static char sk0[12] = "0.7", sk1[12] = "0";
+    if (char e[32]; GetEnvironmentVariableA("PKAPP_NR_SKY", e, sizeof e)) sscanf(e, "%11s %11s", sk0, sk1);
+    static char cv[12] = "0.2";
+    static char cam[18][12] = {"0.085", "0.95", "0.65", "0.05", "0.9", "0.015", "0.7", "0.85", "0", "0.3", "1", "1", "0.85", "0.015", "1.2", "0.02", "6", "25"}; // middle, colour, deep, lift, contrast of red, shade, up to which brightness, grey of the road; of greens: paler, warmer, kept; white, cool, darker greys held back, glow and how far, how far around and how alike
+    if (char e[240]; GetEnvironmentVariableA("PKAPP_NR_CAM", e, sizeof e)) sscanf(e, "%11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s", cv, cam[0], cam[1], cam[2], cam[3], cam[4], cam[5], cam[6], cam[7], cam[8], cam[9], cam[10], cam[11], cam[12], cam[13], cam[14], cam[15], cam[16], cam[17]);
+    static char kr[3][12] = {"1", "0.55", "0.7"};
+    if (char e[48]; GetEnvironmentVariableA("PKAPP_NR_ROAD", e, sizeof e)) sscanf(e, "%11s %11s %11s", kr[0], kr[1], kr[2]);
     static char black[4] = "1";
     if (char e[8]; GetEnvironmentVariableA("PKAPP_NR_BLACK", e, sizeof e)) black[0] = e[0] == '0' ? '0' : '1';
     static char ru[12] = "0.45", rt[12] = "0.02", ry[12] = "0.08";
@@ -530,12 +592,12 @@ static ID3DBlob *compile(const char *entry, const char *target)
     (void)got_b;
     static const bool got = [] { char e[96]; if (GetEnvironmentVariableA("PKAPP_NR_LAGK", e, sizeof e)) { int i = 0; for (char *t = strtok(e, " "); t && i < 7; t = strtok(nullptr, " ")) strncpy(gk[i++], t, 15); } return true; }();
     (void)got;
-    const D3D_SHADER_MACRO defs[] = {{"GA0", gk[0]}, {"GA1", gk[1]}, {"GM0", gk[2]}, {"GM1", gk[3]}, {"GS", gk[4]}, {"GR", gk[5]}, {"GW", gk[6]}, {"BS1", bs1}, {"BS2", bs2}, {"BE", be}, {"MR", mr}, {"MG", mg}, {"LIN", lin}, {"MV0", mv0}, {"MV1", mv1}, {"MVB", mvb}, {"MVS", mvs}, {"PURE", pure}, {"RU", ru}, {"RT", rt}, {"RY", ry}, {"BLACK", black}, {"DK0", dk0}, {"DK1", dk1}, {"GLOW", glow}, {"PG0", pg0}, {"DY0", dy0}, {"DY1", dy1}, {"LZ", lz}, {"PX", px}, {"PA", pa}, {"PB", pb}, {"PF0", pf0}, {"PF1", pf1}, {"JB", jb}, {"JK", jk}, {"UI", ui}, {"UIR", uir}, {"UIR2", uir2}, {"UID0", uid0}, {"UID1", uid1}, {"UIF0", uif0}, {"UIF1", uif1}, {"UIH0", uih0}, {"UIH1", uih1}, {"UIT", uit}, {"UIB", uib}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO defs[] = {{"GA0", gk[0]}, {"GA1", gk[1]}, {"GM0", gk[2]}, {"GM1", gk[3]}, {"GS", gk[4]}, {"GR", gk[5]}, {"GW", gk[6]}, {"BS1", bs1}, {"BS2", bs2}, {"BE", be}, {"MR", mr}, {"MG", mg}, {"LIN", lin}, {"CV", cv}, {"CM", cam[0]}, {"CS", cam[1]}, {"CD", cam[2]}, {"CL", cam[3]}, {"CT", cam[4]}, {"CH", cam[5]}, {"CH0", cam[6]}, {"CG", cam[7]}, {"VD", cam[8]}, {"VS", cam[9]}, {"VK", cam[10]}, {"CW", cam[11]}, {"CC", cam[12]}, {"CN", cam[13]}, {"CB", cam[14]}, {"CR", cam[15]}, {"CE", cam[16]}, {"CF", cam[17]}, {"KR", kr[0]}, {"KR0", kr[1]}, {"KR1", kr[2]}, {"SK0", sk0}, {"SK1", sk1}, {"MVN0", mvn[0]}, {"MVN1", mvn[1]}, {"MVN2", mvn[2]}, {"MVNC", mvn[3]}, {"MV0", mv0}, {"MV1", mv1}, {"MVB", mvb}, {"MVS", mvs}, {"PURE", pure}, {"RU", ru}, {"RT", rt}, {"RY", ry}, {"BLACK", black}, {"DK0", dk0}, {"DK1", dk1}, {"GLOW", glow}, {"PG0", pg0}, {"DY0", dy0}, {"DY1", dy1}, {"LZ", lz}, {"PX", px}, {"PA", pa}, {"PB", pb}, {"PF0", pf0}, {"PF1", pf1}, {"JB", jb}, {"JK", jk}, {"UI", ui}, {"UIR", uir}, {"UIR2", uir2}, {"UID0", uid0}, {"UID1", uid1}, {"UIF0", uif0}, {"UIF1", uif1}, {"UIH0", uih0}, {"UIH1", uih1}, {"UIT", uit}, {"UIB", uib}, {nullptr, nullptr}};
     if (FAILED(D3DCompile(src, sizeof src - 1, nullptr, defs, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &e))) logf("nr: %s", e ? (const char *)e->GetBufferPointer() : "shader");
     release(e);
     return b;
 }
-static const ShaderName shader_names[] = {{"vs", "vs_5_0"}, {"vs_hold", "vs_5_0"}, {"hold", "ps_5_0"}, {"cum", "ps_5_0"}, {"low", "ps_5_0"}, {"lowb", "ps_5_0"}, {"pair", "ps_5_0"}, {"uifind", "ps_5_0"}, {"uinear", "ps_5_0"}, {"uisum", "ps_5_0"}, {"acc", "ps_5_0"}, {"later", "ps_5_0"}, {"slow", "ps_5_0"}, {"stack", "ps_5_0"}, {"mvs", "ps_5_0"}, {"btw", "ps_5_0"}, {"btw2", "ps_5_0"}, {"bsel", "ps_5_0"}, {"bfill", "ps_5_0"}, {"lone", "ps_5_0"}, {"move", "ps_5_0"}, {"down", "ps_5_0"}, {"motion", "ps_5_0"}, {"msel", "ps_5_0"}, {"mix", "ps_5_0"}, {"guard", "ps_5_0"}, {"glow", "ps_5_0"}, {"glow1", "ps_5_0"}, {"glow1f", "ps_5_0"}};
+static const ShaderName shader_names[] = {{"vs", "vs_5_0"}, {"vs_hold", "vs_5_0"}, {"hold", "ps_5_0"}, {"cum", "ps_5_0"}, {"pace", "ps_5_0"}, {"low", "ps_5_0"}, {"lowb", "ps_5_0"}, {"pair", "ps_5_0"}, {"uifind", "ps_5_0"}, {"uinear", "ps_5_0"}, {"uisum", "ps_5_0"}, {"acc", "ps_5_0"}, {"later", "ps_5_0"}, {"slow", "ps_5_0"}, {"stack", "ps_5_0"}, {"mvs", "ps_5_0"}, {"btw", "ps_5_0"}, {"btw2", "ps_5_0"}, {"bsel", "ps_5_0"}, {"bfill", "ps_5_0"}, {"lone", "ps_5_0"}, {"move", "ps_5_0"}, {"down", "ps_5_0"}, {"motion", "ps_5_0"}, {"msel", "ps_5_0"}, {"mix", "ps_5_0"}, {"guard", "ps_5_0"}, {"glow", "ps_5_0"}, {"glow1", "ps_5_0"}, {"glow1f", "ps_5_0"}};
 static ShaderSet shader_set(shader_names, compile);
 void nr_prepare() { shader_set.start(); }
 static bool shaders(ID3D11Device *d)
@@ -552,6 +614,7 @@ static bool shaders(ID3D11Device *d)
     if (ID3DBlob *b = shader_set.get("vs_hold")) { d->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &vs_hold); b->Release(); }
     ps_hold = pixel("hold");
     ps_cum = pixel("cum");
+    ps_pace = pixel("pace");
     ps_low = pixel("low");
     ps_ui = pixel("uifind");
     ps_uinear = pixel("uinear");
@@ -869,6 +932,26 @@ static std::string start(ID3D11Device *d, IDXGIAdapter1 *adapter)
     }
     return failed_as;
 }
+// 12-31 (a PC game on the same card, memory nearly full): the network's own working memory (some 250 MB at 1080 lines) was moved to the
+// PC's memory and read and written over PCIe at every picture: 13 GB/s each way, the network took 17 ms instead of 4 and the game went
+// from 76 to 44 fps. It is made here instead, and marked as what goes last when the card is full. PKAPP_NR_MEM=0 (tests): made by the network.
+static void first_in_memory(ID3D12Pageable *p)
+{
+    ID3D12Device1 *d1 = nullptr;
+    if (!p || !dev12 || FAILED(dev12->QueryInterface(IID_PPV_ARGS(&d1)))) return;
+    const D3D12_RESIDENCY_PRIORITY most = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+    d1->SetResidencyPriority(1, &p, &most);
+    d1->Release();
+}
+static void WINAPI net_alloc(D3D12_RESOURCE_DESC *desc, int state, D3D12_HEAP_PROPERTIES *heap, ID3D12Resource **out)
+{
+    *out = nullptr;
+    const HRESULT hr = dev12->CreateCommittedResource(heap, D3D12_HEAP_FLAG_NONE, desc, (D3D12_RESOURCE_STATES)state, nullptr, IID_PPV_ARGS(out));
+    if (SUCCEEDED(hr) && heap->Type == D3D12_HEAP_TYPE_DEFAULT) first_in_memory(*out);
+    static const bool say = GetEnvironmentVariableW(L"PKAPP_STATS", nullptr, 0) != 0;
+    if (say || FAILED(hr)) logf("nr: memory of the network: %s %llux%u format %d heap %d: %.1f MB %08lx", desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? "buffer" : "picture", (unsigned long long)desc->Width, desc->Height, (int)desc->Format, (int)heap->Type, *out ? dev12->GetResourceAllocationInfo(0, 1, desc).SizeInBytes / 1048576.0 : 0, (unsigned long)hr);
+}
+static void WINAPI net_free(IUnknown *r) { if (r) r->Release(); }
 static bool send()
 {
     list->Close();
@@ -892,6 +975,7 @@ void nr_close()
     for (auto &f : feature) if (f) { ngx.drop(f); f = nullptr; }
     drop(in);
     drop(mv);
+    drop(still_mv);
     drop(cmask);
     for (Own *o : {&own_in, &own_mv, &cum[0], &cum[1], &cum[2], &prev_in, &guard_o, &bsel_o, &low_b, &pair_o, &glow_o[0], &glow_o[1], &glow_m, &ui_o}) { release(o->r); release(o->s); release(o->t); }
     for (Own &o : ui_k) { release(o.r); release(o.s); release(o.t); }
@@ -973,7 +1057,7 @@ static bool down_views()
     dev12->CreateUnorderedAccessView(small_in.d, nullptr, nullptr, at);
     return true;
 }
-std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers, int model, float light)
+std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int lines, int style, int layers, int model, float light, bool alone)
 {
     nr_close();
     if (nr_file().empty()) return "no runtime";
@@ -1004,7 +1088,7 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         return true;
     }();
     (void)got_f;
-    if (why.empty() && (!shared(d, in, nw, nh, pic) || !shared(d, mv, nw, nh, DXGI_FORMAT_R16G16_FLOAT))) why = "shared pictures";
+    if (why.empty() && (!shared(d, in, nw, nh, pic) || !shared(d, mv, nw, nh, DXGI_FORMAT_R16G16_FLOAT) || !shared(d, still_mv, nw, nh, DXGI_FORMAT_R16G16_FLOAT))) why = "shared pictures"; still_clear = false;
     { char e[32]; if (GetEnvironmentVariableA("PKAPP_NR_CMASK", e, sizeof e)) sscanf(e, "%f %f", &cm_v, &cm_mode); }
     if (why.empty() && cm_v >= 0 && !shared(d, cmask, nw, nh, DXGI_FORMAT_R16_FLOAT)) why = "control mask";
     layers = std::min<int>(LAYERS, std::max(1, layers));
@@ -1050,7 +1134,10 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         D3D11_TEXTURE2D_DESC ad = ld;
         ad.Width = (UINT)nw;
         ad.Height = (UINT)nh;
-        for (int i = 0; i <= KEYS; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &acc_t[i])) || FAILED(d->CreateShaderResourceView(acc_t[i], nullptr, &acc_s[i])) || FAILED(d->CreateRenderTargetView(acc_t[i], nullptr, &acc_r[i]))) why = "mask";
+        // alone (12-31): no pictures are made between the originals: what is kept per original is one picture for all of them
+        const int keys = alone ? 0 : KEYS;
+        alone_on = alone;
+        for (int i = 0; i <= keys; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &acc_t[i])) || FAILED(d->CreateShaderResourceView(acc_t[i], nullptr, &acc_s[i])) || FAILED(d->CreateRenderTargetView(acc_t[i], nullptr, &acc_r[i]))) why = "mask";
         for (int i = 0; i < 2; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &net_t[i])) || FAILED(d->CreateShaderResourceView(net_t[i], nullptr, &net_s[i])) || FAILED(d->CreateRenderTargetView(net_t[i], nullptr, &net_r[i]))) why = "mask";
         auto mine = [&](Own &o) { if (FAILED(d->CreateTexture2D(&ad, nullptr, &o.t)) || FAILED(d->CreateShaderResourceView(o.t, nullptr, &o.s)) || FAILED(d->CreateRenderTargetView(o.t, nullptr, &o.r))) why = "mask"; };
         // 12-22 (user: the shape of a picture long gone stays, frozen, over the ones after it; not in 1.1.8): CopyResource between two formats is
@@ -1060,7 +1147,7 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         for (Own *o : {&slow_o[0], &slow_o[1], &stack_o}) mine(*o);
         if (char e[48]; GetEnvironmentVariableA("PKAPP_NR_STK", e, sizeof e)) sscanf(e, "%f %f %f %f %f %f", &sk[0], &sk[1], &sk[2], &sk[3], &sk[4], &sk[5]);
         ad.Format = pic;
-        mine(own_in);
+        if (!alone) mine(own_in); // alone: made when they are first needed (share)
         mine(prev_in);
         ad.Format = ld.Format;
         mine(guard_o);
@@ -1083,7 +1170,7 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         }
         ad = sd;
         ad.Format = DXGI_FORMAT_R16G16_FLOAT;
-        mine(own_mv);
+        if (!alone) mine(own_mv);
         {
             const D3D11_TEXTURE2D_DESC whole = ad;
             ad.Width = (UINT)std::max(1, nw / 4);
@@ -1097,8 +1184,14 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
             mine(low_b);
             ad = whole;
         }
-        for (auto &o : cum) mine(o);
-        for (int i = 0; i < KEYS; i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &mvk_t[i])) || FAILED(d->CreateShaderResourceView(mvk_t[i], nullptr, &mvk_s[i]))) why = "mask";
+        if (!alone) for (auto &o : cum) mine(o);
+        for (int i = 0; i < std::max(1, keys); i++) if (FAILED(d->CreateTexture2D(&ad, nullptr, &mvk_t[i])) || FAILED(d->CreateShaderResourceView(mvk_t[i], nullptr, &mvk_s[i]))) why = "mask";
+        if (alone && why.empty())
+        {
+            auto same = [](auto *&to, auto *from) { to = from; to->AddRef(); };
+            for (int i = 1; i <= KEYS; i++) { same(acc_t[i], acc_t[0]); same(acc_s[i], acc_s[0]); same(acc_r[i], acc_r[0]); }
+            for (int i = 1; i < KEYS; i++) { same(mvk_t[i], mvk_t[0]); same(mvk_s[i], mvk_s[0]); }
+        }
         if (FAILED(d->CreateTexture2D(&ld, nullptr, &low_t)) || FAILED(d->CreateShaderResourceView(low_t, nullptr, &low_s)) || FAILED(d->CreateRenderTargetView(low_t, nullptr, &low_r))) why = "mask";
     }
     if (why.empty())
@@ -1161,6 +1254,13 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
             // 12-30: a setting (light). Since then the network sees the light as the video means it and its change is fitted to edges (LIN,
             // JB): next to no veil is left, and one look does as much as two and a half do without it, with less unrest.
             fl("DLSSNR.LocalToneStrength", [light] { char e[16]; return GetEnvironmentVariableA("PKAPP_NR_TONE", e, sizeof e) ? (float)atof(e) : light; }());
+            vram_note("DLSS 5, before the network");
+            static const bool mine_mem = [] { wchar_t e[4]; return !(GetEnvironmentVariableW(L"PKAPP_NR_MEM", e, 4) && e[0] == L'0'); }();
+            if (mine_mem)
+            {
+                put(params, SET_VOID, "ResourceAllocCallback", (void *)net_alloc);
+                put(params, SET_VOID, "ResourceReleaseCallback", (void *)net_free);
+            }
             Result r = 1;
             for (int i = 0; i < layers && !failed(r); i++)
             {
@@ -1178,6 +1278,7 @@ std::string nr_open(ID3D11Device *d, IDXGIAdapter1 *adapter, int w, int h, int l
         release(heap);
     }
     logf("nr: %dx%d for %dx%d style %d layers %d (the later ones %dx%d) %s", nw, nh, w, h, style, layers, small_on ? sw : nw, small_on ? sh : nh, why.empty() ? "ready" : why.c_str());
+    vram_note("DLSS 5 ready");
     if (why.empty())
     {
         W = w;
@@ -1193,18 +1294,18 @@ static struct
 {
     bool on, now;
     int calls[2];
-    ID3D11Query *dis, *ts[24];
-    ID3D11PixelShader *ps[12];
+    ID3D11Query *dis, *ts[48];
+    ID3D11PixelShader *ps[24];
     int n;
-    double sum[15];
-    int cnt[15];
+    double sum[25];
+    int cnt[25];
 } prof;
 static int prof_index(ID3D11PixelShader *p)
 {
-    ID3D11PixelShader *all[] = {ps_down, ps_motion, ps_move, ps_hold, ps_low, ps_mix, ps_acc, ps_btw, ps_btw2, ps_bsel, ps_bfill, ps_ui, ps_uisum, ps_glow, ps_glow1, ps_msel, ps_guard, ps_lone};
+    ID3D11PixelShader *all[] = {ps_down, ps_motion, ps_move, ps_hold, ps_low, ps_mix, ps_acc, ps_btw, ps_btw2, ps_bsel, ps_bfill, ps_ui, ps_uisum, ps_glow, ps_glow1, ps_msel, ps_guard, ps_lone, ps_slow, ps_stack, ps_pace, ps_cum, ps_pair, ps_lowb};
     if (p == ps_uinear) p = ps_ui;
-    for (int i = 0; i < 17; i++) if (all[i] == p) return i;
-    return 17;
+    for (int i = 0; i < 23; i++) if (all[i] == p) return i;
+    return 23;
 }
 static void prof_begin(ID3D11DeviceContext *c, int site) // 0 an original, 1 a made picture
 {
@@ -1242,16 +1343,16 @@ static void prof_end(ID3D11DeviceContext *c, const char *what)
     static int said[2];
     if (++said[what[0] == 'm'] % 5 == 0)
     {
-        static const char *names[] = {"down", "motion", "move", "hold", "low", "mix", "acc", "btw", "btw2", "bsel", "bfill", "ui", "uisum", "glow", "glow1", "msel", "guard", "?"};
+        static const char *names[] = {"down", "motion", "move", "hold", "low", "mix", "acc", "btw", "btw2", "bsel", "bfill", "ui", "uisum", "glow", "glow1", "msel", "guard", "lone", "slow", "stack", "pace", "cum", "pair", "lowb", "?"};
         std::string s = std::string("nrprof ") + what + ":";
-        for (int k = 0; k < 15; k++) if (prof.cnt[k]) { char t[40]; snprintf(t, 40, " %s=%.3f", names[k], prof.sum[k] / prof.cnt[k]); s += t; prof.sum[k] = 0; prof.cnt[k] = 0; }
+        for (int k = 0; k < 24; k++) if (prof.cnt[k]) { char t[40]; snprintf(t, 40, " %s=%.3f", names[k], prof.sum[k] / prof.cnt[k]); s += t; prof.sum[k] = 0; prof.cnt[k] = 0; }
         logf("%s", s.c_str());
     }
 }
 // One full-screen pass.
 static void draw_pass(ID3D11DeviceContext *c, ID3D11PixelShader *p, ID3D11RenderTargetView *to, int w, int h, std::initializer_list<ID3D11ShaderResourceView *> s)
 {
-    const bool timed = prof.now && prof.n < 12 && prof.ts[2 * prof.n + 1];
+    const bool timed = prof.now && prof.n < 24 && prof.ts[2 * prof.n + 1];
     if (timed) { prof.ps[prof.n] = p; c->End(prof.ts[2 * prof.n]); }
     ID3D11ShaderResourceView *none[10] = {};
     ID3D11RenderTargetView *nort = nullptr;
@@ -1350,6 +1451,7 @@ static Result think(ID3D11DeviceContext4 *c)
         c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
         draw_pass(c, ps_mvs, small_mv.r, sw, sh, {nullptr, nullptr, nullptr, nullptr, mv.s});
     }
+    if (!still_clear) { const float zero[4] = {}; c->ClearRenderTargetView(still_mv.r, zero); still_clear = true; }
     c->Signal(fence11, ++value);
     c->Flush();
     q->Wait(fence12, value);
@@ -1358,6 +1460,7 @@ static Result think(ID3D11DeviceContext4 *c)
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, common = D3D12_RESOURCE_STATE_COMMON, write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     turn_over(in.d, common, read, l12);
     turn_over(mv.d, common, read, l12);
+    turn_over(still_mv.d, common, read, l12);
     if (cmask.d) turn_over(cmask.d, common, read, l12);
     for (int i = 0; i < layers_now; i++) turn_over(outs[i].d, common, write, l12);
     if (small_on) { turn_over(small_in.d, common, write, l12); turn_over(small_mv.d, common, read, l12); }
@@ -1365,7 +1468,9 @@ static Result think(ID3D11DeviceContext4 *c)
     put(params, SET_D3D12, "DLSSNR.MVec", (ID3D12Resource *)mv.d);
     auto ui = [](const char *n, unsigned v) { put(params, SET_UI, n, v); };
     ui("DLSSNR.Enabled", 1);
-    ui("DLSSNR.Reset", think_reset);
+    static int rst = -1, twice; // tests: PKAPP_NR_RST=1 nothing of the pictures before; PKAPP_NR_TWICE=n the same picture n times more
+    if (rst < 0) { char e[16]; rst = GetEnvironmentVariableA("PKAPP_NR_RST", e, 16) ? atoi(e) : 0; if (GetEnvironmentVariableA("PKAPP_NR_TWICE", e, 16)) twice = atoi(e); }
+    ui("DLSSNR.Reset", think_reset || rst);
     static int dinv = -1, amask = 1;
     if (dinv < 0) { char e[16]; dinv = GetEnvironmentVariableA("PKAPP_NR_DINV", e, 16) ? atoi(e) : 0; if (GetEnvironmentVariableA("PKAPP_NR_AMASK", e, 16)) amask = atoi(e); }
     ui("DLSSNR.DepthInverted", (unsigned)dinv);
@@ -1419,6 +1524,17 @@ static Result think(ID3D11DeviceContext4 *c)
         put(params, SET_D3D12, "DLSSNR.Color", (ID3D12Resource *)(i == 1 && small_on ? small_in.d : i ? outs[i - 1].d : in.d));
         put(params, SET_D3D12, "DLSSNR.Output", (ID3D12Resource *)outs[i].d);
         r = ngx.eval(l12, feature[i], params, nullptr);
+        if (!i)
+            for (int n = 0; n < twice && !failed(r); n++) // nothing moved since: what it threw away in a fast turn is built up again
+            {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                b.UAV.pResource = outs[0].d;
+                l12->ResourceBarrier(1, &b);
+                ui("DLSSNR.Reset", 0);
+                put(params, SET_D3D12, "DLSSNR.MVec", (ID3D12Resource *)still_mv.d);
+                r = ngx.eval(l12, feature[0], params, nullptr);
+            }
     }
     if (queries)
     {
@@ -1427,6 +1543,7 @@ static Result think(ID3D11DeviceContext4 *c)
     }
     turn_over(in.d, read, common, l12);
     turn_over(mv.d, read, common, l12);
+    turn_over(still_mv.d, read, common, l12);
     if (cmask.d) turn_over(cmask.d, read, common, l12);
     for (int i = 0; i < layers_now; i++) turn_over(outs[i].d, i < read_now ? read : write, common, l12);
     if (small_on) { turn_over(small_in.d, read_now ? read : write, common, l12); turn_over(small_mv.d, read, common, l12); }
@@ -1473,6 +1590,8 @@ static void collect(ID3D11DeviceContext4 *c)
         k.sx = k.sy = 0, k.blend = 1;
     }
     k.pad[0] = think_reset || !net_ok ? 0.f : think_steady;
+    static const float swift = [] { char e[8]; return GetEnvironmentVariableA("PKAPP_NR_SWIFT", e, sizeof e) ? (float)atof(e) : 1.f; }(); // tests: 0 as before
+    k.pad[1] = think_rest ? swift : 0.f;
     c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
     int to = net_turn ^ 1;
     draw_pass(c, ps_acc, net_r[to], nw, nh, {net_ok ? net_s[net_turn] : nullptr, in.s, last, nullptr, mv.s, nullptr, nullptr, first});
@@ -1489,6 +1608,8 @@ static void collect(ID3D11DeviceContext4 *c)
     k.pad[0] = std::max(0.f, think_blend - 1);
     k.smooth = sk[4];
     k.detail = sk[5];
+    static const float lines_kept = [] { char e[8]; return GetEnvironmentVariableA("PKAPP_NR_KEEPLINE", e, sizeof e) ? (float)atof(e) : 1.f; }(); // tests: 0 as before
+    k.tone = lines_kept;
     k.pad[1] = sk[2];
     k.pad[2] = sk[3];
     c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
@@ -1505,8 +1626,27 @@ void nr_think(ID3D11DeviceContext4 *c)
     ReleaseSRWLockExclusive(&lock);
 }
 // An original while the network is behind (look.every > 1), see cum above. Nothing is waited for, on the graphics card neither.
+static bool own_make(ID3D11Device *d, Own &o, const D3D11_TEXTURE2D_DESC &td)
+{
+    if (o.r) return true;
+    release(o.s); release(o.t);
+    return SUCCEEDED(d->CreateTexture2D(&td, nullptr, &o.t)) && SUCCEEDED(d->CreateShaderResourceView(o.t, nullptr, &o.s)) && SUCCEEDED(d->CreateRenderTargetView(o.t, nullptr, &o.r));
+}
 static bool share(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, const NrLook &look, int key)
 {
+    if (!cum[2].r)
+    {
+        ID3D11Device *d = nullptr;
+        c->GetDevice(&d);
+        D3D11_TEXTURE2D_DESC td{};
+        prev_in.t->GetDesc(&td);
+        bool ok = own_make(d, own_in, td);
+        td.Format = DXGI_FORMAT_R16G16_FLOAT;
+        ok = ok && own_make(d, own_mv, td);
+        for (auto &o : cum) ok = ok && own_make(d, o, td);
+        release(d);
+        if (!ok) return false;
+    }
     Cb k = {(float)W, (float)H, (float)nw, (float)nh, look.power, hud ? 1.f : 0.f, mw > 0 ? (float)nw / (float)mw : 0.f, mh > 0 ? (float)nh / (float)mh : 0.f, look.detail, look.tone, look.keep, small_on || look.blend > 1.01f ? 2.f : 1.f, look.smooth, {0, 0, look.real}};
     auto use = [&] { c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0); };
     if (!share_on) // from the ordinary way: what the network has is the picture before this one
@@ -1553,8 +1693,12 @@ static bool share(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D1
     acc_ok[key] = true;
     find_glow(c, own_in.s, acc_s[key]);
     draw_pass(c, ps_low, low_r, std::max(1, nw / 8), std::max(1, nh / 8), {nullptr, own_in.s, acc_s[key]});
+    static int ui_n;
+    if (!alone_on || ui_n++ % 2 == 0) // alone: the HUD's place hardly changes from one picture to the next
+    {
     draw_pass(c, ps_ui, ui_o.r, std::max(1, W / 4), std::max(1, H / 4), {full});
     draw_pass(c, ps_uisum, ui_k[key].r, std::max(1, W / 4), std::max(1, H / 4), {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ui_o.s});
+    }
     mix_pass(c, target, {full, own_in.s, acc_s[key], nullptr, own_mv.s, hold_s[hold_turn], low_s, ui_k[key].s, glow_o[glow_turn].s});
     InterlockedIncrement(&st_runs);
     since++;
@@ -1569,7 +1713,7 @@ static bool share(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D1
         think_due = true;
         think_reset = false;
         think_skin = look.skin;
-        think_steady = look.steady;
+        think_steady = look.steady; think_rest = look.rest;
         think_blend = look.blend;
         cum_new = true;
         since = 0;
@@ -1609,9 +1753,64 @@ bool nr_settle(ID3D11DeviceContext4 *c)
     ReleaseSRWLockExclusive(&lock);
     return ok;
 }
-bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &look, int key, bool later)
+// 01-01 (user, Forza over the overlay: "움직임이 빠를 때 잔상"): while the network rests, the change of a picture or two ago follows the motion.
+// Turning at speed that left shapes: a railing's on the pavement behind it, bright patches where the road came in at the edge. So it rests only
+// while little moves (a garage, a menu): the motion of 16x9 places, read back a picture or two later without waiting for the card.
+static ID3D11Texture2D *pace_t, *pace_back[6];
+static ID3D11RenderTargetView *pace_r;
+static bool quick(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *motion, int mw)
+{
+    static float from = -1, to = 1.2f; // pixels of 1280 a picture (tests: PKAPP_NR_PACE="from to", 0: rests whatever moves)
+    if (from < 0) { from = 2.5f; char e[32]; if (GetEnvironmentVariableA("PKAPP_NR_PACE", e, sizeof e)) sscanf(e, "%f %f", &from, &to); }
+    static bool told; if (!told) { told = true; logf("nr: pace from %.1f to %.1f shader %d", from, to, ps_pace != nullptr); }
+    if (from <= 0 || !ps_pace || mw <= 0) return false;
+    static ID3D11Device *own;
+    ID3D11Device *d = nullptr;
+    c->GetDevice(&d);
+    static int at, filled;
+    static bool on;
+    static ULONGLONG calm;
+    if (d != own)
+    {
+        release(pace_r); release(pace_t);
+        for (auto &b : pace_back) release(b);
+        D3D11_TEXTURE2D_DESC td = {16, 9, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+        bool ok = SUCCEEDED(d->CreateTexture2D(&td, nullptr, &pace_t)) && SUCCEEDED(d->CreateRenderTargetView(pace_t, nullptr, &pace_r));
+        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (auto &b : pace_back) ok = ok && SUCCEEDED(d->CreateTexture2D(&td, nullptr, &b));
+        own = ok ? d : nullptr;
+        filled = 0; on = false;
+        if (!ok) { release(d); return false; }
+    }
+    release(d);
+    Cb k = {16, 9, 16, 9, 1, 0, 1280.f / (float)mw, 0, 1, 1, 0, 1, 0, {0, 0, 0}};
+    c->UpdateSubresource(cb, 0, nullptr, &k, 0, 0);
+    draw_pass(c, ps_pace, pace_r, 16, 9, {nullptr, nullptr, nullptr, nullptr, motion});
+    c->CopyResource(pace_back[at], pace_t);
+    at = (at + 1) % 6;
+    if (filled < 5) { filled++; return on; }
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(c->Map(pace_back[at], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) return on;
+    float v[144];
+    for (int y = 0; y < 9; y++) memcpy(v + y * 16, (char *)m.pData + y * m.RowPitch, 64);
+    c->Unmap(pace_back[at], 0);
+    std::nth_element(v, v + 108, v + 144); // a quarter of the picture moves at least this much
+    const float p = v[108];
+    static const bool say = GetEnvironmentVariableW(L"PKAPP_NR_PACELOG", nullptr, 0) > 0;
+    if (say) { logf("nr: pace %.2f %d", p, (int)on); }
+    const ULONGLONG t = GetTickCount64();
+    if (p > to) calm = t;
+    const bool was = on;
+    if (p >= from) on = true;
+    else if (on && t - calm > 700) on = false;
+    if (on != was) InterlockedIncrement(&st_pace);
+    return on;
+}
+bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11ShaderResourceView *motion, int mw, int mh, ID3D11ShaderResourceView *hud, ID3D11RenderTargetView *target, bool reset, const NrLook &asked, int key, bool later)
 {
     if (!TryAcquireSRWLockExclusive(&lock)) return false; // being set up
+    NrLook look = asked;
+    if (look.rest && look.every > 1 && ready && motion && quick(c, motion, mw)) look.every = 1;
     owed.on = false;
     acc_ok[key] = false;
     prof_begin(c, 0);
@@ -1658,7 +1857,7 @@ bool nr_run(ID3D11DeviceContext4 *c, ID3D11ShaderResourceView *full, ID3D11Shade
         think_due = true;
         think_reset = reset || !motion;
         think_skin = look.skin;
-        think_steady = look.steady;
+        think_steady = look.steady; think_rest = look.rest;
         think_blend = look.blend;
         if (look.fast && net_ok && !think_reset) draw_pass(c, ps_move, acc_r[key], nw, nh, {said_s(), in.s, nullptr, nullptr, mv.s});
         else if (later && !think_reset && net_ok) // the first half: nr_settle() does the rest

@@ -23,6 +23,11 @@ long long rec_dropped();       // left out because the encoder was behind
 std::wstring rec_folder();     // Videos\Peussok
 const wchar_t *rec_codec();    // L"HEVC" / L"H.264" / L""
 std::wstring rec_error();      // the last trouble, if any
+// 12-31 tests (PKAPP_REPLAY_PIPE): every picture of a long video goes through, one after the other, to the standard output (NV12)
+extern HANDLE rec_pipe_out; // the standard output as it was: NVIDIA's files write text to it
+extern volatile LONG rec_pipe, rec_pipe_go; // on; the pictures count from now
+extern HANDLE rec_pipe_done;                // set for every picture that went out
+void rec_pipe_flush();
 // Presenter thread: a picture that was just presented (source size, SDR BGRA). fps: the rate the pictures come at, for the file header.
 extern volatile LONG rec_pq;        // the picture is a console's HDR10 (PQ): recorded as an ordinary video
 void rec_frame(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11ShaderResourceView *picture, int w, int h, double fps, LONGLONG when, bool made = false);

@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#define APP_VERSION L"1.2.3"
+#define APP_VERSION L"1.2.4"
 
 template <class T> inline void release(T *&p) { if (p) { p->Release(); p = nullptr; } }
 

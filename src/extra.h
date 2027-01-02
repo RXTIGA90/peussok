@@ -11,6 +11,7 @@
 bool extra_init(ID3D11Device *d);
 bool extra_size(ID3D11Device *d, ID3D11DeviceContext *c, int w, int h, int lines = 540); // lines: size the motion is searched at
 void extra_forget();                                             // the next picture has no past (cut, new input)
+extern volatile LONG extra_near;
 void extra_feed(ID3D11DeviceContext *c, ID3D11ShaderResourceView *newest, bool both = false, bool quick = false); // both: also from the picture before to this one; quick: only the motion, nothing that judges it
 // Repair of an interpolated picture: where the motion of both originals agrees on what must be there and the model shows something
 // else (a head in front of a turning background), the originals moved along that motion take its place.

@@ -842,7 +842,8 @@ static bool pc_game(Col &c, bool &listed)
     if (!none && !win) { choosing = false; return false; }
     if (win && !choosing)
     {
-        if (app.problem.empty()) note(c, app.overlay ? tr(L"게임 창을 누르면 생성된 화면이 그 위에 겹쳐져요 · Ctrl+Alt+O 켜고 끄기", L"Click the game: the made picture lies over it · Ctrl+Alt+O on/off")
+        if (app.problem.empty()) note(c, app.overlay && overlay_resting() ? tr(L"켜 둔 기능이 없어서 쉬고 있어요 · 게임 속도에 영향이 없어요\n프레임 생성이나 DLSS 5를 켜면 게임 위에 바로 겹쳐져요", L"Nothing is on, so it rests and the game keeps its speed\nTurn on frame generation or DLSS 5 and it lies over the game")
+                                 : app.overlay ? tr(L"게임 창을 누르면 생성된 화면이 그 위에 겹쳐져요 · Ctrl+Alt+O 켜고 끄기", L"Click the game: the made picture lies over it · Ctrl+Alt+O on/off")
                                  : tr(L"게임 위에 겹쳐 보기가 꺼져 있어요 · Ctrl+Alt+O로 켜요", L"Showing over the game is off · Ctrl+Alt+O turns it on"), 2);
         if (button(c.x, c.y, c.w, 36, tr(L"다른 PC 게임 고르기", L"Choose another PC game"), false, true, L"\xE7FC")) { choosing = true; app_refresh_devices(); repaint_all(); return true; }
         c.y += 44;
@@ -1219,7 +1220,7 @@ static void page_color(Col &c)
     slider_row(c, L"\xE790", 31, tr(L"색 진하게", L"Richer colors"), tune.vivid ? fmt(L"%ld%%", tune.vivid) : tr(L"끔", L"Off"), tr(L"옅은 색을 더 진하게, 명암을 또렷하게 해요 · 피부색은 덜 바꿔요", L"Deepens pale colors and adds contrast · skin changes less"), tune.vivid, 0, 100, 0);
     if (tune.nr && nr_built())
     {
-        int k = segment_row(c, L"\xE790", tr(L"DLSS 5 색감", L"DLSS 5 colors"), tune.nr_real ? tr(L"누런 기운을 덜고 그늘을 또렷하게 해요 · 실사 느낌에 가까워요", L"Less yellow and deeper shade · closer to a photo") : tr(L"게임의 색을 그대로 살려요", L"Keeps the colors of the game"), {tr(L"게임 색", L"Game"), tr(L"실사 (기본)", L"Photo (default)")}, tune.nr_real ? 1 : 0);
+        int k = segment_row(c, L"\xE790", tr(L"DLSS 5 색감", L"DLSS 5 colors"), tune.nr_real == 2 ? tr(L"실제로 찍은 듯 도장·그림자·나무·하늘 색을 맞춰요 · 도로는 게임 색 그대로예요", L"Paint, shadows, trees and sky as if really filmed · roads keep the game's color") : tune.nr_real ? tr(L"누런 기운을 덜고 그늘을 또렷하게 해요 · 실사 느낌에 가까워요", L"Less yellow and deeper shade · closer to a photo") : tr(L"게임의 색을 그대로 살려요", L"Keeps the colors of the game"), {tr(L"게임 색", L"Game"), tr(L"실사 (기본)", L"Photo (default)"), tr(L"카메라", L"Camera")}, (int)tune.nr_real);
         if (k >= 0) set(tune.nr_real, k);
     }
     heading(c, tr(L"입력 신호", L"Input signal"));
@@ -1638,7 +1639,7 @@ static void page_settings(Col &c)
     if (s >= 0) { app.start_full = s; tuning_save(); }
     heading(c, tr(L"단축키", L"Shortcuts"));
     hotkey_row(c);
-    note(c, tr(L"어디서나: Ctrl+Alt+R 녹화 · Ctrl+Alt+P 녹화 일시정지 · Ctrl+Alt+O 게임 위에 겹쳐 보기\n프쏙 창에서: F11 전체 화면 · F1 설정 · M 음소거 · ↑↓ 소리 크기", L"Anywhere: Ctrl+Alt+R record · Ctrl+Alt+P pause recording · Ctrl+Alt+O show over the game\nIn this window: F11 full screen · F1 panel · M mute · Up/Down volume"), 2);
+    note(c, tr(L"어디서나: Ctrl+Alt+R 녹화 · Ctrl+Alt+P 녹화 일시정지 · Ctrl+Alt+O 게임 위에 겹쳐 보기 · Ctrl+Alt+D DLSS 5 켜고 끄기\n프쏙 창에서: F11 전체 화면 · F1 설정 · M 음소거 · ↑↓ 소리 크기", L"Anywhere: Ctrl+Alt+R record · Ctrl+Alt+P pause recording · Ctrl+Alt+O show over the game · Ctrl+Alt+D DLSS 5 on/off\nIn this window: F11 full screen · F1 panel · M mute · Up/Down volume"), 2);
     heading(c, tr(L"파일과 초기화", L"Files and reset"));
     float w = (c.w - 6) / 2;
     if (button(c.x, c.y, w, 36, tr(L"설정·기록 폴더", L"Open data folder"), false, true, L"\xE838")) { gui.mode = MOVE; ShellExecuteW(nullptr, L"open", data_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); }

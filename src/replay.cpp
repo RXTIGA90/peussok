@@ -3,6 +3,11 @@
 // PKAPP_REPLAY = file, PKAPP_REPLAY_MODE = "3840x2160 30 120" (size, pictures per second, how many to load)
 #include "app.h"
 #include "mjpeg.h"
+#include "rec.h"
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -125,8 +130,76 @@ static DWORD WINAPI feed(void *)
     sink->on_stop(); // the buffers go
     return 0;
 }
+// 12-31 (user: DLSS 5 on a 13 minute recording): PKAPP_REPLAY_PIPE = "3840x2160 60 20" (size, rate, seconds to get ready): the pictures
+// come from the standard input, the next one only after the one before is through, and all of them go to the standard output.
+static bool pipe_read(HANDLE h, uint8_t *to, size_t n)
+{
+    for (size_t at = 0; at < n;) { DWORD g = 0; if (!ReadFile(h, to + at, (DWORD)std::min<size_t>(n - at, 1 << 22), &g, nullptr) || !g) return false; at += g; }
+    return true;
+}
+static int pipe_ready = 20;
+static DWORD WINAPI pipe_feed(void *)
+{
+    const size_t size = (size_t)form.w * form.h * 3 / 2;
+    static std::deque<std::vector<uint8_t>> q;
+    static std::mutex m;
+    static std::condition_variable cv;
+    static bool end;
+    std::thread([size] {
+        for (HANDLE in = GetStdHandle(STD_INPUT_HANDLE);;)
+        {
+            std::vector<uint8_t> v(size);
+            const bool ok = pipe_read(in, v.data(), size);
+            std::unique_lock<std::mutex> l(m);
+            cv.wait(l, [] { return q.size() < 6; });
+            if (ok) q.push_back(std::move(v)); else end = true;
+            cv.notify_all();
+            if (!ok) return;
+        }
+    }).detach();
+    std::vector<uint8_t> v;
+    { std::unique_lock<std::mutex> l(m); cv.wait(l, [] { return !q.empty() || end; }); if (q.empty()) { logf("pipe: nothing came"); return 0; } v = q.front(); }
+    for (const LONGLONG t = qpc(); !stop && ms_of(qpc() - t) < pipe_ready * 1000.0; Sleep(16)) sink->on_video(v.data(), v.size(), form, qpc(), 0);
+    Sleep(500);
+    ResetEvent(rec_pipe_done);
+    InterlockedExchange(&rec_pipe_go, 1);
+    long long n = 0, lost = 0;
+    const LONGLONG t0 = qpc();
+    for (;; n++)
+    {
+        { std::unique_lock<std::mutex> l(m); cv.wait(l, [] { return !q.empty() || end; }); if (q.empty()) break; v = std::move(q.front()); q.pop_front(); }
+        cv.notify_all();
+        for (int again = 0;; again++)
+        {
+            sink->on_video(v.data(), v.size(), form, qpc(), 0);
+            if (WaitForSingleObject(rec_pipe_done, 4000) == WAIT_OBJECT_0) break;
+            lost++;
+            logf("pipe: picture %lld did not come out (%d)", n, again);
+            if (again > 5) TerminateProcess(GetCurrentProcess(), 4);
+        }
+        if (n % 1000 == 999) logf("pipe: %lld pictures, %.1f a second", n + 1, 1000.0 * (n + 1) / ms_of(qpc() - t0));
+    }
+    rec_pipe_flush();
+    logf("pipe: done, %lld pictures, %lld sent again, %.1f a second", n, lost, 1000.0 * n / ms_of(qpc() - t0));
+    Sleep(200);
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
 bool replay_start(CaptureSink *s)
 {
+    wchar_t pm[64];
+    if (GetEnvironmentVariableW(L"PKAPP_REPLAY_PIPE", pm, 64))
+    {
+        form.pixel = Pixel::nv12;
+        swscanf(pm, L"%dx%d %lf %d", &form.w, &form.h, &form.fps, &pipe_ready);
+        rec_pipe = 1;
+        rec_pipe_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        SetStdHandle(STD_OUTPUT_HANDLE, CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+        app.current = form;
+        sink = s;
+        CreateThread(nullptr, 0, pipe_feed, nullptr, 0, nullptr);
+        return true;
+    }
     wchar_t file[MAX_PATH], mode[64] = L"3840x2160 30 120";
     if (!GetEnvironmentVariableW(L"PKAPP_REPLAY", file, MAX_PATH)) return false;
     GetEnvironmentVariableW(L"PKAPP_REPLAY_MODE", mode, 64);
