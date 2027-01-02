@@ -52,6 +52,8 @@ To pick one yourself:
 
 While the overlay is on, the frame rhythm switches to "Latency first".
 
+You can also use **DLSS 5 alone**, without frame generation; **Ctrl+Alt+D** turns it on and off while you play. With nothing switched on, PEUSSOK rests and hardly affects the speed of the game. Sharpness counts as switched on, so set it to 0 as well if you want it to rest completely.
+
 ## Which settings should I pick?
 
 **Model** (how the new pictures are made)
@@ -82,7 +84,7 @@ Your changes are kept per model. "Recommended for this model" in a setting's des
 
 ## Features
 
-- **DLSS 5** (NVIDIA RTX 30 or newer): a more lifelike game picture (strength 1-10, local light, softer skin, face filter, less flicker). A split view shows it with and without DLSS 5. The needed file is included; nothing else to download.
+- **DLSS 5** (NVIDIA RTX 30 or newer): a more lifelike game picture (strength 1-10, local light, softer skin, face filter, less flicker). The Color tab offers three DLSS 5 looks: lifelike, "Camera" (like filmed footage) and the game's own colors. A split view shows it with and without DLSS 5. The needed file is included; nothing else to download.
 - **Color tab**: set brightness, contrast, shadows, saturation, warmth and tint yourself, side by side with the original colors. It does not apply to a console HDR signal.
 - **Picture cleanup**: sharpness, noise reduction and edge smoothing, each one optional.
 - **Recording**: saves what you see (made pictures included), or only the original game picture, with sound to MP4 (Ctrl+Alt+R).
